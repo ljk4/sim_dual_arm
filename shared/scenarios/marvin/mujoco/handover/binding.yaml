@@ -19,6 +19,9 @@ backend:
 runtime:
   implementation: ros2
 
+teleop:
+  active_arm: left
+
 learning:
   implementation: lerobot
   adapter: act
@@ -31,8 +34,10 @@ profiles:
 recipes:
   simulation_teacher: configs/simulation/backend/backend_marvin_teacher.yaml
   simulation_policy: configs/simulation/backend/backend_marvin_policy.yaml
+  simulation_teleop: configs/simulation/backend/backend_handover_teleop.yaml
   runtime_teacher: configs/runtime/teacher_collect.yaml
   runtime_policy: configs/runtime/policy_eval.yaml
+  runtime_teleop: ../../../../robots/marvin/configs/runtime_teleop.yaml
   campaign: configs/runtime/handover_campaign.yaml
   dataset: configs/learning/act_dataset.yaml
   training: configs/learning/act_training.yaml

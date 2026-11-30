@@ -17,13 +17,6 @@ _PROJECT = Path(os.environ.get("PROJECT_ROOT") or Path(__file__).resolve().paren
 from robot_contracts.models import RobotProfile  # noqa: E402
 from robot_contracts.project_paths import project_path  # noqa: E402
 
-from dual_arm_runtime.offline.export.label_export import (  # noqa: E402
-    AppliedBlock,
-    BrakeInterval,
-    ObservationFact,
-    RawPrediction,
-    build_labels,
-)
 from dual_arm_runtime.offline.collection.campaign_ledger import CampaignError  # noqa: E402
 from dual_arm_runtime.offline.export.export_media import write_images  # noqa: E402
 from dual_arm_runtime.offline.export.export_quality import (  # noqa: E402
@@ -31,6 +24,13 @@ from dual_arm_runtime.offline.export.export_quality import (  # noqa: E402
     parse_log_events,
     phase_observations,
     quality_summary,
+)
+from dual_arm_runtime.offline.export.label_export import (  # noqa: E402
+    AppliedBlock,
+    BrakeInterval,
+    ObservationFact,
+    RawPrediction,
+    build_labels,
 )
 
 
@@ -122,6 +122,7 @@ def _consume_feedback(message: object, metadata: dict[str, Any]) -> None:
     from robot_ros_support.stream_conversions import execution_feedback_from_message
 
     execution = execution_feedback_from_message(message)
+    metadata.setdefault("executions", []).append(execution)
     if execution.reference_kind != "BRAKE":
         return
     start = (
@@ -144,7 +145,12 @@ def _consume_message(
     root: str,
     metadata: dict[str, Any],
 ) -> None:
-    if topic == "/runtime/observation_index":
+    if topic == "/runtime/teleop_state":
+        import json
+
+        value = json.loads(message.data)
+        metadata.setdefault("activities", []).append((int(value["backend_time_ns"]), value))
+    elif topic == "/runtime/observation_index":
         _consume_index(message, metadata)
     elif topic == f"{root}/state":
         _consume_state(message, metadata)
@@ -176,6 +182,7 @@ def _read_metadata(recording: Path, root: str) -> dict[str, Any]:
     )
     try:
         required = {
+            "/runtime/teleop_state",
             f"{root}/state",
             f"{root}/follower_references",
             f"{root}/control_events",
@@ -200,6 +207,8 @@ def _read_metadata(recording: Path, root: str) -> dict[str, Any]:
             "references": {},
             "chunk_events": {},
             "brakes": [],
+            "executions": [],
+            "activities": [],
             "camera_names": (),
         }
         while reader.has_next():
@@ -465,7 +474,7 @@ def _trajectory_flags(
         for left, right in zip(rows, rows[1:], strict=False)
     )
     complete_rgb = bool(rows) and all(set(row["rgb"]) == set(camera_names) for row in rows)
-    quality["visibility_qualified"] = quality["qualified"]
+    quality.setdefault("visibility_qualified", quality["qualified"])
     quality["trajectory_qualified"] = continuous and complete_rgb
     quality["qualified"] = quality["qualified"] and quality["trajectory_qualified"]
     if not quality["trajectory_qualified"]:
@@ -494,6 +503,10 @@ def _write_documents(
             "seed": configuration["reset_seed"],
             "camera_order": list(camera_names),
             "action_source": recipe.get("action_source"),
+            "test_only": bool(manifest.get("test_only", False)),
+            "ee_pose_representation": (
+                "urdf_fk_xyz_rotvec_in_root" if recipe.get("teleop") else None
+            ),
             "task": manifest.get("task"),
             "runtime": manifest.get("runtime"),
             "recording": manifest.get("recording"),
@@ -586,14 +599,28 @@ def main(argv: list[str] | None = None) -> int:
     manifest, configuration, profile, recipe, root, context = _load_episode(episode)
     metadata = _read_metadata(episode / "recording", root)
     camera_names = metadata["camera_names"]
-    rows, raw, summary, times, frame_map = _build(
-        metadata,
-        camera_names,
-        _runtime_events(args, episode, context),
-        max_labels,
-        profile,
-        phases,
-    )
+    teleop = recipe.get("action_source") == "teleop_gamepad"
+    if teleop:
+        from dual_arm_runtime.teleop.export import add_ee_pose_columns, build_teleop_labels
+
+        observations, times, frame_map = _observations(metadata, camera_names)
+        rows, raw, summary = build_teleop_labels(
+            observations,
+            metadata["executions"],
+            metadata["activities"],
+            profile=profile,
+            max_labels=max_labels,
+        )
+        add_ee_pose_columns(rows, configuration["teleop_settings"], profile.joint_names)
+    else:
+        rows, raw, summary, times, frame_map = _build(
+            metadata,
+            camera_names,
+            _runtime_events(args, episode, context),
+            max_labels,
+            profile,
+            phases,
+        )
     rgb_index = write_images(
         metadata["frames"],
         out,
@@ -604,7 +631,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     for index, row in enumerate(rows):
         row["rgb"] = rgb_index.get(index, {})
-    quality = _quality(args, episode, context, summary, times, recipe, campaign)
+    if teleop:
+        from dual_arm_runtime.teleop.export import teleop_quality
+
+        quality = teleop_quality(rows, summary)
+    else:
+        quality = _quality(args, episode, context, summary, times, recipe, campaign)
     _trajectory_flags(rows, camera_names, quality)
     _write_documents(
         out,

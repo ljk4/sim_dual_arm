@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import threading
 import time
+from collections import deque
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -60,6 +61,7 @@ from dual_arm_runtime.simulation.options import MAX_CHUNKS, task_enabled
 _TERMINAL = frozenset({"COMPLETED", "CANCELED", "FAILED"})
 _MAX_EXPECTED_COMMANDS = 64
 _MAX_EXPECTED_CHUNKS = MAX_CHUNKS
+_MAX_EXECUTION_SIGNATURES = 8192
 
 
 def _terminal(execution: ExecutionFeedback) -> bool:
@@ -103,7 +105,8 @@ class RuntimeNode(Node):
         self._expected_requests: dict[str, StreamRequest] = {}
         self._expected_chunks: dict[tuple[str, int], StreamRequest] = {}
         self._latest_execution: dict[str, ExecutionFeedback] = {}
-        self._execution_signature: dict[str, object] = {}
+        self._execution_signatures: set[tuple[str, tuple[object, ...]]] = set()
+        self._execution_order: deque[tuple[str, tuple[object, ...]]] = deque()
         self._terminal_execution: dict[str, ExecutionFeedback] = {}
         self._events: dict[int, tuple[object, ...]] = {}
         self._accepted_chunk_events: set[tuple[str, int]] = set()
@@ -168,6 +171,11 @@ class RuntimeNode(Node):
         self._cameras = {camera.name: camera for camera in configuration.profile.cameras}
 
     def _setup_ros(self, auto_start: bool) -> None:
+        self.teleop = None
+        if self._recipe.teleop is not None:
+            from dual_arm_runtime.teleop.adapter import TeleopAdapter
+
+            self.teleop = TeleopAdapter(self)
         self._commands = self.create_publisher(StreamCommand, "/runtime/commands", EVENT_QOS)
         self._indices = self.create_publisher(
             ObservationIndex, "/runtime/observation_index", EVENT_QOS
@@ -304,7 +312,8 @@ class RuntimeNode(Node):
             self._expected_requests.clear()
             self._expected_chunks.clear()
             self._latest_execution.clear()
-            self._execution_signature.clear()
+            self._execution_signatures.clear()
+            self._execution_order.clear()
             self._terminal_execution.clear()
             self._events.clear()
             self._accepted_chunk_events.clear()
@@ -419,18 +428,16 @@ class RuntimeNode(Node):
         signature = execution_identity(execution)
         with self._condition:
             frozen = self._terminal_execution.get(execution.command_id)
-            if frozen is not None:
-                # Query and DDS are independent delivery paths. An older
-                # nonterminal reply can arrive after a true terminal fact;
-                # it must not replace the frozen fact or its identity.
-                if _terminal(execution) and execution_identity(frozen) != signature:
+            if frozen is not None and _terminal(execution):
+                if execution_identity(frozen) != signature:
                     raise ContractError(
                         "INVALID_EXECUTION_FEEDBACK",
                         f"terminal execution changed after freeze: {execution.command_id}",
                     )
                 self._execution_duplicates += 1
                 return
-            if self._execution_signature.get(execution.command_id) == signature:
+            key = (execution.command_id, signature)
+            if key in self._execution_signatures:
                 self._execution_duplicates += 1
                 return
             # Make recorder enqueue precede the observable completion fact.
@@ -440,10 +447,16 @@ class RuntimeNode(Node):
                 execution_feedback_message(execution),
                 execution.measurement_backend_time_ns,
             )
-            self._execution_signature[execution.command_id] = signature
-            self._latest_execution[execution.command_id] = execution
-            if _terminal(execution):
-                self._terminal_execution[execution.command_id] = execution
+            self._execution_signatures.add(key)
+            self._execution_order.append(key)
+            if len(self._execution_order) > _MAX_EXECUTION_SIGNATURES:
+                self._execution_signatures.remove(self._execution_order.popleft())
+            # A query response can overtake DDS history. Preserve that history
+            # for action export while keeping the true terminal fact frozen.
+            if frozen is None:
+                self._latest_execution[execution.command_id] = execution
+                if _terminal(execution):
+                    self._terminal_execution[execution.command_id] = execution
             self._condition.notify_all()
 
     def wait_terminal(
@@ -533,7 +546,15 @@ class RuntimeNode(Node):
             topics[f"{self._root}/task_state"] = TASK_STATE_MESSAGE_TYPE
         for topic in self._camera_topics.values():
             topics[topic] = "robot_api_msgs/msg/CameraFrame"
+        if self.teleop is not None:
+            topics[self.teleop.joy_topic] = "sensor_msgs/msg/Joy"
+            topics["/runtime/teleop_state"] = "std_msgs/msg/String"
         return topics
+
+    def destroy_node(self) -> None:
+        if self.teleop is not None:
+            self.teleop.close()
+        super().destroy_node()
 
     def log_error(self, message: str) -> None:
         self.get_logger().error(message)

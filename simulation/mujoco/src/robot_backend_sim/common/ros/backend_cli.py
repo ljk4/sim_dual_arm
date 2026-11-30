@@ -108,7 +108,7 @@ def _parser(argv: list[str] | None = None) -> argparse.ArgumentParser:
         "--task", help="task id under <shared-root>/scenarios/<robot>/<backend>/<task>/"
     )
     if not inference_entry:
-        parser.add_argument("--role", choices=("teacher", "policy"), default=None)
+        parser.add_argument("--role", choices=("teacher", "policy", "teleop"), default=None)
     parser.add_argument("--shared-root", type=Path, help="shared tree containing scenarios/")
     parser.add_argument(
         "--seed",
@@ -187,7 +187,9 @@ def _inference_backend_run_id_base(
     else:
         scene_config = load_scene_config_for(config.scene_path)
         robot_part = _safe_id_part(scene_config.robot.assembly)
-        task_env = getattr(scene_config.task, "environment", "") if hasattr(scene_config, "task") else ""
+        task_env = (
+            getattr(scene_config.task, "environment", "") if hasattr(scene_config, "task") else ""
+        )
         task_part = _safe_id_part(str(task_env) or parsed.config.stem)
         head = f"inference_backend_{robot_part}_{task_part}"[:80].rstrip("._-")
     return f"{head}_{stamp}"
@@ -293,7 +295,13 @@ def _prepare_run(parsed: argparse.Namespace):
             document, selection = resolved.document, resolved.selection
         else:
             document = _direct_document(parsed, effective_seed)
-            selection = {"mode": "direct", "robot": None, "backend": None, "task": None, "role": None}
+            selection = {
+                "mode": "direct",
+                "robot": None,
+                "backend": None,
+                "task": None,
+                "role": None,
+            }
         if parsed.namespace is not None or parsed.no_visualization:
             robot_section = document.get("robot")
             if not isinstance(robot_section, dict):
@@ -325,7 +333,8 @@ def _prepare_run(parsed: argparse.Namespace):
     if target is not None:
         print(
             "=== 仿真后端启动 ===\n"
-            f"方案: {robot}/{backend}/{task} | 角色: {parsed.role} | run_id: {run_id} | seed: {config.seed}\n"
+            f"方案: {robot}/{backend}/{task} | 角色: {parsed.role} | "
+            f"run_id: {run_id} | seed: {config.seed}\n"
             f"Binding: {selection['binding']['path']}\n"
             f"后端配方: {selection['recipe']['path']}\n"
             f"命名空间: {config.namespace} | 倍速: {config.realtime_speed}x | "

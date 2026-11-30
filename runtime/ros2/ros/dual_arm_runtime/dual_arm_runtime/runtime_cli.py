@@ -16,9 +16,9 @@ from typing import Any
 import rclpy
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.signals import SignalHandlerOptions
+from robot_contracts.project_paths import recordings_root, runs_root
 from robot_run_logging import EventContext
 
-from robot_contracts.project_paths import recordings_root, runs_root
 from dual_arm_runtime.run_logging import (
     check_health,
     emit_best_effort,
@@ -83,11 +83,12 @@ def _parse_arguments(argv: list[str] | None = None) -> tuple[argparse.Namespace,
     selection = parser.add_mutually_exclusive_group(required=True)
     selection.add_argument("--config", type=Path, help="direct runtime recipe path")
     selection.add_argument(
-        "--robot", help="robot id under <shared-root>/scenarios/<robot>/<backend>/<task>/binding.yaml"
+        "--robot",
+        help="robot id under <shared-root>/scenarios/<robot>/<backend>/<task>/binding.yaml",
     )
     parser.add_argument("--backend", help="backend id for --robot")
     parser.add_argument("--task", help="task id for --robot")
-    parser.add_argument("--role", choices=("policy", "teacher"), default="policy")
+    parser.add_argument("--role", choices=("policy", "teacher", "teleop"), default="policy")
     parser.add_argument("--shared-root", type=Path)
     parser.add_argument("--robot-namespace", help=argparse.SUPPRESS)
     parser.add_argument(
@@ -300,7 +301,7 @@ class _RuntimeProcess:
             self.node = RuntimeNode(
                 self.configuration,
                 self.args.output,
-                auto_start=self.args.once,
+                auto_start=self.args.once and self.configuration.recipe.teleop is None,
                 log=self.logger,
                 run_id=self.run_id,
                 initial_episode_id=self.args.episode_id or None,

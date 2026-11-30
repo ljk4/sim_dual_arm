@@ -6,6 +6,7 @@
 
 | 文档 | 主题 | 状态概览 |
 | :--- | :--- | :--- |
+| [手柄遥操采集](gamepad-teleop.md) | 跨仿真/真机的 Runtime 手柄控制源、人工验收、MCAP 录制与数据导出 | 操作入口、按键、配置及产物语义 |
 | [跨端架构分工与解耦审查.md](跨端架构分工与解耦审查.md) | 各端职责分工、ROS 2 / gRPC / 文件交接协议，以及跨端契约、端内去重与挂载边界审查 | 公共契约统一、`*_backend_time_ns` / `BackendInfo.control_grid_ns`、四维正交路径与权限收窄已落地 |
 | [架构扩展与演进指南.md](架构扩展与演进指南.md) | 真机（`hardware/tianji`）、新仿真后端（Isaac Sim）、RL 学习范式与 Sim2Sim/Sim2Real 演进路线 | 架构骨架、容器命名、`shared/robots/` 与 `RobotProfile.interface_digest` 已就位；真机/新后端/RL 按指南逐步接入 |
 | [天机Real2Sim标定与实施方案.md](天机Real2Sim标定与实施方案.md) | 天机双臂 Real2Sim 8 项定型决策、待确认硬件清单、联合标定/Sys-ID 与手柄微分 IK 遥操方案 | 已完成顶层对齐与定量门禁定义；待硬件尺寸/CAD 确认后切 `dev/` 分支实施 |

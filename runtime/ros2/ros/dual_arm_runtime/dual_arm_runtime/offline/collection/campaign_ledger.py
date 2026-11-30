@@ -17,7 +17,7 @@ import yaml
 from robot_contracts.project_paths import project_path
 
 PURPOSES = {"pilot", "formal"}
-MODES = {"teacher"}
+MODES = {"teacher", "teleop_gamepad"}
 KINDS = {"rollout"}
 TERMINAL_EVENTS = {"FINISHED", "FAILED", "INTERRUPTED"}
 
@@ -208,8 +208,8 @@ def allocate(
         raise CampaignError(f"unsupported campaign purpose: {purpose!r}")
     if kind != "rollout":
         raise CampaignError(f"unsupported attempt kind: {kind!r}")
-    if mode != "teacher":
-        raise CampaignError(f"{purpose} data must come from teacher rollouts, not {mode!r}")
+    if mode not in MODES:
+        raise CampaignError(f"unsupported collection control source: {mode!r}")
     seed = next_seed(config, records, purpose)
     if requested_seed is not None and requested_seed != seed:
         raise CampaignError(

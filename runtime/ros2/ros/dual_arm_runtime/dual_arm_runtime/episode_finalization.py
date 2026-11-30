@@ -74,6 +74,11 @@ def _write_task_fact(
             action_source=runner.configuration.recipe.action_source,
             test_only=bool(manifest.get("test_only", False)),
         )
+        teleop = runner.configuration.recipe.teleop
+        if teleop is not None:
+            document["evaluation_source"] = "human"
+            document["evaluated"] = runner.task_result.outcome is TaskOutcome.SUCCEEDED
+            document["human_accepted"] = document["evaluated"]
         temporary = path / "task_result.json.tmp"
         temporary.write_text(json.dumps(document, indent=2, allow_nan=False) + "\n")
         temporary.replace(path / "task_result.json")

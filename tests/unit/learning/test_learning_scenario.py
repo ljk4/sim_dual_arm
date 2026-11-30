@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 import yaml
 from dual_arm_learning import cli
+from dual_arm_learning.config import load_dataset_config, load_training_config
 from dual_arm_learning.serving import cli as policy_service_cli
 from learning_scenario_fixtures import (
     convert_args as _convert_args,
@@ -110,7 +112,9 @@ def test_train_uses_selected_training_recipe_and_canonical_roots(tmp_path, monke
     assert config.data_root == (
         tree.repo / "output/synthetic_sim/mujoco/stack/datasets/lerobot"
     ).resolve()
-    assert config.checkpoint.root == (tree.repo / "output/synthetic_sim/mujoco/stack/models").resolve()
+    assert config.checkpoint.root == (
+        tree.repo / "output/synthetic_sim/mujoco/stack/models"
+    ).resolve()
     assert config.logging.root == (
         tree.repo / "output/synthetic_sim/mujoco/stack/logs/training"
     ).resolve()
@@ -118,6 +122,56 @@ def test_train_uses_selected_training_recipe_and_canonical_roots(tmp_path, monke
     assert selection["recipe"]["field"] == "recipes.training"
     assert selection["dataset_recipe"]["path"] == str(tree.dataset_recipe.resolve())
     assert captured["kwargs"]["overrides"]["mode"] == "smoke"
+
+
+@pytest.mark.parametrize("task", ("stack", "handover"))
+def test_hardware_binding_shares_learning_parameters_and_keeps_artifact_roots(
+    task, monkeypatch
+):
+    root = Path(__file__).resolve().parents[3]
+    scenario = root / "shared/scenarios/marvin/mujoco" / task
+    dataset_path = scenario / "configs/learning/act_dataset.yaml"
+    training_path = scenario / "configs/learning/act_training.yaml"
+    artifact_root = root / "output/marvin/tianji" / task
+    arguments = [
+        "--robot", "marvin", "--backend", "tianji", "--task", task,
+        "--shared-root", str(root / "shared"),
+    ]
+    conversion, training = {}, {}
+    monkeypatch.setattr(cli, "convert", _fake_convert(conversion))
+    monkeypatch.setattr(cli, "train", _fake_train(training))
+
+    assert cli.main(["--project-root", str(root), "convert", *arguments]) == 0
+    dataset = conversion["config"]
+    assert conversion["config_path"] == dataset_path.resolve()
+    assert conversion["selection"]["backend"] == "tianji"
+    assert dataset.profile_path == scenario / "profiles/robot/profile.json"
+    assert dataset.select_path == artifact_root / "datasets/raw/formal-select.json"
+    assert dataset.output_root == artifact_root / "datasets/lerobot"
+    assert dataset.cache_root == artifact_root / "debug/learning-cache"
+    dataset_parameters = {"select_path", "output_root", "cache_root"}
+    assert dataset.model_dump(exclude=dataset_parameters) == load_dataset_config(
+        dataset_path, root
+    ).model_dump(exclude=dataset_parameters)
+
+    assert cli.main(["--project-root", str(root), "train", *arguments]) == 0
+    config = training["config"]
+    assert config.source == training_path.resolve()
+    assert config.dataset_config_path == dataset_path.resolve()
+    assert config.dataset.profile_path == dataset.profile_path
+    assert config.data_root == artifact_root / "datasets/lerobot"
+    assert config.cache_root == artifact_root / "debug/learning-cache"
+    assert config.checkpoint.root == artifact_root / "models"
+    assert config.logging.root == artifact_root / "logs/training"
+    assert training["kwargs"]["selection"]["backend"] == "tianji"
+    baseline = load_training_config(training_path, root)
+    training_parameters = {"data_root", "cache_root", "checkpoint", "logging"}
+    assert config.model_dump(exclude=training_parameters) == baseline.model_dump(
+        exclude=training_parameters
+    )
+    assert config.logging.model_dump(exclude={"root"}) == baseline.logging.model_dump(
+        exclude={"root"}
+    )
 
 
 def test_train_rejects_training_recipe_with_another_dataset(tmp_path, monkeypatch, capsys):
@@ -213,7 +267,9 @@ def test_selection_is_cwd_independent(tmp_path, monkeypatch):
 
 def test_help_and_parse_do_not_load_selection(tmp_path):
     assert (
-        cli.main(["convert", "--robot", "missing", "--backend", "mujoco", "--task", "stack", "--help"])
+        cli.main(
+            ["convert", "--robot", "missing", "--backend", "mujoco", "--task", "stack", "--help"]
+        )
         == 0
     )
     with pytest.raises(SystemExit) as error:

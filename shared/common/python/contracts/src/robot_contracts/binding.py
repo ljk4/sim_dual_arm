@@ -69,10 +69,13 @@ BackendKind = Literal["simulation", "hardware"]
 ReferenceKind = Literal["file", "directory"]
 
 _RECIPE_FIELDS = (
+    "hardware_backend",
     "simulation_teacher",
     "simulation_policy",
+    "simulation_teleop",
     "runtime_teacher",
     "runtime_policy",
+    "runtime_teleop",
     "campaign",
     "dataset",
     "training",
@@ -82,6 +85,7 @@ _RECIPE_FIELDS = (
 _PROFILE_FIELDS = ("robot", "observation", "action")
 _BASE_REQUIREMENTS = tuple(f"profiles.{name}" for name in _PROFILE_FIELDS)
 _STAGE_REQUIREMENTS: dict[str, tuple[str, ...]] = {
+    "teleop": ("recipes.runtime_teleop",),
     "collection": ("recipes.runtime_teacher", "recipes.campaign"),
     "learning": ("learning.adapter", "recipes.dataset", "recipes.training"),
     "inference": (
@@ -92,6 +96,7 @@ _STAGE_REQUIREMENTS: dict[str, tuple[str, ...]] = {
     ),
 }
 _SIMULATION_REQUIREMENTS: dict[str, tuple[str, ...]] = {
+    "teleop": ("recipes.simulation_teleop",),
     "collection": ("recipes.simulation_teacher",),
     "inference": ("recipes.simulation_policy",),
 }
@@ -106,6 +111,7 @@ class BindingError(ContractError):
 
 
 class BindingStage(str, Enum):
+    teleop = "teleop"
     collection = "collection"
     learning = "learning"
     inference = "inference"
@@ -133,8 +139,11 @@ class ProfilesSpec(StrictContractModel):
 
 
 class RecipesSpec(StrictContractModel):
+    hardware_backend: NonEmptyStr | None = None
+    runtime_teleop: NonEmptyStr | None = None
     simulation_teacher: NonEmptyStr | None = None
     simulation_policy: NonEmptyStr | None = None
+    simulation_teleop: NonEmptyStr | None = None
     runtime_teacher: NonEmptyStr | None = None
     runtime_policy: NonEmptyStr | None = None
     campaign: NonEmptyStr | None = None
@@ -171,6 +180,7 @@ class ScenarioBinding(StrictContractModel):
     interfaces: InterfacesSpec = Field(default_factory=InterfacesSpec)
     source_roots: PathList = ()
     artifact_roots: PathList = ()
+    teleop: dict[str, Any] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def _validate_robot_id(self) -> ScenarioBinding:

@@ -317,7 +317,9 @@ def _validate_raw_predictions(
             raise ExportError(f"raw_predictions: duplicate chunk_seq {chunk_seq}")
         times = prediction.get("times_from_observation_ns")
         if not isinstance(times, list) or len(times) != config.chunk_size:
-            raise ExportError(f"raw_predictions[{index}]: expected {config.chunk_size} future points")
+            raise ExportError(
+                f"raw_predictions[{index}]: expected {config.chunk_size} future points"
+            )
         if [
             require_int(value, f"raw_predictions[{index}].times[{offset}]")
             for offset, value in enumerate(times)
@@ -418,10 +420,12 @@ def _predict_episode(
     if config.require_quality and quality.get("qualified") is not True:
         raise ExportError(f"{export_dir}: export is not quality qualified")
     action_source = str(labels.get("action_source", ""))
-    if action_source != "teacher":
+    if action_source not in {"teacher", "teleop_gamepad"}:
         raise ExportError(
-            f"{export_dir}: formal data must come from teacher, not {action_source!r}"
+            f"{export_dir}: unsupported demonstration source {action_source!r}"
         )
+    if action_source == "teleop_gamepad" and labels.get("test_only") is not False:
+        raise ExportError(f"{export_dir}: teleop training data requires test_only=false")
     return SourceEpisode(
         attempt_id=entry["attempt_id"],
         seed=entry["seed"],

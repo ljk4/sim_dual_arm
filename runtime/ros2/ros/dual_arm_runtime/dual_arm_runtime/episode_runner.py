@@ -543,6 +543,10 @@ class EpisodeRunner:
             run_policy(self, episode_id, actual_context, task_id)
         elif action_source == "teacher":
             run_teacher(self, episode_id, actual_context, task_id)
+        elif action_source == "teleop_gamepad":
+            from dual_arm_runtime.teleop.session import run_teleop
+
+            run_teleop(self, episode_id, actual_context, task_id)
         else:
             raise ContractError("CONFIGURATION", "action_source must be 'policy' or 'teacher'")
 

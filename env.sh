@@ -71,6 +71,20 @@ resolve_env() {
       exit 1
       ;;
   esac
+
+  COMPOSE_ARGS=(-f "$COMPOSE_FILE")
+  if [[ "$SERVICE" == "runtime" && -d /dev/input ]]; then
+    local input_gid="${RUNTIME_INPUT_GID:-}"
+    if [[ -z "$input_gid" ]]; then
+      input_gid="$(getent group input | cut -d: -f3 || true)"
+    fi
+    if [[ ! "$input_gid" =~ ^[0-9]+$ ]]; then
+      echo "错误: 无法确定宿主机 input 组 GID，请设置 RUNTIME_INPUT_GID=<gid>" >&2
+      return 2
+    fi
+    export RUNTIME_INPUT_GID="$input_gid"
+    COMPOSE_ARGS+=(-f "$ROOT_DIR/runtime/ros2/docker/input.compose.yml")
+  fi
 }
 
 normalize_mirror() {
@@ -107,7 +121,7 @@ cmd_up() {
   local env_name="${1:-}"
   resolve_env "$env_name"
   mkdir -p "$ROOT_DIR/output/build/ros-dev" "$ROOT_DIR/output/build/generated/policy-sdk"
-  docker compose -f "$COMPOSE_FILE" up -d --no-build --pull never "$SERVICE"
+  docker compose "${COMPOSE_ARGS[@]}" up -d --no-build --pull never "$SERVICE"
 }
 
 cmd_build() {
@@ -129,7 +143,7 @@ cmd_build() {
       return 2
     fi
     echo "使用指定镜像源构建: ${mirror}/${BASE_IMAGE_REPO}"
-    docker compose -f "$COMPOSE_FILE" build --build-arg "BASE_IMAGE=${mirror}/${BASE_IMAGE_REPO}" "$SERVICE"
+    docker compose "${COMPOSE_ARGS[@]}" build --build-arg "BASE_IMAGE=${mirror}/${BASE_IMAGE_REPO}" "$SERVICE"
     return $?
   fi
 
@@ -179,10 +193,10 @@ cmd_build() {
 
   if [[ "$selected_idx" -eq 0 ]]; then
     echo "连通性探测通过: 直连 Docker Hub (${BASE_IMAGE_DIRECT})"
-    docker compose -f "$COMPOSE_FILE" build "$SERVICE"
+    docker compose "${COMPOSE_ARGS[@]}" build "$SERVICE"
   else
     echo "连通性探测通过，选用镜像源: ${candidate_refs[$selected_idx]}"
-    docker compose -f "$COMPOSE_FILE" build --build-arg "BASE_IMAGE=${candidate_refs[$selected_idx]}" "$SERVICE"
+    docker compose "${COMPOSE_ARGS[@]}" build --build-arg "BASE_IMAGE=${candidate_refs[$selected_idx]}" "$SERVICE"
   fi
 }
 
@@ -191,11 +205,11 @@ cmd_exec() {
   resolve_env "$env_name"
   shift || true
   if [[ $# -eq 0 ]]; then
-    docker compose -f "$COMPOSE_FILE" exec "$SERVICE" bash
+    docker compose "${COMPOSE_ARGS[@]}" exec "$SERVICE" bash
   elif [[ ! -t 0 || ! -t 1 ]]; then
-    docker compose -f "$COMPOSE_FILE" exec -T "$SERVICE" "$@"
+    docker compose "${COMPOSE_ARGS[@]}" exec -T "$SERVICE" "$@"
   else
-    docker compose -f "$COMPOSE_FILE" exec "$SERVICE" "$@"
+    docker compose "${COMPOSE_ARGS[@]}" exec "$SERVICE" "$@"
   fi
 }
 
@@ -208,14 +222,14 @@ cmd_enter() {
 cmd_stop() {
   local env_name="${1:-}"
   resolve_env "$env_name"
-  docker compose -f "$COMPOSE_FILE" stop "$SERVICE"
+  docker compose "${COMPOSE_ARGS[@]}" stop "$SERVICE"
 }
 
 cmd_rm() {
   local env_name="${1:-}"
   resolve_env "$env_name"
-  docker compose -f "$COMPOSE_FILE" stop "$SERVICE"
-  docker compose -f "$COMPOSE_FILE" rm -f "$SERVICE"
+  docker compose "${COMPOSE_ARGS[@]}" stop "$SERVICE"
+  docker compose "${COMPOSE_ARGS[@]}" rm -f "$SERVICE"
 }
 
 cmd_viewer() {
@@ -228,7 +242,7 @@ cmd_viewer() {
     echo "错误: viewer 必须显式传入 --robot <id> --backend <id> --task <id>" >&2
     exit 2
   fi
-  docker compose -f "$COMPOSE_FILE" run --rm \
+  docker compose "${COMPOSE_ARGS[@]}" run --rm \
     -e DISPLAY="$DISPLAY" \
     -e XAUTHORITY=/tmp/.Xauthority \
     -v /tmp/.X11-unix:/tmp/.X11-unix:rw \

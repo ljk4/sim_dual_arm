@@ -10,7 +10,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     python3-venv \
     python3-jsonschema \
     python3-yaml \
+    python3-numpy \
+    python3-opencv \
     python3-colcon-common-extensions \
+    ros-jazzy-joy \
     ros-jazzy-rosbag2-py \
     ros-jazzy-rosbag2-storage-mcap \
     && rm -rf /var/lib/apt/lists/*

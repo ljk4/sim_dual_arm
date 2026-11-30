@@ -23,3 +23,5 @@
 ```
 
 更多用法见 [脚本入口与使用指南](../../docs/features/脚本入口与使用指南.md)。
+
+使用 `--role teleop` 启动实时手柄后端，采集流程见 [手柄遥操采集](../../docs/features/gamepad-teleop.md)。

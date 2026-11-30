@@ -77,7 +77,7 @@ def execution_identity(execution: ExecutionFeedback) -> tuple[object, ...]:
     )
 
 _TERMINAL = frozenset({"COMPLETED", "CANCELED", "FAILED"})
-_MAX_CONTROL_EVENTS = 4096
+_MAX_CONTROL_EVENTS = 8192
 
 
 class RuntimeCallbacks:
@@ -95,6 +95,8 @@ class RuntimeCallbacks:
         incoming = context_from_message(message.context)
         if context is not None and incoming.generation != context.generation:
             node._episode.report_control_fault("STALE_CONTEXT: backend restarted")
+        if context is not None and incoming == context and not message.ready:
+            node._episode.report_control_fault("BACKEND_NOT_READY")
         with node._condition:
             node._info = message
             node._condition.notify_all()
@@ -107,6 +109,8 @@ class RuntimeCallbacks:
         if context is None or context_from_message(message.context) != context:
             node._rejected += 1
             return
+        if message.fault_reason:
+            node._episode.report_control_fault(f"BACKEND_FAULT: {message.fault_reason}")
         names = list(message.joints.name)
         if names != list(node.config.profile.joint_names):
             node._episode.report_control_fault("STATE_JOINTS_DIFFER")

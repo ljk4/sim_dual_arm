@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Unified MuJoCo Robot API backend launcher (teacher, policy, or direct --config).
+# Unified MuJoCo Robot API backend launcher (teacher, policy, teleop, or direct --config).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -18,7 +18,7 @@ options:
   --robot <id>          robot id under shared/scenarios/<robot>/<backend>/<task>/
   --backend <id>        backend id under shared/scenarios/<robot>/<backend>/<task>/
   --task <id>           task id under shared/scenarios/<robot>/<backend>/<task>/
-  --role <role>         teacher | policy (scenario mode default: teacher)
+  --role <role>         teacher | policy | teleop (scenario mode default: teacher)
   --seed <int>          initial simulation seed (default: random)
   --run-id <id>         backend run id prefix
   --run-root <path>     override backend run root

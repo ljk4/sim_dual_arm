@@ -9,6 +9,7 @@
        lazily by capability; they must not be forced install dependencies. -->
   <exec_depend>rclpy</exec_depend><exec_depend>robot_api_msgs</exec_depend>
   <exec_depend>sensor_msgs</exec_depend><exec_depend>std_msgs</exec_depend>
+  <exec_depend>joy</exec_depend>
   <exec_depend>trajectory_msgs</exec_depend><exec_depend>rosbag2_py</exec_depend>
   <export><build_type>ament_python</build_type></export>
 </package>

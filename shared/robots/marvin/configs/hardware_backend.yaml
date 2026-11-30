@@ -1,0 +1,4 @@
+devices: /app/configs/devices.yaml
+control_constraints: ../profiles/control/marvin_control.yaml
+follower_config: ../profiles/control/marvin_follower_teleop.yaml
+stream: ../profiles/control/marvin_stream_teleop.yaml

@@ -1,0 +1,36 @@
+# Robot kinematics, workspace and gamepad control limits in SI units.
+urdf: urdf/Marvin_Stand_M6_2026.4.8.urdf
+root_link: ZJ_Robot_link
+arms:
+  left:
+    joints: [left_joint1, left_joint2, left_joint3, left_joint4, left_joint5, left_joint6, left_joint7]
+    urdf_joints: [Arm_L1_Joint, Arm_L2_Joint, Arm_L3_Joint, Arm_L4_Joint, Arm_L5_Joint, Arm_L6_Joint, Arm_L7_Joint]
+    tip_link: Arm_L_gripper_base
+    tcp_xyz: [0.0, -0.244, 0.0]
+    gripper_joint: left_gripper_width
+    workspace_min: [-1.2, -1.2, 0.735]
+    workspace_max: [1.2, 1.2, 2.2]
+  right:
+    joints: [right_joint1, right_joint2, right_joint3, right_joint4, right_joint5, right_joint6, right_joint7]
+    urdf_joints: [Arm_R1_Joint, Arm_R2_Joint, Arm_R3_Joint, Arm_R4_Joint, Arm_R5_Joint, Arm_R6_Joint, Arm_R7_Joint]
+    tip_link: Arm_R_gripper_base
+    tcp_xyz: [0.0, -0.244, 0.0]
+    gripper_joint: right_gripper_width
+    workspace_min: [-1.2, -1.2, 0.735]
+    workspace_max: [1.2, 1.2, 2.2]
+active_arm: right
+input_frame_rpy: [0.0, 0.0, 0.0]
+linear_speed_m_s: 0.06
+angular_speed_rad_s: 0.35
+fine_scale: 0.25
+deadzone: 0.12
+filter_time_s: 0.08
+input_timeout_s: 0.2
+max_position_error_m: 0.03
+max_rotation_error_rad: 0.2
+damping: 0.05
+position_gain: 3.0
+rotation_gain: 2.0
+nullspace_gain: 0.05
+max_joint_step_rad: 0.017453292519943295
+gripper_deadband_m: 0.0003

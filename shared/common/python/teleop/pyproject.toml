@@ -1,0 +1,12 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dual-arm-teleop"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = ["dual-arm-robot-contracts", "numpy>=1.26", "pydantic>=2"]
+
+[tool.setuptools.packages.find]
+where = ["src"]

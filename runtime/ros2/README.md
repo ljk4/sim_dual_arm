@@ -20,6 +20,8 @@ MCAP 录制使用 `zstd_fast` 原生无损块压缩；消息字节、主题和�
 
 示教与推理仿真后端在 `mujoco` 容器启动，用法见 [脚本入口与使用指南](../../docs/features/脚本入口与使用指南.md)。
 
+手柄采集使用 `scripts/record_teleop.sh`，仿真与真机操作见 [手柄遥操采集](../../docs/features/gamepad-teleop.md)。
+
 ## 目录结构
 
 - `ros/dual_arm_runtime/`：`dual_arm_runtime` 核心 Python 包。

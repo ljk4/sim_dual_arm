@@ -24,10 +24,13 @@ def sha(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 RECIPES = (
+    "hardware_backend",
     "simulation_teacher",
     "simulation_policy",
+    "simulation_teleop",
     "runtime_teacher",
     "runtime_policy",
+    "runtime_teleop",
     "campaign",
     "dataset",
     "training",

@@ -41,10 +41,13 @@ def test_valid_binding_resolves_every_declared_reference(scenario):
         "profiles.robot",
         "profiles.observation",
         "profiles.action",
+        "recipes.hardware_backend",
         "recipes.simulation_teacher",
         "recipes.simulation_policy",
+        "recipes.simulation_teleop",
         "recipes.runtime_teacher",
         "recipes.runtime_policy",
+        "recipes.runtime_teleop",
         "recipes.campaign",
         "recipes.dataset",
         "recipes.training",
@@ -68,8 +71,12 @@ def test_paths_and_records_are_cwd_independent(scenario, tmp_path, monkeypatch):
 
     assert first.path == second.path == scenario.binding_path.resolve()
     assert first.root == second.root == scenario.root.resolve()
-    assert first.references["profiles.robot"].record() == second.references["profiles.robot"].record()
-    assert first.references["profiles.robot"].path == (scenario.root / "profiles/robot.json").resolve()
+    assert (
+        first.references["profiles.robot"].record() == second.references["profiles.robot"].record()
+    )
+    assert first.references["profiles.robot"].path == (
+        scenario.root / "profiles/robot.json"
+    ).resolve()
     assert first.requirements("collection") == (
         "profiles.robot",
         "profiles.observation",
@@ -83,6 +90,8 @@ def test_paths_and_records_are_cwd_independent(scenario, tmp_path, monkeypatch):
 @pytest.mark.parametrize(
     ("field", "stage"),
     [
+        ("recipes.runtime_teleop", BindingStage.teleop),
+        ("recipes.simulation_teleop", BindingStage.teleop),
         ("recipes.campaign", BindingStage.collection),
         ("recipes.runtime_teacher", BindingStage.collection),
         ("recipes.dataset", BindingStage.learning),

@@ -22,7 +22,12 @@ def config(tmp_path):
 
 @pytest.mark.parametrize(
     ("count", "percent", "validation_positions"),
-    [(50, 10, [2, 16, 24, 26, 48]), (60, 10, [14, 16, 24, 30, 32, 38]), (50, 6, [24, 26, 48]), (2, 10, [1])],
+    [
+        (50, 10, [2, 16, 24, 26, 48]),
+        (60, 10, [14, 16, 24, 30, 32, 38]),
+        (50, 6, [24, 26, 48]),
+        (2, 10, [1]),
+    ],
 )
 def test_ordered_selection_is_partitioned_by_recipe(
     config, tmp_path, monkeypatch, count, percent, validation_positions
@@ -60,7 +65,9 @@ def test_ordered_selection_is_partitioned_by_recipe(
 @pytest.mark.parametrize("count", [2, 50])
 def test_selection_requires_complete_unpartitioned_unique_entries(config, count):
     selection = {"status": "SELECTED", "qualified": count}
-    with pytest.raises(ExportError, match=r"select\.qualified: expected at least 2 episodes, got 1"):
+    with pytest.raises(
+        ExportError, match=r"select\.qualified: expected at least 2 episodes, got 1"
+    ):
         dataset_mod._select_entries({**selection, "qualified": 1, "selected": []}, config)
     with pytest.raises(ExportError, match=r"select\.selected: expected an array"):
         dataset_mod._select_entries({**selection, "training": [], "validation": []}, config)
@@ -97,6 +104,24 @@ def test_validate_export_accepts_capture_labels_and_checks_png_pixels(config, tm
     assert facts["quality_qualified"] is True
     assert document["action_source"] == "teacher"
     assert rows[0]["label_backend_time_ns"] - rows[0]["observation_backend_time_ns"] == 50_000_000
+
+
+@pytest.mark.parametrize("test_only", (False, True))
+def test_teleop_source_is_accepted_only_with_real_backend_provenance(config, tmp_path, test_only):
+    attempt = tmp_path / "teleop-attempt"
+    make_export(attempt_dir=attempt, config=config, episode_id="teleop-example", seed=1,
+                frames=2, value=0.01, start_ns=1_000_000_000)
+    path = attempt / "export/labels.json"
+    labels = json.loads(path.read_text())
+    labels.update(action_source="teleop_gamepad", test_only=test_only)
+    path.write_text(json.dumps(labels))
+    entry = {"attempt_id": "teleop-example", "seed": 1, "attempt_dir": attempt, "global_index": 0}
+    if test_only:
+        with pytest.raises(ExportError, match="test_only=false"):
+            dataset_mod._predict_episode(entry, config, profile_hash(config))
+    else:
+        episode = dataset_mod._predict_episode(entry, config, profile_hash(config))
+        assert len(episode.rows) == 2
 
 
 def test_wrong_label_clock_png_hash_and_raw_times_are_rejected(config, tmp_path):

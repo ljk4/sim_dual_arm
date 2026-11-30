@@ -1,0 +1,32 @@
+# TianJi hardware teleoperation and LeRobot learning for Marvin handover.
+robot_id: marvin
+task_id: handover
+backend:
+  kind: hardware
+  implementation: tianji
+  task_type: handover
+runtime:
+  implementation: ros2
+learning:
+  implementation: lerobot
+  adapter: act
+teleop:
+  active_arm: left
+profiles:
+  robot: ../../mujoco/handover/profiles/robot/profile.json
+  observation: ../../../../robots/marvin/profiles/observations/marvin_rgb_joint.json
+  action: ../../../../robots/marvin/profiles/actions/marvin_joint_position.json
+recipes:
+  hardware_backend: ../../../../robots/marvin/configs/hardware_backend.yaml
+  runtime_teleop: ../../../../robots/marvin/configs/runtime_teleop.yaml
+  dataset: ../../mujoco/handover/configs/learning/act_dataset.yaml
+  training: ../../mujoco/handover/configs/learning/act_training.yaml
+  campaign: ../../mujoco/handover/configs/runtime/handover_campaign.yaml
+interfaces:
+  common_ros:
+    - robot_api_msgs
+source_roots:
+  - ../../../../robots/marvin
+  - ../../mujoco/handover
+artifact_roots:
+  - /data

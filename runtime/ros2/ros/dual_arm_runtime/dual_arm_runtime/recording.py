@@ -254,7 +254,7 @@ class EpisodeRecorder:
         }
 
     def _manifest_document(self, stats, files, recording_result, runtime_result, task_result):
-        return {
+        document = {
             "episode_id": self._episode_id,
             "run_id": self._run_id,
             "source": self._source,
@@ -280,6 +280,9 @@ class EpisodeRecorder:
             },
             "configuration": self._configuration,
         }
+        if self._configuration.get("action_source") == "teleop_gamepad":
+            document["control_source"] = "teleop_gamepad"
+        return document
 
     def _write_manifest(self, manifest: dict) -> None:
         validate_document(

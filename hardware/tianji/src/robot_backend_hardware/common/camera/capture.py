@@ -58,6 +58,7 @@ class RealSenseStream:
         self._config = config
         self._pipeline = None
         self._frame: Optional[np.ndarray] = None
+        self._frame_timestamp_s: float | None = None
         self._depth_frame: Optional[np.ndarray] = None
         self._lock = threading.Lock()
         self._running = False
@@ -170,6 +171,13 @@ class RealSenseStream:
         with self._lock:
             return self._frame.copy() if self._frame is not None else None
 
+    def get_frame_with_meta(self) -> tuple[np.ndarray | None, int, float | None]:
+        """Copy the RGB frame together with its atomic receipt metadata."""
+        with self._lock:
+            if self._frame is None:
+                return None, self._frame_count, None
+            return self._frame.copy(), self._frame_count, self._frame_timestamp_s
+
     def get_depth(self) -> Optional[np.ndarray]:
         with self._lock:
             return self._depth_frame.copy() if self._depth_frame is not None else None
@@ -186,9 +194,11 @@ class RealSenseStream:
                     img = np.asanyarray(color.get_data())
                     if self._remapper is not None:
                         img = self._remapper.remap(img)
+                    received_at = time.monotonic()
                     with self._lock:
                         self._frame = img
-                    self._frame_count += 1
+                        self._frame_timestamp_s = received_at
+                        self._frame_count += 1
 
                 if self._config.enable_depth:
                     depth = frames.get_depth_frame()

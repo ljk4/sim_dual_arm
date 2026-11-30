@@ -1,0 +1,29 @@
+# The scenario binding supplies the robot, observation and action profiles.
+control_constraints: ../profiles/control/marvin_control.yaml
+follower_config: ../profiles/control/marvin_follower_teleop.yaml
+robot_namespace: /robot
+action_source: teleop_gamepad
+
+lease_duration_ns: 2000000000
+renew_interval_ns: 500000000
+command_acceptance_ns: 500000000
+startup_timeout_s: 30.0
+call_timeout_s: 5.0
+command_timeout_s: 8.0
+
+reset:
+  enabled: false
+
+observation:
+  reliable: true
+  wall_arrival_timeout_s: 1.5
+  capacity: 32
+
+control:
+  submit_query_retries: 2
+  poll_interval_s: 0.02
+  stop_timeout_s: 8.0
+  terminal_timeout_s: 20.0
+
+teleop:
+  config: ../teleop.yaml

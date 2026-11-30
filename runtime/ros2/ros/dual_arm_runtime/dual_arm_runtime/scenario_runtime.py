@@ -19,6 +19,7 @@ from robot_contracts.project_paths import resolve_shared_root as _contracts_shar
 from dual_arm_runtime.simulation.scenario import configure_simulation_scenario
 
 ROLE_RECIPES = {
+    "teleop": ("runtime_teleop", "teleop"),
     "teacher": ("runtime_teacher", "collection"),
     "policy": ("runtime_policy", "inference"),
 }
@@ -86,7 +87,7 @@ def resolve_scenario_runtime(
 ) -> ScenarioRuntime:
     """Resolve one runtime role into a document ready for strict validation."""
     if role not in ROLE_RECIPES:
-        raise ScenarioRuntimeError("role must be 'teacher' or 'policy'")
+        raise ScenarioRuntimeError("role must be 'teacher', 'policy' or 'teleop'")
     recipe_field, stage = ROLE_RECIPES[role]
     if seed is not None and (not isinstance(seed, int) or isinstance(seed, bool)):
         raise ScenarioRuntimeError("seed must be an integer")
@@ -127,6 +128,15 @@ def resolve_scenario_runtime(
         "recipe": reference.record(),
     }
     _override_profile_paths(document, resolved)
+    if role == "teleop":
+        teleop = dict(document.get("teleop") or {})
+        teleop["task_id"] = resolved.binding.task_id
+        teleop["overrides"] = dict(resolved.binding.teleop)
+        document["teleop"] = teleop
+        document["reset"] = {
+            "enabled": resolved.binding.backend.kind == "simulation",
+            "seed": seed or 0,
+        }
     try:
         teacher_api = configure_simulation_scenario(document, resolved, role=role)
     except ValueError as error:

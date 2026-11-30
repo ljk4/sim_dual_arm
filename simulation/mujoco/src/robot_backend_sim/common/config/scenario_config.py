@@ -26,6 +26,7 @@ from robot_contracts.project_paths import resolve_shared_root as _contracts_shar
 ROLE_RECIPES = {
     "teacher": ("simulation_teacher", "collection"),
     "policy": ("simulation_policy", "inference"),
+    "teleop": ("simulation_teleop", "teleop"),
 }
 
 
@@ -95,7 +96,7 @@ def _select(
     *, robot: str, backend: str, task: str, role: str, shared_root: Path | None
 ) -> tuple[dict[str, Any], Path, dict[str, Any], ResolvedBinding]:
     if role not in ROLE_RECIPES:
-        raise ScenarioError("role must be 'teacher' or 'policy'")
+        raise ScenarioError("role must be 'teacher', 'policy' or 'teleop'")
     recipe_field, stage = ROLE_RECIPES[role]
     _root, resolved = _load_scenario_binding(robot, backend, task, shared_root)
     if getattr(resolved.binding.recipes, recipe_field) is None:

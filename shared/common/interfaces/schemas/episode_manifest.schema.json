@@ -3,6 +3,9 @@
   "type": "object",
   "additionalProperties": false,
   "properties": {
+    "control_source": {
+      "const": "teleop_gamepad"
+    },
     "episode_id": {
       "type": "string",
       "minLength": 1

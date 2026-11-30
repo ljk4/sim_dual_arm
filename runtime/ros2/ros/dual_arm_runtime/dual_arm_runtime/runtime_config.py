@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Annotated, Any, Literal
-
-from collections.abc import Sequence
 
 from pydantic import BeforeValidator, Field, model_validator
 from robot_contracts.models import ContractError, RobotProfile
@@ -158,6 +157,21 @@ class PolicyConfig(StrictMappingModel):
         return self
 
 
+class TeleopConfig(StrictMappingModel):
+    """Local input configuration and timing for manually accepted teleoperation."""
+
+    config: NonEmptyStr
+    overrides: dict[str, Any] = Field(default_factory=dict)
+    task_id: NonEmptyStr = "teleop"
+    action_period_ns: Annotated[
+        int, Field(strict=True, ge=STREAM_PERIOD_NS, le=STREAM_PERIOD_NS)
+    ] = STREAM_PERIOD_NS
+    initial_lead_ns: PositiveInt = 100_000_000
+    total_wall_deadline_s: Annotated[PositiveFloat, Field(le=180.0)] = 180.0
+    task_sim_budget_ns: Annotated[PositiveInt, Field(le=MAX_TASK_BUDGET_NS)] = 300_000_000_000
+    joy_topic: NonEmptyStr = "/teleop/joy"
+
+
 class RuntimeRecipe(StrictMappingModel):
     robot_profile: NonEmptyStr
     observation_schema: NonEmptyStr
@@ -175,13 +189,14 @@ class RuntimeRecipe(StrictMappingModel):
     reset: ResetConfig = ResetConfig()
     observation: ObservationConfig
     control: ControlConfig
-    action_source: Annotated[str, Field(pattern=r"^(policy|teacher)$")]
+    action_source: Literal["policy", "teacher", "teleop_gamepad"]
     # Explicit capability identifier for a scenario Teacher wire extension.
     # It is required for teacher mode and absent for policy runs.
     teacher_api: NonEmptyStr | None = None
     follower_config: NonEmptyStr | None = Field(default=None, exclude=True)
     policy: PolicyConfig | None = None
     teacher: TeacherConfig | None = None
+    teleop: TeleopConfig | None = None
     follower: FollowerConfig | None = Field(default=None, exclude=True)
     logging: LogSettings = LogSettings()
     recording: RecordingSettings = RecordingSettings()
@@ -222,6 +237,10 @@ class RuntimeRecipe(StrictMappingModel):
             raise contract_error("policy", "policy section requires action_source=policy")
         if self.action_source != "teacher" and self.teacher is not None:
             raise contract_error("teacher", "teacher section requires action_source=teacher")
+        if (self.action_source == "teleop_gamepad") != (self.teleop is not None):
+            raise contract_error("teleop", "teleop_gamepad requires exactly one teleop block")
+        if self.teleop is not None and (self.follower is None or self.follower.target_count != 2):
+            raise contract_error("follower_config", "teleop requires two 50 ms targets per block")
         if (self.policy is not None or self.teacher is not None) and self.follower is None:
             raise contract_error(
                 "follower_config", "policy/teacher action sources require follower config"
@@ -278,6 +297,7 @@ class RuntimeConfiguration(StrictMappingModel):
     control_document: dict[str, Any]
     snapshot_json: str = Field(exclude=True, repr=False)
     selection: dict[str, Any] | None = None
+    teleop_settings: dict[str, Any] | None = None
     configuration_source: str = ""
 
     snapshot = property(lambda self: json.loads(self.snapshot_json))
@@ -389,6 +409,17 @@ def load_runtime_configuration_document(
     control_path = _referenced(document, "control_constraints", base_dir, label)
     schema_root = project_path("shared/common/interfaces/schemas", project_root)
     profile = load_profile(profile_path, schema_root)
+    teleop_settings = None
+    if isinstance(document.get("teleop"), dict):
+        from robot_teleop.config import load_teleop_settings
+
+        teleop = dict(document["teleop"])
+        teleop_path = (base_dir / teleop["config"]).resolve()
+        teleop["config"] = str(teleop_path)
+        teleop_settings = load_teleop_settings(teleop_path, teleop.get("overrides")).model_dump(
+            mode="json"
+        )
+        document = {**document, "teleop": teleop}
     observation_document = _load(observation_path)
     action_document = _load(action_path)
     control_document = _load(control_path)
@@ -454,6 +485,7 @@ def load_runtime_configuration_document(
         "recipe": effective,
         "selection": selection,
         "configuration_source": source,
+        "teleop_settings": teleop_settings,
     }
     return RuntimeConfiguration(
         recipe=recipe,
@@ -463,6 +495,7 @@ def load_runtime_configuration_document(
         snapshot_json=json.dumps(snapshot, sort_keys=True, separators=(",", ":"), allow_nan=False),
         selection=selection,
         configuration_source=source,
+        teleop_settings=teleop_settings,
     )
 
 
@@ -470,9 +503,7 @@ def control_limits(configuration: RuntimeConfiguration) -> tuple[float, ...]:
     names = configuration.control_document.get("joint_names")
     limits = configuration.control_document.get("max_accelerations")
     if list(names or ()) != list(configuration.profile.joint_names):
-        raise ContractError(
-            "SCHEMA_MISMATCH", "control joint_names differ from the robot profile"
-        )
+        raise ContractError("SCHEMA_MISMATCH", "control joint_names differ from the robot profile")
     if not isinstance(limits, list) or len(limits) != len(configuration.profile.joints):
         raise ContractError(
             "SCHEMA_MISMATCH", "control max_accelerations must match the profile joints"
@@ -480,9 +511,7 @@ def control_limits(configuration: RuntimeConfiguration) -> tuple[float, ...]:
     result: list[float] = []
     for index, value in enumerate(limits):
         if isinstance(value, bool) or not isinstance(value, int | float):
-            raise ContractError(
-                "SCHEMA_MISMATCH", f"max_accelerations[{index}] must be a number"
-            )
+            raise ContractError("SCHEMA_MISMATCH", f"max_accelerations[{index}] must be a number")
         number = float(value)
         if not number >= 0.0:
             raise ContractError(

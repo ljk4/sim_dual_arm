@@ -13,6 +13,7 @@ pythonpath = [
   "shared/common/python/contracts/src",
   "shared/common/python/run_logging/src",
   "shared/common/python/trajectory/src",
+  "shared/common/python/teleop/src",
   "simulation/mujoco/src",
   "hardware/tianji/src",
   "runtime/ros2/ros/dual_arm_runtime",

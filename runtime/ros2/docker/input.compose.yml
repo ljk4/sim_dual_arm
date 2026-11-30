@@ -1,0 +1,14 @@
+# env.sh enables this overlay when the host input subsystem is available.
+services:
+  runtime:
+    volumes:
+      - type: bind
+        source: /dev/input
+        target: /dev/input
+        read_only: false
+        bind:
+          create_host_path: false
+    device_cgroup_rules:
+      - 'c 13:* rmw'
+    group_add:
+      - "${RUNTIME_INPUT_GID:?Set the host input group GID through env.sh}"
