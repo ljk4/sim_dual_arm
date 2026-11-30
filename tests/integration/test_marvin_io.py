@@ -92,15 +92,15 @@ def test_gripper_opening_and_closure_run_in_opposite_directions(scene, profile):
     model = scene.model
     data = scene.data
     assert scene.gripper_ctrl(scene.gripper_open_total) == pytest.approx(0.0)
-    assert scene.gripper_ctrl(scene.gripper_closed_total) == pytest.approx(0.08)
+    assert scene.gripper_ctrl(scene.gripper_closed_total) == pytest.approx(0.09)
 
     opened = io.measure().positions[7]
     assert opened == pytest.approx(scene.gripper_open_total, abs=5e-4)
     target = list(profile.initial_positions)
     target[7] = scene.gripper_closed_total
-    io.apply_targets(target)
     closing_velocity = None
     for _ in range(1000):
+        io.apply_targets(target)
         mujoco.mj_step(model, data)
         measurement = io.measure()
         if closing_velocity is None and abs(measurement.velocities[7]) > 1e-4:
@@ -112,9 +112,9 @@ def test_gripper_opening_and_closure_run_in_opposite_directions(scene, profile):
 
     target = list(profile.initial_positions)
     target[7] = scene.gripper_open_total
-    io.apply_targets(target)
     opening_velocity = None
     for _ in range(1000):
+        io.apply_targets(target)
         mujoco.mj_step(model, data)
         measurement = io.measure()
         if opening_velocity is None and abs(measurement.velocities[7]) > 1e-4:
@@ -159,11 +159,14 @@ def test_gripper_feedforward_uses_negative_opening_rate(scene, profile):
     velocities = [0.0] * 16
     actuator = scene.indices.robot.gripper_actuator_ids["left"]
     base = scene.gripper_ctrl(positions[7])
+    flush_steps = scene.config.robot.servo_dynamics.gripper_delay_steps + 1
     velocities[7] = 0.01
-    io.apply_reference(positions, velocities)
+    for _ in range(flush_steps):
+        io.apply_reference(positions, velocities)
     assert scene.data.ctrl[actuator] < base
     velocities[7] = -0.01
-    io.apply_reference(positions, velocities)
+    for _ in range(flush_steps):
+        io.apply_reference(positions, velocities)
     assert scene.data.ctrl[actuator] > base
 
 
@@ -213,8 +216,8 @@ def test_contact_binding_uses_the_named_marvin_fingers(scene, profile):
     )
     assert tuple(name for name, _body_id in binding.object_bodies) == ("block",)
     for side, prefix in (("left", "L"), ("right", "R")):
-        assert binding.finger(side, 1).body_name == f"Arm_{prefix}10_Link"
-        assert binding.finger(side, 2).body_name == f"Arm_{prefix}11_Link"
+        assert binding.finger(side, 1).body_name == f"Arm_{prefix}_finger1"
+        assert binding.finger(side, 2).body_name == f"Arm_{prefix}_finger2"
 
 
 def test_wrong_profile_limits_are_rejected(scene, profile):

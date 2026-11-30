@@ -155,13 +155,11 @@ def fit_servo_dynamics(
     fdb_aligned = fdb_g[arm_delay:] if arm_delay > 0 and len(cmd_g) > arm_delay else fdb_g
     req_delta = np.abs(cmd_aligned[1:] - fdb_aligned[:-1])
     act_step = np.abs(fdb_aligned[1:] - fdb_aligned[:-1])
-    clamped = (req_delta > 1.25 * act_step) & (act_step > 1e-4)
+    clamped = (req_delta > 1.5 * act_step) & (act_step > 0.005)
     if np.any(clamped):
         max_step = float(np.median(act_step[clamped]))
     else:
-        active_cols = [j for j in range(n_joints) if float(np.ptp(cmd_g[:, j])) > 1e-4]
-        active_steps = act_step[:, active_cols] if active_cols else act_step
-        max_step = float(np.percentile(active_steps, 99.0)) if active_steps.size else 0.05
+        max_step = math.radians(1.0)  # APEX default 1.0 deg/step safety limit when excitation stays unsaturated
 
     if gripper_timestamps_s is not None and g_cmd_m is not None and g_fdb_m is not None:
         g_delay, g_deadband = _identify_gripper_params(
@@ -210,23 +208,33 @@ def _run_live_airborne_excitation(
 
     cfg = load_config(config_path)
     devices = build_devices(cfg)
-    devices.start_all()
+    arms = devices.arms
+    gripper = devices.grippers[side]
+    arms.start()
+    gripper.start()
     try:
-        arms = devices.arms
-        gripper = devices.grippers[side]
         cmd_key = CmdKey.LEFTARM_CMD_JOINT_POS if side == "left" else CmdKey.RIGHTARM_CMD_JOINT_POS
         state_key = StateKey.LEFTARM_STATE_JOINT_POS if side == "left" else StateKey.RIGHTARM_STATE_JOINT_POS
 
-        q0_deg: np.ndarray | None = None
-        for _ in range(50):
+        q0_left_deg: np.ndarray | None = None
+        q0_right_deg: np.ndarray | None = None
+        for _ in range(150):
             st = arms.poll_state()
-            if state_key in st:
-                q0_deg = st[state_key].copy()
+            if StateKey.LEFTARM_STATE_JOINT_POS in st:
+                q0_left_deg = st[StateKey.LEFTARM_STATE_JOINT_POS].copy()
+            if StateKey.RIGHTARM_STATE_JOINT_POS in st:
+                q0_right_deg = st[StateKey.RIGHTARM_STATE_JOINT_POS].copy()
+            if q0_left_deg is not None and q0_right_deg is not None:
                 break
             time.sleep(0.02)
-        if q0_deg is None:
-            raise RuntimeError(f"No live UDP state for {side} arm")
+        if q0_left_deg is None or q0_right_deg is None:
+            raise RuntimeError(
+                f"No live UDP state for both arms (left={q0_left_deg is not None}, right={q0_right_deg is not None})"
+            )
+        if arms.faulted_arms():
+            raise RuntimeError(f"Arms have active faults before excitation: {arms.faulted_arms()}")
 
+        q0_deg = q0_left_deg if side == "left" else q0_right_deg
         arms.set_motion_mode(MotionMode.ONLINE_TRACKING, CommandSpace.JOINT)
         ts_list: list[float] = []
         q_cmd_list: list[list[float]] = []
@@ -234,15 +242,20 @@ def _run_live_airborne_excitation(
 
         t0 = time.monotonic()
         step = 0
+        total_duration_s = duration_s + 0.5
         while True:
             now = time.monotonic() - t0
-            if now >= duration_s:
+            if now >= total_duration_s:
                 break
-            offset = amplitude_deg * np.sin(2.0 * np.pi * freq_hz * now)
+            offset = amplitude_deg * np.sin(2.0 * np.pi * freq_hz * now) if now < duration_s else 0.0
             target_deg = q0_deg.copy()
             target_deg[5] += offset
             target_deg[6] += offset
-            arms.send_cmd({cmd_key: target_deg})
+            cmd_payload = {
+                CmdKey.LEFTARM_CMD_JOINT_POS: target_deg if side == "left" else q0_left_deg,
+                CmdKey.RIGHTARM_CMD_JOINT_POS: target_deg if side == "right" else q0_right_deg,
+            }
+            arms.send_cmd(cmd_payload)
             st = arms.poll_state()
             if state_key in st:
                 ts_list.append(now)
@@ -254,6 +267,8 @@ def _run_live_airborne_excitation(
                 time.sleep(sleep_for)
 
         arms.set_motion_mode(MotionMode.TRAJECTORY, CommandSpace.JOINT)
+        if arms.faulted_arms():
+            raise RuntimeError(f"Arm fault detected after excitation: {arms.faulted_arms()}")
 
         # Safe gripper micro-step sweep
         g_ts: list[float] = []
@@ -270,8 +285,20 @@ def _run_live_airborne_excitation(
                     g_cmd.append(target_mm / 1000.0)
                     g_fdb.append(gst.position_mm / 1000.0)
                 time.sleep(control_dt_s)
+
+        # Safely reopen gripper before disabling power
+        gripper.set(GripperCommand(position_mm=85.0, speed_pct=20.0, force_pct=25.0))
+        reopen_deadline = time.monotonic() + 6.0
+        while time.monotonic() < reopen_deadline:
+            gst = gripper.get()
+            if gst.valid and abs(float(gst.position_mm) - 85.0) <= 2.5:
+                break
+            time.sleep(control_dt_s)
     finally:
-        devices.stop_all()
+        try:
+            gripper.stop()
+        finally:
+            arms.stop()
 
     return {
         "timestamps_s": ts_list,
@@ -325,6 +352,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         g_fdb_m=raw.get("g_fdb_m"),
     )
     payload = asdict(res)
+    payload["raw_trajectory"] = raw
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
     print(

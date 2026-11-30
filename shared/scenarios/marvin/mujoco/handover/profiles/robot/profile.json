@@ -25,7 +25,7 @@
       "min": -3.1067,
       "max": 3.1067,
       "max_velocity": 0.8,
-      "initial": 0.6
+      "initial": -0.6
     },
     {
       "name": "left_joint4",
@@ -49,7 +49,7 @@
       "min": -1.0472,
       "max": 1.0472,
       "max_velocity": 0.8,
-      "initial": -0.25
+      "initial": 0.25
     },
     {
       "name": "left_joint7",
@@ -89,7 +89,7 @@
       "min": -3.1067,
       "max": 3.1067,
       "max_velocity": 0.8,
-      "initial": -0.6
+      "initial": 0.6
     },
     {
       "name": "right_joint4",
@@ -105,7 +105,7 @@
       "min": -3.1067,
       "max": 3.1067,
       "max_velocity": 0.8,
-      "initial": 0.45
+      "initial": -0.45
     },
     {
       "name": "right_joint6",
@@ -138,21 +138,21 @@
       "width": 320,
       "height": 240,
       "frame_id": "cam_high_optical_frame",
-      "calibration_digest": "f22ebb65ec62dd6aed86e593a5185fa0556a4a715b786350392611590fb44e47"
+      "calibration_digest": "47beba260e38d0f5a721ffa4f714d15d49a7ac1ec5ea931fb84a0a8d6aaa1b9e"
     },
     {
       "name": "cam_left_wrist",
       "width": 320,
       "height": 240,
       "frame_id": "cam_left_wrist_optical_frame",
-      "calibration_digest": "1fbfca62d73ab05ff58201e746bfccf39f668366322ee515852adb86a31b443a"
+      "calibration_digest": "1bfbf98ebb90074b5737203e85ba6909447d1bc51af6689730db08cae57cee7b"
     },
     {
       "name": "cam_right_wrist",
       "width": 320,
       "height": 240,
       "frame_id": "cam_right_wrist_optical_frame",
-      "calibration_digest": "845e5c0c88f1080f8f4af493026fc4d48e6da7befa39aec2140095598a9b447b"
+      "calibration_digest": "ae3b78b53c70924cdee500c784d1be20403e662f79fec7dbbcb40230f2f2f98a"
     }
   ]
 }

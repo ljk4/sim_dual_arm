@@ -22,10 +22,11 @@ logger = logging.getLogger(__name__)
 class ApexClient:
     """Apex 机械臂 TCP 命令通道客户端"""
 
-    def __init__(self, host: str, port: int = TCP_PORT, timeout: float = 10.0):
+    def __init__(self, host: str, port: int = TCP_PORT, timeout: float = 10.0, *, enable_udp: bool = True):
         self._host = host
         self._port = port
         self._timeout = timeout
+        self._enable_udp = bool(enable_udp)
         self._sock: Optional[socket.socket] = None
         self._file = None
         self._seq = 0
@@ -53,11 +54,14 @@ class ApexClient:
         except OSError as e:
             raise ConnectionError(f"无法连接到 {self._host}:{self._port}: {e}")
 
-        # 先绑定 UDP 9101，再 connect（避免服务端开始推送时客户端尚未监听）
-        client_ip = self._sock.getsockname()[0]
-        self._start_rt_channel(RT_DEFAULT_FREQ_HZ)
+        if self._enable_udp:
+            # 先绑定 UDP 9101，再 connect（避免服务端开始推送时客户端尚未监听）
+            client_ip = self._sock.getsockname()[0]
+            self._start_rt_channel(RT_DEFAULT_FREQ_HZ)
+            resp = self._send("connect", udp_ip=client_ip)
+        else:
+            resp = self._send("connect")
 
-        resp = self._send("connect", udp_ip=client_ip)
         self._arms = resp.get("arms", [])
         self._dof = resp.get("dof", 7)
         self._version = resp.get("version", 1)
@@ -381,6 +385,26 @@ class ApexClient:
         positions = list(arms_data[0].get("jointState", {}).get("positions", []))
         if len(positions) != self._dof:
             raise TimeoutError(f"UDP 无臂 {arm} 的完整关节位置")
+        return positions
+
+    def get_state_tcp(self, arm: str = "") -> dict:
+        """Direct TCP get_state query, avoiding UDP :9101 port contention."""
+        resp = self._send("get_state")
+        if not arm:
+            return resp
+        out = dict(resp)
+        out["arms"] = [a for a in resp.get("arms", []) if a.get("arm") == arm]
+        return out
+
+    def get_joint_positions_tcp(self, arm: str) -> List[float]:
+        """Read current joint positions (deg) over TCP get_state."""
+        state = self.get_state_tcp(arm=arm)
+        arms_data = state.get("arms", [])
+        if not arms_data:
+            raise TimeoutError(f"TCP get_state 无臂 {arm} 的状态")
+        positions = list(arms_data[0].get("jointState", {}).get("positions", []))
+        if len(positions) != self._dof:
+            raise TimeoutError(f"TCP get_state 无臂 {arm} 的完整关节位置")
         return positions
 
     # ------------------------------------------------------------------

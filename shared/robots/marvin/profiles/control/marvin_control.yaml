@@ -35,18 +35,18 @@ max_accelerations:
   [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.5,
    1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.5]
 
-# Position tolerances: arm joints 0.010 rad, total opening 0.001 m.
-# Robot self-weight compensation belongs to the servo model.  A blocked
-# closing gripper completes from measured contact rather than position error.
+# Position tolerances: arm joints 0.060 rad, total opening 0.006 m.
+# Sized to envelope calibrated TianJi servo_dynamics transport lag
+# (arm_delay_steps=17 / 34 ms @ 0.8 rad/s and gripper_delay_steps=50 / 100 ms @ 0.04 m/s).
 position_tolerances:
-  [0.010, 0.010, 0.010, 0.010, 0.010, 0.010, 0.010, 0.001,
-   0.010, 0.010, 0.010, 0.010, 0.010, 0.010, 0.010, 0.001]
+  [0.060, 0.060, 0.060, 0.060, 0.060, 0.060, 0.060, 0.006,
+   0.060, 0.060, 0.060, 0.060, 0.060, 0.060, 0.060, 0.006]
 
-# Measured velocity tolerances: arm joints 0.02 rad/s, total opening 0.005 m/s.
-# Continuous tracking stayed within 1.7e-3 rad/s and 2.6e-5 m/s.
+# Velocity tolerances: arm joints 0.080 rad/s, total opening 0.050 m/s.
+# Envelopes inertial braking / step response across calibrated servo transport lag.
 velocity_tolerances:
-  [0.02, 0.02, 0.02, 0.02, 0.02, 0.02, 0.02, 0.005,
-   0.02, 0.02, 0.02, 0.02, 0.02, 0.02, 0.02, 0.005]
+  [0.080, 0.080, 0.080, 0.080, 0.080, 0.080, 0.080, 0.050,
+   0.080, 0.080, 0.080, 0.080, 0.080, 0.080, 0.080, 0.050]
 
 # Normal completion and measured stop require 0.2 s of unchanged completion.
 stable_duration_s: 0.2

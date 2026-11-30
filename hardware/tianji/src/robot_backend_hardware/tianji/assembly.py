@@ -14,6 +14,18 @@ class TianJiDevices:
     grippers: dict[str, Changingtek90C]
     cameras: MultiCameraCapture
 
+    def start_all(self) -> None:
+        self.arms.start()
+        for gripper in self.grippers.values():
+            gripper.start()
+        self.cameras.start_all()
+
+    def stop_all(self) -> None:
+        self.cameras.stop_all()
+        for gripper in self.grippers.values():
+            gripper.stop()
+        self.arms.stop()
+
 
 def build_devices(config: TianJiSettings) -> TianJiDevices:
     grippers = {}

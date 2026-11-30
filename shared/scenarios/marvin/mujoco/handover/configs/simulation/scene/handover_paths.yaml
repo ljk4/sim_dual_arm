@@ -74,10 +74,10 @@ approach:
   right_wait_tilt_deg: 20.0
 
 handover:
-  block_center_offset_m: [0.0, 0.0, 0.105]
+  block_center_offset_m: [0.0, 0.0, 0.112]
 
 retreat:
-  left_tcp_position_m: [0.42, 0.40, 0.95]
+  left_tcp_position_m: [0.52, 0.32, 0.95]
 
 transport:
   # The right hand rotates the block -60 degrees about the vertical while

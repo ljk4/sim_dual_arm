@@ -10,6 +10,7 @@
 | [数据采集、并行录制与模型离线诊断](data-and-model-diagnostics.md) | `runtime`（录制）· `learning`（数据与模型） | 多容器隔离并行示教录制（4 路 3.2 倍吞吐）、Parquet/MCAP/Oracle Follower 100% 物理回放验证、阶段末等待静止帧（32%–47%）导致的单帧模型“近端等待、远端运动”分布特征、按轴有界输出准入（`max_prediction_corrections`）与绝对时间戳凸包融合 |
 | [推理窗口调度、过渡重定时与轨迹跟随控制](inference-trajectory-execution.md) | `runtime` · `shared/trajectory` · `simulation/motion` | `target_count=20`（1.0 s）执行窗口与等待态尾部推进、仅限 Policy 的全 16 轴显式过渡重定时与非最终块可刹停边界（`_stop_bounds`）、左右臂跟随偏差预算对称化、分段轨迹提交与本地制动、复位后 2.0 s 稳态等待与首次物理停止原因保留 |
 | [仿真接触物理、夹持跟踪与任务评价器](simulation-physics-and-evaluators.md) | `simulation/physics` · `tasks` · `runtime/offline` | 自由物体 `condim=4` 扭转摩擦修复（消除搬运 90° 翻转）与轻物体禁用 `noslip_iterations`、`efc_address >= 0` 有效接触过滤、双指有效夹持预载豁免与零速度容差统一、堆叠局部系 `R.T @ delta` 投影、交接任务箱底 geom 支撑与四阶段空中交接状态机（含离桌参考位姿锁死与左手释放移交修复） |
+| [天机真机 Real2Sim 标定、系统辨识与仿真对齐](real2sim-tianji-calibration.md) | `hardware/tianji` · `simulation/marvin` · `shared/robots` | URDF 轴向反转与 `401 mm` 肩宽判定、D435i `fovy=42.0°` 去黑边、90C 软垫零位与四连杆闭合指长 `0.244/0.262 m`、`table.top_z=0.725 m`、UDP `:9101` 冲突改用纯 TCP 轮询 + 网页预览引导、Sys-ID（`+1/+2 ms`）与 `320×240` 重投影（`0.007–1.389 px`）对齐 |
 
 ## 维护准则
 

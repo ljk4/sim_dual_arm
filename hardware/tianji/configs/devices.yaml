@@ -39,7 +39,7 @@ cameras:
     enabled: true
     target_width: 320
     target_height: 240
-    target_fovy_deg: 55.0
+    target_fovy_deg: 42.0
 - name: cam_left_wrist
   backend: realsense
   serial_number: '260322278061'

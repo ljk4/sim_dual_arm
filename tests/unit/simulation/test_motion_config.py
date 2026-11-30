@@ -45,8 +45,8 @@ def test_candidate_initial_values_and_si_configuration():
     config = load_control_config(CONFIG_PATH)
     assert config.joint_names == CONTROL_JOINT_NAMES
     assert config.max_accelerations == ((1.0,) * 7 + (0.5,) + (1.0,) * 7 + (0.5,))
-    assert config.position_tolerances == ((0.010,) * 7 + (0.001,)) * 2
-    assert config.velocity_tolerances == ((0.020,) * 7 + (0.005,)) * 2
+    assert config.position_tolerances == ((0.060,) * 7 + (0.006,)) * 2
+    assert config.velocity_tolerances == ((0.080,) * 7 + (0.050,)) * 2
     assert config.stable_duration_s == pytest.approx(0.2)
     assert config.stable_duration_ns == 200_000_000
     assert config.settle_timeout_ns == 2_000_000_000

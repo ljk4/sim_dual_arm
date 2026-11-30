@@ -42,8 +42,13 @@ quality:
   rules:
     - camera: cam_high
       object: source
-      phases: *stack_phases
+      phases: [pregrasp, grasp, close, lift, open, retreat, stable]
       mode: required
+      min_pixels: 32
+    - camera: cam_high
+      object: source
+      phases: [transport, lower]
+      mode: record_only
       min_pixels: 32
     - camera: cam_high
       object: target

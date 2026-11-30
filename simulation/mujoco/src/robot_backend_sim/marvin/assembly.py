@@ -55,7 +55,7 @@ PAD_CONTACT_FRICTION = (1.2, 0.02, 0.0002)
 # POSITION mode even when pad_inward_offset_m > 0.
 SELF_EXCLUSION_PAIRS = ((5, 7),)
 _MUJOCO_STL_FACE_LIMIT = 200_000
-TCP_Y_OFFSET_M = -0.236
+TCP_Y_OFFSET_M = -0.244
 PAD_INNER_Z_OPEN_M = 0.045
 
 
@@ -349,8 +349,8 @@ def _add_gripper_assembly(
             finger_body.add_geom(
                 name=f"Arm_{prefix}_tactile_shell{idx}",
                 type=mujoco.mjtGeom.mjGEOM_BOX,
-                pos=[0.0, -0.217, sign * (0.0555 - inward)],
-                size=[0.011, 0.019, 0.008],
+                pos=[0.0, -0.2245, sign * (0.0575 - inward)],
+                size=[0.010, 0.0195, 0.0075],
                 rgba=dark_grey,
                 contype=1,
                 conaffinity=1,
@@ -358,8 +358,8 @@ def _add_gripper_assembly(
             pad_geom = finger_body.add_geom(
                 name=f"Arm_{prefix}_finger{idx}_pad",
                 type=mujoco.mjtGeom.mjGEOM_BOX,
-                pos=[0.0, -0.223, sign * (0.047 - inward)],
-                size=[0.012, 0.012, 0.002],
+                pos=[0.0, -0.2325, sign * (0.0475 - inward)],
+                size=[0.010, 0.0115, 0.0025],
                 rgba=gel_black,
                 contype=1,
                 conaffinity=1,
@@ -466,7 +466,7 @@ def _add_sites(spec: mujoco.MjSpec, config: MarvinRobotConfig) -> None:
             sign = 1.0 if idx == 1 else -1.0
             spec.body(f"Arm_{prefix}_finger{idx}").add_site(
                 name=f"Arm_{prefix}_pad{idx}_inner",
-                pos=[0.0, -0.223, sign * (PAD_INNER_Z_OPEN_M - inward)],
+                pos=[0.0, -0.2325, sign * (PAD_INNER_Z_OPEN_M - inward)],
                 size=[0.004, 0.0, 0.0],
             )
 

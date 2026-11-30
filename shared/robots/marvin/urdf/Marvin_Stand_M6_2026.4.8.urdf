@@ -211,7 +211,7 @@
     <child
       link="Arm_R3_Link" />
     <axis
-      xyz="0 0 -1" />
+      xyz="0 0 1" />
     <limit
       lower="-3.1067"
       upper="3.1067"
@@ -327,7 +327,7 @@
     <child
       link="Arm_R5_Link" />
     <axis
-      xyz="0 0 -1" />
+      xyz="0 0 1" />
     <limit
       lower="-3.1067"
       upper="3.1067"
@@ -437,7 +437,7 @@
     type="revolute">
     <origin
       xyz="0 0 0"
-      rpy="1.5708 -1.5708 0" />
+      rpy="1.5707963267949 -1.5707963267949 0" />
     <parent
       link="Arm_R6_Link" />
     <child
@@ -593,8 +593,8 @@
     name="Arm_L1_Joint"
     type="revolute">
     <origin
-      xyz="-0.0013483 0.2005 1.121"
-      rpy="-1.5708 0 0" />
+      xyz="0 0.2005 1.121"
+      rpy="-1.5707963267949 0 0" />
     <parent
       link="ZJ_Robot_link" />
     <child
@@ -716,7 +716,7 @@
     <child
       link="Arm_L3_Link" />
     <axis
-      xyz="0 0 -1" />
+      xyz="0 0 1" />
     <limit
       lower="-3.1067"
       upper="3.1067"
@@ -890,7 +890,7 @@
     <child
       link="Arm_L6_Link" />
     <axis
-      xyz="0 0 -1" />
+      xyz="0 0 1" />
     <limit
       lower="-1.0472"
       upper="1.0472"
@@ -942,7 +942,7 @@
     type="revolute">
     <origin
       xyz="0 0 0"
-      rpy="1.5708 -1.5708 0" />
+      rpy="1.5707963267949 -1.5707963267949 0" />
     <parent
       link="Arm_L6_Link" />
     <child

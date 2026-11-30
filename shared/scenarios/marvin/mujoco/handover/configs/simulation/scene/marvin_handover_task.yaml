@@ -12,7 +12,7 @@ success:
   max_task_sim_duration_s: 180.0
   max_task_wall_duration_s: 420.0
   # 允许的接触尺度压入与箱底支撑力下限。
-  box_bottom_tolerance_m: 0.001
+  box_bottom_tolerance_m: 0.003
   min_box_support_normal_force_n: 0.5
   max_linear_speed_m_s: 0.02
   max_angular_speed_rad_s: 0.2

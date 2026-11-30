@@ -71,10 +71,10 @@ def probe_gripper_touch(
     gripper: TwoFingerGripper,
     *,
     target_mm: float = 0.0,
-    speed_pct: float = 10.0,
-    force_pct: float = 15.0,
+    speed_pct: float = 15.0,
+    force_pct: float = 25.0,
     poll_hz: float = 25.0,
-    timeout_s: float = 8.0,
+    timeout_s: float = 15.0,
     reopen_mm: float = 85.0,
 ) -> float:
     """Safely close a gripper at low speed/torque until pad contact, record reading, and reopen."""
@@ -84,7 +84,10 @@ def probe_gripper_touch(
         raise ValueError(f"force_pct={force_pct} exceeds safe limit (0, {MAX_SAFE_FORCE_PCT}]")
 
     period_s = 1.0 / max(poll_hz, 1.0)
+    initial_state = gripper.get()
+    initial_pos_mm = float(initial_state.position_mm) if initial_state.valid else None
     last_pos_mm: float | None = None
+    saw_motion = False
     deadline = time.monotonic() + timeout_s
     started = time.monotonic()
     try:
@@ -100,19 +103,37 @@ def probe_gripper_touch(
             if state.valid:
                 last_pos_mm = float(state.position_mm)
                 elapsed = time.monotonic() - started
-                if state.is_holding or (not state.is_moving and elapsed >= 0.4):
+                moved_from_start = (
+                    initial_pos_mm is not None and abs(last_pos_mm - initial_pos_mm) > 2.0
+                )
+                if state.is_moving or moved_from_start:
+                    saw_motion = True
+                settled_after_motion = saw_motion and (state.is_holding or not state.is_moving)
+                if elapsed >= 0.4 and (settled_after_motion or (elapsed >= 2.5 and not state.is_moving)):
                     return last_pos_mm
             time.sleep(period_s)
         raise TimeoutError(f"Gripper {gripper.name!r} touch probe timed out after {timeout_s:.1f}s")
     finally:
         try:
+            reopen_speed = min(MAX_SAFE_SPEED_PCT, max(float(speed_pct), 20.0))
             gripper.set(
                 GripperCommand(
                     position_mm=float(reopen_mm),
-                    speed_pct=float(speed_pct),
+                    speed_pct=reopen_speed,
                     force_pct=float(force_pct),
                 )
             )
+            reopen_deadline = time.monotonic() + 8.0
+            reopen_started = time.monotonic()
+            while time.monotonic() < reopen_deadline:
+                state = gripper.get()
+                if state.valid:
+                    reopen_elapsed = time.monotonic() - reopen_started
+                    if abs(float(state.position_mm) - float(reopen_mm)) <= 2.0 or (
+                        not state.is_moving and reopen_elapsed >= 0.6
+                    ):
+                        break
+                time.sleep(period_s)
         except Exception:
             pass
 
@@ -123,8 +144,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--side", choices=("left", "right", "both"), default="both")
     parser.add_argument("--mode", choices=("empty", "object"), default="empty")
     parser.add_argument("--object-name", type=str, default="object")
-    parser.add_argument("--speed-pct", type=float, default=10.0)
-    parser.add_argument("--force-pct", type=float, default=15.0)
+    parser.add_argument("--speed-pct", type=float, default=15.0)
+    parser.add_argument("--force-pct", type=float, default=25.0)
     parser.add_argument("--reopen-mm", type=float, default=85.0)
     parser.add_argument("--offline-empty-mm", type=float, default=None)
     parser.add_argument("--offline-object-mm", type=float, default=None)
@@ -162,6 +183,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         for side in sides:
             gripper = devices.grippers[side]
             gripper.start()
+            time.sleep(0.15)
             try:
                 pos_mm = probe_gripper_touch(
                     gripper,

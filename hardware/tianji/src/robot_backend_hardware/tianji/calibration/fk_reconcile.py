@@ -19,6 +19,13 @@ DEFAULT_URDF_PATH = Path("/shared/robots/marvin/urdf/Marvin_Stand_M6_2026.4.8.ur
 DEFAULT_OUTPUT_PATH = Path("/data/_system/debug/tianji_calibration/fk_reconcile.json")
 POS_PASS_THRESHOLD_MM = 0.5
 ROT_PASS_THRESHOLD_DEG = 0.05
+APEX_CHEST_Z_M = 1.121
+APEX_NOMINAL_SHOULDER_Y_M = 0.1745
+URDF_NOMINAL_SHOULDER_Y_M = 0.2005
+R_GRIPPER_BASE_TO_APEX_FLANGE = np.array(
+    [[-1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, -1.0, 0.0]],
+    dtype=np.float64,
+)
 
 
 def _rpy_to_matrix(roll: float, pitch: float, yaw: float) -> np.ndarray:
@@ -198,11 +205,20 @@ def reconcile_samples(
     if side not in ("left", "right"):
         raise ValueError(f"Unsupported arm side {side!r}; expected 'left' or 'right'")
 
-    resolved_target = target_link or ("Arm_L7_Link" if side == "left" else "Arm_R7_Link")
+    direct_apex_mode = target_link is None
+    resolved_target = target_link or (
+        "Arm_L_gripper_base" if side == "left" else "Arm_R_gripper_base"
+    )
     j_names = arm_joint_names(side)
+    shoulder_delta_y = (
+        -(URDF_NOMINAL_SHOULDER_Y_M - APEX_NOMINAL_SHOULDER_Y_M)
+        if side == "left"
+        else (URDF_NOMINAL_SHOULDER_Y_M - APEX_NOMINAL_SHOULDER_Y_M)
+    )
 
     pos_errors_mm: list[float] = []
     rot_errors_deg: list[float] = []
+    T_urdf_raw_list: list[np.ndarray] = []
     T_urdf_list: list[np.ndarray] = []
     T_apex_list: list[np.ndarray] = []
 
@@ -211,7 +227,11 @@ def reconcile_samples(
         if len(joints_deg) != 7:
             raise ValueError(f"Expected 7 joint angles in degrees, got {len(joints_deg)}")
         joint_map = {name: math.radians(deg) for name, deg in zip(j_names, joints_deg, strict=True)}
-        T_urdf = chain.forward_kinematics(resolved_target, joint_map, base_link=base_link)
+        T_urdf_raw = chain.forward_kinematics(resolved_target, joint_map, base_link=base_link)
+        T_urdf = T_urdf_raw.copy()
+        if direct_apex_mode and base_link is None:
+            T_urdf[:3, :3] = T_urdf[:3, :3] @ R_GRIPPER_BASE_TO_APEX_FLANGE
+            T_urdf[:3, 3] = T_urdf[:3, 3] + np.array([0.0, shoulder_delta_y, -APEX_CHEST_Z_M], dtype=np.float64)
         pose = sample["apex_pose"]
         T_apex = _pose_to_matrix(
             float(pose["x"]),
@@ -225,6 +245,7 @@ def reconcile_samples(
         rot_err_deg = float(_geodesic_angle_deg(T_urdf[:3, :3], T_apex[:3, :3]))
         pos_errors_mm.append(pos_err_mm)
         rot_errors_deg.append(rot_err_deg)
+        T_urdf_raw_list.append(T_urdf_raw)
         T_urdf_list.append(T_urdf)
         T_apex_list.append(T_apex)
 
@@ -246,6 +267,25 @@ def reconcile_samples(
             "max_pos_err_mm": max(c_pos),
             "max_rot_err_deg": max(c_rot),
         }
+    if direct_apex_mode and base_link is None:
+        raw_shift = np.array([0.0, 0.0, -APEX_CHEST_Z_M], dtype=np.float64)
+        c_pos_200 = [
+            float(
+                np.linalg.norm(
+                    (Tu_raw[:3, 3] + raw_shift) - Ta[:3, 3]
+                )
+                * 1000.0
+            )
+            for Tu_raw, Ta in zip(T_urdf_raw_list, T_apex_list, strict=True)
+        ]
+        c_rot_200 = [
+            float(_geodesic_angle_deg(Tu_raw[:3, :3] @ R_GRIPPER_BASE_TO_APEX_FLANGE, Ta[:3, :3]))
+            for Tu_raw, Ta in zip(T_urdf_raw_list, T_apex_list, strict=True)
+        ]
+        candidate_summary["urdf_stand_200p5mm"] = {
+            "max_pos_err_mm": max(c_pos_200),
+            "max_rot_err_deg": max(c_rot_200),
+        }
 
     max_pos_mm = max(pos_errors_mm)
     max_rot_deg = max(rot_errors_deg)
@@ -257,6 +297,7 @@ def reconcile_samples(
         "side": side,
         "target_link": resolved_target,
         "base_link": base_link or chain.root_link,
+        "stand_shoulder_delta_y_mm": round(shoulder_delta_y * 1000.0, 3) if (direct_apex_mode and base_link is None) else 0.0,
         "sample_count": len(samples),
         "max_pos_err_mm": max_pos_mm,
         "mean_pos_err_mm": float(np.mean(pos_errors_mm)),
@@ -271,9 +312,25 @@ def reconcile_samples(
 
 
 def _collect_live_samples(host: str, left_arm: str, right_arm: str, *, num_samples: int = 1) -> dict[str, list[dict[str, Any]]]:
-    """Read current joint states and APEX FK poses without enabling or moving arms."""
+    """Read current joint states and query pure-math APEX FK on live + multi-pose configs (zero motion)."""
     from robot_backend_hardware.tianji.apex_sdk import ApexClient
 
+    synthetic_poses_deg: dict[str, list[list[float]]] = {
+        "left": [
+            [28.6479, -45.8366, -34.3775, -83.0789, 25.7831, 14.3239, -8.5944],
+            [0.0, -30.0, 20.0, -60.0, 15.0, -20.0, 30.0],
+            [-45.0, -40.0, -30.0, -90.0, -45.0, 25.0, -40.0],
+            [60.0, 15.0, 45.0, -50.0, 90.0, -35.0, 60.0],
+            [-20.0, -65.0, 75.0, -110.0, -70.0, 40.0, -75.0],
+        ],
+        "right": [
+            [-28.6479, -45.8366, 34.3775, -83.0789, -25.7831, 14.3239, 8.5944],
+            [0.0, -30.0, -20.0, -60.0, 15.0, 20.0, -30.0],
+            [45.0, -40.0, 30.0, -90.0, -45.0, -25.0, 40.0],
+            [-60.0, 15.0, -45.0, -50.0, 90.0, 35.0, -60.0],
+            [20.0, -65.0, -75.0, -110.0, -70.0, -40.0, 75.0],
+        ],
+    }
     collected: dict[str, list[dict[str, Any]]] = {"left": [], "right": []}
     with ApexClient(host) as client:
         for side, arm_name in (("left", left_arm), ("right", right_arm)):
@@ -282,6 +339,10 @@ def _collect_live_samples(host: str, left_arm: str, right_arm: str, *, num_sampl
                 fk_resp = client.forward_kinematics(arm_name, joints_deg)
                 pose = fk_resp["pose"] if "pose" in fk_resp else fk_resp
                 collected[side].append({"joints_deg": joints_deg, "apex_pose": pose})
+            for q_deg in synthetic_poses_deg[side]:
+                fk_resp = client.forward_kinematics(arm_name, q_deg)
+                pose = fk_resp["pose"] if "pose" in fk_resp else fk_resp
+                collected[side].append({"joints_deg": q_deg, "apex_pose": pose})
     return collected
 
 

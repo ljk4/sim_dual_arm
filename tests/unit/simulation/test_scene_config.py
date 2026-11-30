@@ -62,8 +62,8 @@ def test_default_config_loads_frozen_typed_values():
     assert config.robot.gripper_closed_total == pytest.approx(0.0)
     assert config.task.environment == "stack"
     assert config.task.frame == "robot_base"
-    assert config.task.camera_mount.position == (1.05, -0.19, 1.50)
-    assert config.table.top_z == pytest.approx(0.78)
+    assert config.task.camera_mount.position == (0.101645, 0.022997, 1.209233)
+    assert config.table.top_z == pytest.approx(0.725)
     assert [obj.name for obj in config.objects] == ["source", "target"]
     assert [camera.name for camera in config.cameras] == [
         "cam_high",
@@ -74,18 +74,18 @@ def test_default_config_loads_frozen_typed_values():
     assert config.reset.home_joint_positions.left == (
         0.5,
         -0.8,
-        0.6,
+        -0.6,
         -1.45,
         0.45,
-        -0.25,
+        0.25,
         -0.15,
     )
     assert config.reset.home_joint_positions.right == (
         -0.5,
         -0.8,
-        -0.6,
+        0.6,
         -1.45,
-        0.45,
+        -0.45,
         0.25,
         0.15,
     )

@@ -42,7 +42,7 @@
 | 夹爪协议 | Modbus RTU，115200 baud，ID 1，90 mm 行程，`invert_stroke=true` |
 | RGB 相机 | `cam_high` / `cam_left_wrist` / `cam_right_wrist`，按配置中的 RealSense 序列号识别 |
 | 视触觉 | 四路 V4L2 物理路径，自动曝光，每路独立 FFmpeg 进程 |
-| 图像 | 原始采集 640×480@30 FPS；`cam_high`（`fovy=55°`）与腕部 RealSense 相机支持在 `remap` 中配置去畸变与 `320×240` 仿真针孔重映射 |
+| 图像 | 原始采集 640×480@30 FPS；`cam_high`（`fovy=42°`）与腕部 RealSense 相机支持在 `remap` 中配置去畸变与 `320×240` 仿真针孔重映射 |
 
 夹爪识别优先匹配 USB 物理端口，再使用现有设备链接，最后尝试序列号。更换接线或设备时修改同一份 `devices.yaml`。
 

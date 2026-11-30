@@ -25,14 +25,20 @@ robot:
   base_yaw_deg: 0.0
   # Symmetric 3D forward-embracing rest pose (right mirrors left across XZ plane).
   home_joint_positions:
-    left: [0.5, -0.8, 0.6, -1.45, 0.45, -0.25, -0.15]
-    right: [-0.5, -0.8, -0.6, -1.45, 0.45, 0.25, 0.15]
+    left: [0.5, -0.8, -0.6, -1.45, 0.45, 0.25, -0.15]
+    right: [-0.5, -0.8, 0.6, -1.45, -0.45, 0.25, 0.15]
   # Position servos model a robot controller that compensates its own weight.
   # The free task object retains gravity and is supported only by contact.
   gravity_compensation: true
   # Measured stroke range matching CTAG2F90C 90 mm stroke.
   gripper_open_total: 0.090
   gripper_closed_total: 0.0
+  pad_inward_offset_m: 0.0058
+  servo_dynamics:
+    arm_delay_steps: 17
+    max_joint_step_rad: 0.0175
+    gripper_delay_steps: 50
+    gripper_deadband_m: 0.0003
   arm_kp: [2500.0, 2500.0, 1500.0, 1500.0, 400.0, 400.0, 400.0]
   arm_kv: [150.0, 150.0, 90.0, 90.0, 30.0, 30.0, 30.0]
   joint_damping: 1.0
@@ -51,7 +57,7 @@ task:
   table:
     center_xy: [0.70, 0.0]
     size_xy: [0.60, 1.00]
-    top_z: 0.78
+    top_z: 0.725
     thickness: 0.05
     rgba: [0.55, 0.45, 0.32, 1.0]
   block:
@@ -75,7 +81,7 @@ task:
     yaw_deg: 0.0
     rgba: [0.18, 0.38, 0.82, 1.0]
   camera_mount:
-    position: [0.15, 0.0, 1.90]
+    position: [0.101645, 0.022997, 1.209233]
 
 cameras:
   # Camera looks along its local -Z axis with local +Y up.  All poses are
@@ -83,24 +89,21 @@ cameras:
   cam_high:
     parent: camera_mount
     position: [0.0, 0.0, 0.0]
-    # Look-at (0.55, 0.0, 0.80) from the mount above, world +Z up.
-    quaternion_wxyz: [0.6963823345491392, 0.12268514224587566, -0.12268514224587566, -0.6963823345491392]
-    fovy: 60.0
+    quaternion_wxyz: [0.620038, 0.335817, -0.3461, -0.618866]
+    fovy: 42.0
     width: 320
     height: 240
   cam_left_wrist:
     parent: Arm_L_gripper_base
-    # Behind and above the gripper L-bracket, looking along the fingers; image
-    # up follows the hand X axis so the block length reads across the frame.
-    position: [0.0, 0.06, 0.09]
-    quaternion_wxyz: [-0.5, 0.5, 0.5, 0.5]
-    fovy: 85.0
+    position: [0.011935, -0.129929, 0.087466]
+    quaternion_wxyz: [0.00322, -0.007124, -0.494509, -0.869138]
+    fovy: 60.0
     width: 320
     height: 240
   cam_right_wrist:
     parent: Arm_R_gripper_base
-    position: [0.0, 0.06, 0.09]
-    quaternion_wxyz: [-0.5, 0.5, 0.5, 0.5]
-    fovy: 85.0
+    position: [-0.002787, -0.112888, -0.087564]
+    quaternion_wxyz: [0.496711, -0.866922, -0.018394, -0.037224]
+    fovy: 60.0
     width: 320
     height: 240

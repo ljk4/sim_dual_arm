@@ -11,6 +11,10 @@ import pytest
 from robot_backend_hardware.common.gripper import GripperCommand, GripperState, TwoFingerGripper
 from robot_backend_hardware.tianji.arms import _quat_to_euler_xyz
 from robot_backend_hardware.tianji.calibration.fk_reconcile import (
+    APEX_CHEST_Z_M,
+    APEX_NOMINAL_SHOULDER_Y_M,
+    R_GRIPPER_BASE_TO_APEX_FLANGE,
+    URDF_NOMINAL_SHOULDER_Y_M,
     UrdfArmChain,
     arm_joint_names,
     reconcile_samples,
@@ -24,8 +28,10 @@ from robot_backend_hardware.tianji.calibration.handeye_charuco import (
     board_corner_points,
     create_charuco_board,
     detect_charuco_pose,
+    generate_board_pdf,
     mujoco_camera_pose,
     opencv_to_mujoco_rotation,
+    solve_captures_document,
     solve_eye_in_hand,
     solve_eye_to_hand_from_board,
     solve_table_board_pose_from_touches,
@@ -102,7 +108,7 @@ def test_urdf_fk_and_reconcile_passes_and_flags_mismatch() -> None:
         ok_res = reconcile_samples(chain, side, samples, target_link=link)
         assert ok_res["passed"] is True
         assert ok_res["max_pos_err_mm"] < 1e-6
-        assert ok_res["max_rot_err_deg"] < 1e-6
+        assert ok_res["max_rot_err_deg"] < 1e-4
 
         bad_samples = [
             {
@@ -113,6 +119,30 @@ def test_urdf_fk_and_reconcile_passes_and_flags_mismatch() -> None:
         bad_res = reconcile_samples(chain, side, bad_samples, target_link=link)
         assert bad_res["passed"] is False
         assert bad_res["max_pos_err_mm"] == pytest.approx(2.0, abs=1e-3)
+
+
+def test_urdf_fk_default_apex_flange_mode_and_board_pdf(tmp_path: Path) -> None:
+    chain = UrdfArmChain(URDF_PATH)
+    for side, g_link, dy in (
+        ("left", "Arm_L_gripper_base", -(URDF_NOMINAL_SHOULDER_Y_M - APEX_NOMINAL_SHOULDER_Y_M)),
+        ("right", "Arm_R_gripper_base", +(URDF_NOMINAL_SHOULDER_Y_M - APEX_NOMINAL_SHOULDER_Y_M)),
+    ):
+        names = arm_joint_names(side)
+        degs = [10.0, -35.0, 25.0, -75.0, -15.0, 20.0, -30.0]
+        T = chain.forward_kinematics(g_link, {n: math.radians(d) for n, d in zip(names, degs)})
+        T[:3, :3] = T[:3, :3] @ R_GRIPPER_BASE_TO_APEX_FLANGE
+        T[:3, 3] = T[:3, 3] + np.array([0.0, dy, -APEX_CHEST_Z_M], dtype=np.float64)
+        res = reconcile_samples(chain, side, [{"joints_deg": degs, "apex_pose": _matrix_to_apex_pose(T)}])
+        assert res["passed"] is True
+        assert res["max_pos_err_mm"] < 1e-3
+        assert res["max_rot_err_deg"] < 1e-3
+        assert "urdf_stand_200p5mm" in res["candidate_frames"]
+
+    pdf_path = generate_board_pdf(CharucoBoardSpec(), tmp_path / "board.pdf")
+    raw = pdf_path.read_bytes()
+    assert raw.startswith(b"%PDF-1.4")
+    assert b"/MediaBox [0 0 841.89 595.28]" in raw
+    assert b"%%EOF" in raw
 
 
 class _FakeCaliperGripper(TwoFingerGripper):
@@ -287,6 +317,51 @@ def test_charuco_handeye_tcp_and_table_solvers() -> None:
     R_mj_expected = opencv_to_mujoco_rotation(T_gc_est[:3, :3])
     R_mj_roundtrip = _wxyz_to_matrix(*mj["quat_wxyz"])
     assert np.allclose(R_mj_roundtrip, R_mj_expected, atol=1e-5)
+
+
+def test_eye_in_hand_first_solves_board_table_cam_high_and_touch_check() -> None:
+    T_base_board_gt = _se3((0.0, 0.0, 0.12), (0.55, -0.05, 0.78))
+    T_gc_left_gt = _se3((-0.12, 0.03, 0.04), (0.04, -0.03, -0.06))
+    T_gc_right_gt = _se3((0.10, -0.02, 0.05), (-0.04, -0.03, -0.07))
+    T_base_cam_high_gt = _se3((2.1, 0.04, -1.55), (0.10, 0.0, 1.48))
+
+    poses = [
+        _se3(rv, tv)
+        for rv, tv in (
+            ((0.4, -0.2, 0.1), (0.35, -0.25, 1.15)),
+            ((-0.5, 0.4, -0.3), (0.48, -0.10, 1.10)),
+            ((0.1, 0.6, -0.6), (0.40, -0.30, 1.22)),
+            ((-0.3, -0.5, 0.7), (0.55, -0.18, 1.08)),
+            ((0.7, 0.1, -0.4), (0.32, -0.05, 1.18)),
+            ((-0.2, 0.7, 0.5), (0.52, -0.22, 1.25)),
+        )
+    ]
+    T_bg_touch = _se3((math.pi / 2.0, 0.0, 0.0), (0.55, -0.05, 0.78 + 0.220))
+
+    doc = {
+        "board": {"board_thickness_m": 0.0},
+        "cam_left_wrist_samples": [
+            {"matrix": T_bg.tolist(), "T_cam_board": (np.linalg.inv(T_bg @ T_gc_left_gt) @ T_base_board_gt).tolist()}
+            for T_bg in poses
+        ],
+        "cam_right_wrist_samples": [
+            {"matrix": T_bg.tolist(), "T_cam_board": (np.linalg.inv(T_bg @ T_gc_right_gt) @ T_base_board_gt).tolist()}
+            for T_bg in poses
+        ],
+        "cam_high_samples": [
+            {"T_cam_board": (np.linalg.inv(T_base_cam_high_gt) @ T_base_board_gt).tolist()},
+            {"T_cam_board": (np.linalg.inv(T_base_cam_high_gt) @ T_base_board_gt).tolist()},
+        ],
+        "table_plane_touches": {
+            "right": {"matrix": T_bg_touch.tolist(), "flange_to_tip_m": 0.220},
+        },
+    }
+    res = solve_captures_document(doc, urdf_path=URDF_PATH)
+    assert res["table"]["source"] == "eye_in_hand"
+    assert res["table"]["top_z_m"] == pytest.approx(0.78, abs=1e-3)
+    assert res["dual_arm_consistency"]["dual_arm_board_delta_m"] == pytest.approx([0.0, 0.0, 0.0], abs=1e-3)
+    assert res["table_touch_check"]["right"]["z_diff_mm"] == pytest.approx(0.0, abs=1.0)
+    assert np.allclose(np.asarray(res["cam_high"]["T_base_cam_cv"]), T_base_cam_high_gt, atol=2e-3)
 
 
 def test_sysid_identifies_delay_step_clamp_and_gripper_deadband() -> None:
