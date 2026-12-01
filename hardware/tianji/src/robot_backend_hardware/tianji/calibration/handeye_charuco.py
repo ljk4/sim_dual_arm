@@ -1,20 +1,18 @@
-"""ChArUco board hand-eye, table-plane, and TCP calibration solvers."""
+"""ChArUco hand-eye, table-plane, and TCP calibration with two-step offline solving."""
 from __future__ import annotations
 
 import argparse
 import json
 import math
-import threading
-import time
 import zlib
 from dataclasses import asdict, dataclass
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 import cv2
 import numpy as np
 
+from robot_backend_hardware.common.camera.remap import build_pinhole_matrix
 from robot_backend_hardware.tianji.calibration.fk_reconcile import (
     DEFAULT_URDF_PATH,
     UrdfArmChain,
@@ -23,7 +21,11 @@ from robot_backend_hardware.tianji.calibration.fk_reconcile import (
 )
 
 
+DEFAULT_SESSION_DIR = Path("/data/_system/debug/tianji_calibration/session")
 DEFAULT_OUTPUT_PATH = Path("/data/_system/debug/tianji_calibration/handeye_result.json")
+DEFAULT_MAX_REPROJ_PX = 3.0
+DEFAULT_DUAL_ARM_WARN_MM = 8.0
+DEFAULT_DUAL_ARM_FAIL_MM = 12.0
 
 _ARUCO_DICTS = {
     "DICT_4X4_50": cv2.aruco.DICT_4X4_50,
@@ -129,18 +131,16 @@ def generate_board_pdf(
         cv2.FONT_HERSHEY_SIMPLEX, 1.05, 0, 2, cv2.LINE_AA,
     )
 
-    # Margin annotations pointing to the 4 outer inner chessboard corners
-    for label, cy, cx, tx in (
-        (f"ID {tl_id}", y0 + sq_px, x0 + sq_px, max(20, x0 - 240)),
-        (f"ID {bl_id}", y0 + inner_y * sq_px, x0 + sq_px, max(20, x0 - 240)),
-        (f"ID {tr_id}", y0 + sq_px, x0 + inner_x * sq_px, min(page_w_px - 220, x0 + board_w_px + 24)),
-        (f"ID {br_id}", y0 + inner_y * sq_px, x0 + inner_x * sq_px, min(page_w_px - 220, x0 + board_w_px + 24)),
+    for label, cy, tx in (
+        (f"ID {tl_id}", y0 + sq_px, max(20, x0 - 240)),
+        (f"ID {bl_id}", y0 + inner_y * sq_px, max(20, x0 - 240)),
+        (f"ID {tr_id}", y0 + sq_px, min(page_w_px - 220, x0 + board_w_px + 24)),
+        (f"ID {br_id}", y0 + inner_y * sq_px, min(page_w_px - 220, x0 + board_w_px + 24)),
     ):
         cv2.putText(canvas, label, (tx, cy + 12), cv2.FONT_HERSHEY_SIMPLEX, 1.0, 0, 2, cv2.LINE_AA)
         edge_x = x0 - 8 if tx < x0 else x0 + board_w_px + 8
         cv2.line(canvas, (tx + (140 if tx < x0 else -8), cy), (edge_x, cy), 0, 2)
 
-    # 100.0 mm verification scale bar at bottom margin
     bar_px = int(round(100.0 * px_per_mm))
     bar_x0 = (page_w_px - bar_px) // 2
     bar_y = min(page_h_px - 70, y0 + board_h_px + 90)
@@ -152,7 +152,6 @@ def generate_board_pdf(
         cv2.FONT_HERSHEY_SIMPLEX, 0.95, 0, 2, cv2.LINE_AA,
     )
 
-    # Wrap lossless grayscale raster in an exact A4 landscape PDF (841.89 x 595.28 pt)
     pt_w = page_w_mm * 72.0 / 25.4
     pt_h = page_h_mm * 72.0 / 25.4
     img_stream = zlib.compress(canvas.tobytes(), level=6)
@@ -255,6 +254,29 @@ def _project_so3(R: np.ndarray) -> np.ndarray:
     return U @ S @ Vt
 
 
+def _skew(v: np.ndarray) -> np.ndarray:
+    return np.array(
+        [[0.0, -v[2], v[1]], [v[2], 0.0, -v[0]], [-v[1], v[0], 0.0]],
+        dtype=np.float64,
+    )
+
+
+def _so3_exp(w: np.ndarray) -> np.ndarray:
+    theta = float(np.linalg.norm(w))
+    if theta < 1e-12:
+        return np.eye(3, dtype=np.float64) + _skew(w)
+    K = _skew(w / theta)
+    return np.eye(3, dtype=np.float64) + math.sin(theta) * K + (1.0 - math.cos(theta)) * (K @ K)
+
+
+def _apply_se3_delta(T: np.ndarray, delta: np.ndarray) -> np.ndarray:
+    """Apply tangent increment [dt(3), dw(3)] to a 4x4 SE(3) matrix."""
+    out = T.copy()
+    out[:3, :3] = _so3_exp(delta[3:6]) @ T[:3, :3]
+    out[:3, 3] = T[:3, 3] + delta[:3]
+    return out
+
+
 def _average_transforms(transforms: Sequence[np.ndarray]) -> tuple[np.ndarray, float]:
     """Average SE(3) transforms cleanly and return (mean_T, pos_rms_spread_mm)."""
     if not transforms:
@@ -270,26 +292,23 @@ def _average_transforms(transforms: Sequence[np.ndarray]) -> tuple[np.ndarray, f
     return T_mean, spread_mm
 
 
-def detect_charuco_pose(
-    image_rgb: np.ndarray,
-    camera_matrix: np.ndarray | Sequence[Sequence[float]],
-    dist_coeffs: np.ndarray | Sequence[float] | None,
-    spec: CharucoBoardSpec,
-    *,
-    min_corners: int = 6,
-) -> tuple[np.ndarray, float, int]:
-    """Detect a ChArUco board in an RGB/grayscale image and return (T_cam_board, reproj_rms_px, n_corners)."""
+def create_charuco_detector(spec: CharucoBoardSpec) -> tuple[cv2.aruco.CharucoBoard, cv2.aruco.CharucoDetector]:
+    """Create the OpenCV ChArUco board and subpixel detector for a board spec."""
     board = create_charuco_board(spec)
     det_params = cv2.aruco.DetectorParameters()
     det_params.minMarkerPerimeterRate = 0.01
     det_params.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
-    detector = cv2.aruco.CharucoDetector(board, detectorParams=det_params)
-    gray = cv2.cvtColor(image_rgb, cv2.COLOR_RGB2GRAY) if image_rgb.ndim == 3 else image_rgb
-    charuco_corners, charuco_ids, _, _ = detector.detectBoard(gray)
-    if charuco_corners is None or charuco_ids is None or len(charuco_ids) < min_corners:
-        count = 0 if charuco_ids is None else len(charuco_ids)
-        raise ValueError(f"Detected only {count} ChArUco corners (need >= {min_corners})")
+    return board, cv2.aruco.CharucoDetector(board, detectorParams=det_params)
 
+
+def solve_charuco_pnp(
+    board: cv2.aruco.CharucoBoard,
+    charuco_corners: np.ndarray,
+    charuco_ids: np.ndarray,
+    camera_matrix: np.ndarray | Sequence[Sequence[float]],
+    dist_coeffs: np.ndarray | Sequence[float] | None,
+) -> dict[str, Any]:
+    """Solve board PnP from already-detected ChArUco corners and return pose + raw corner pixels."""
     obj_points, img_points = board.matchImagePoints(charuco_corners, charuco_ids)
     K = np.asarray(camera_matrix, dtype=np.float64)
     dist = np.zeros(5, dtype=np.float64) if dist_coeffs is None else np.asarray(dist_coeffs, dtype=np.float64)
@@ -304,17 +323,52 @@ def detect_charuco_pose(
     T_cam_board = np.eye(4, dtype=np.float64)
     T_cam_board[:3, :3] = R
     T_cam_board[:3, 3] = tvec.reshape(3)
-    return T_cam_board, rms_px, int(len(charuco_ids))
+    ids_flat = [int(v) for v in np.asarray(charuco_ids).reshape(-1).tolist()]
+    pts_2d = np.asarray(charuco_corners, dtype=np.float64).reshape(-1, 2)
+    return {
+        "T_cam_board": T_cam_board,
+        "reproj_rms_px": rms_px,
+        "n_corners": len(ids_flat),
+        "corner_ids": ids_flat,
+        "corners_px": [[round(float(u), 4), round(float(v), 4)] for u, v in pts_2d.tolist()],
+    }
+
+
+def detect_charuco_corners(
+    image_rgb: np.ndarray,
+    camera_matrix: np.ndarray | Sequence[Sequence[float]],
+    dist_coeffs: np.ndarray | Sequence[float] | None,
+    spec: CharucoBoardSpec,
+    *,
+    min_corners: int = 6,
+) -> dict[str, Any]:
+    """Detect ChArUco corners and solve PnP, returning pose plus raw detected corner pixels."""
+    board, detector = create_charuco_detector(spec)
+    gray = cv2.cvtColor(image_rgb, cv2.COLOR_RGB2GRAY) if image_rgb.ndim == 3 else image_rgb
+    charuco_corners, charuco_ids, _, _ = detector.detectBoard(gray)
+    if charuco_corners is None or charuco_ids is None or len(charuco_ids) < min_corners:
+        count = 0 if charuco_ids is None else len(charuco_ids)
+        raise ValueError(f"Detected only {count} ChArUco corners (need >= {min_corners})")
+    return solve_charuco_pnp(board, charuco_corners, charuco_ids, camera_matrix, dist_coeffs)
+
+
+def detect_charuco_pose(
+    image_rgb: np.ndarray,
+    camera_matrix: np.ndarray | Sequence[Sequence[float]],
+    dist_coeffs: np.ndarray | Sequence[float] | None,
+    spec: CharucoBoardSpec,
+    *,
+    min_corners: int = 6,
+) -> tuple[np.ndarray, float, int]:
+    """Detect a ChArUco board in an RGB/grayscale image and return (T_cam_board, reproj_rms_px, n_corners)."""
+    det = detect_charuco_corners(image_rgb, camera_matrix, dist_coeffs, spec, min_corners=min_corners)
+    return det["T_cam_board"], float(det["reproj_rms_px"]), int(det["n_corners"])
 
 
 def solve_tcp_offset_from_pivot_touches(
     flange_poses_base: Sequence[np.ndarray],
 ) -> tuple[np.ndarray, np.ndarray, float]:
-    """Solve flange-local TCP offset by pivoting around a fixed world contact point.
-
-    For each pose i: R_i @ p_tcp_flange + t_i = p_world_pivot  =>  [R_i, -I] x = -t_i.
-    Returns (p_tcp_flange_m, p_world_pivot_m, rms_residual_m).
-    """
+    """Solve flange-local TCP offset by pivoting around a fixed world contact point."""
     if len(flange_poses_base) < 4:
         raise ValueError(f"Pivot TCP solve needs >= 4 diverse orientations, got {len(flange_poses_base)}")
     rows_A: list[np.ndarray] = []
@@ -340,11 +394,7 @@ def solve_table_board_pose_from_touches(
     *,
     board_thickness_m: float = 0.003,
 ) -> tuple[np.ndarray, float, float]:
-    """Kabsch rigid alignment from robot touch poses to ChArUco board points.
-
-    Computes world touch point p_base_i = R_i @ tcp_offset + t_i and aligns to p_board_i,
-    returning (T_base_board, table_top_z_m, rms_fit_error_m).
-    """
+    """Kabsch rigid alignment from robot touch poses to ChArUco board points."""
     if len(touch_flange_poses_base) < 3 or len(touch_flange_poses_base) != len(board_points_m):
         raise ValueError("Need >= 3 matching touch poses and board points")
     tcp = np.asarray(tcp_offset_flange_m, dtype=np.float64).reshape(3)
@@ -430,18 +480,527 @@ def solve_eye_in_hand(
     return best_T, best_spread
 
 
+def default_eval_remap(cam_name: str) -> dict[str, Any]:
+    """Return the default 320x240 simulation pinhole remap parameters for a camera."""
+    return {
+        "target_width": 320,
+        "target_height": 240,
+        "target_fovy_deg": 42.0 if cam_name == "cam_high" else 60.0,
+    }
+
+
+def _eval_camera_matrix(cam_name: str, cam_intr: Mapping[str, Any] | None) -> np.ndarray:
+    """Resolve the ideal centered 320x240 pinhole K matrix used for Real2Sim pixel metrics."""
+    defaults = default_eval_remap(cam_name)
+    remap = (cam_intr or {}).get("eval_remap") or {}
+    w = int(remap.get("target_width", defaults["target_width"]))
+    h = int(remap.get("target_height", defaults["target_height"]))
+    fovy = float(remap.get("target_fovy_deg", defaults["target_fovy_deg"]))
+    return build_pinhole_matrix(w, h, fovy)
+
+
+def _sample_eval_observations(
+    sample: Mapping[str, Any],
+    all_corners: np.ndarray,
+    K_eval: np.ndarray,
+    cam_intr: Mapping[str, Any] | None,
+) -> tuple[np.ndarray, np.ndarray, str]:
+    """Return (obj_pts_3d (P,3), obs_uv_eval (P,2), source_label) for one sample."""
+    corners_px = sample.get("corners_px")
+    corner_ids = sample.get("corner_ids")
+    if corners_px is not None and corner_ids is not None and len(corners_px) == len(corner_ids) and len(corner_ids) > 0:
+        if cam_intr is not None and "camera_matrix" in cam_intr:
+            K_raw = np.asarray(cam_intr["camera_matrix"], dtype=np.float64)
+            dist_raw = np.asarray(cam_intr.get("distortion_coefficients", [0.0] * 5), dtype=np.float64)
+            ids_arr = np.asarray(corner_ids, dtype=np.int64).reshape(-1)
+            pts_raw = np.asarray(corners_px, dtype=np.float64).reshape(-1, 1, 2)
+            obs_uv = cv2.undistortPoints(pts_raw, K_raw, dist_raw, P=K_eval).reshape(-1, 2)
+            return all_corners[ids_arr], obs_uv, "detected_corners"
+
+    T_cb = np.asarray(sample["T_cam_board"], dtype=np.float64)
+    pts_cam = all_corners @ T_cb[:3, :3].T + T_cb[:3, 3]
+    proj = pts_cam @ K_eval.T
+    obs_uv = proj[:, :2] / np.maximum(proj[:, 2:3], 1e-6)
+    return all_corners.copy(), obs_uv, "pnp_reconstructed"
+
+
+@dataclass
+class _PackedCameraObs:
+    T_bg: np.ndarray          # (M, 4, 4) — identity for static cam_high
+    obj_pts: np.ndarray       # (P, 3)
+    obs_uv: np.ndarray        # (P, 2)
+    pose_idx: np.ndarray      # (P,) int
+    K_eval: np.ndarray        # (3, 3)
+    pixel_source: str
+    n_poses: int
+
+
+def _pack_observations(
+    samples: Sequence[Mapping[str, Any]],
+    T_bg_list: Sequence[np.ndarray],
+    all_corners: np.ndarray,
+    K_eval: np.ndarray,
+    cam_intr: Mapping[str, Any] | None,
+) -> _PackedCameraObs:
+    objs: list[np.ndarray] = []
+    uvs: list[np.ndarray] = []
+    pidx: list[np.ndarray] = []
+    sources: set[str] = set()
+    for i, sample in enumerate(samples):
+        obj_i, uv_i, src = _sample_eval_observations(sample, all_corners, K_eval, cam_intr)
+        objs.append(obj_i)
+        uvs.append(uv_i)
+        pidx.append(np.full(len(obj_i), i, dtype=np.int64))
+        sources.add(src)
+    pixel_source = next(iter(sources)) if len(sources) == 1 else "mixed"
+    return _PackedCameraObs(
+        T_bg=np.asarray(T_bg_list, dtype=np.float64),
+        obj_pts=np.vstack(objs),
+        obs_uv=np.vstack(uvs),
+        pose_idx=np.concatenate(pidx),
+        K_eval=K_eval,
+        pixel_source=pixel_source,
+        n_poses=len(samples),
+    )
+
+
+def _camera_residuals_2d(
+    T_board: np.ndarray,
+    T_local_cam: np.ndarray,
+    packed: _PackedCameraObs,
+) -> np.ndarray:
+    """Compute (P, 2) pixel residuals (projected - observed) for a packed camera dataset."""
+    R_bc = packed.T_bg[:, :3, :3] @ T_local_cam[:3, :3]
+    t_bc = (packed.T_bg[:, :3, :3] @ T_local_cam[:3, 3]) + packed.T_bg[:, :3, 3]
+    pts_base = packed.obj_pts @ T_board[:3, :3].T + T_board[:3, 3]
+    diff = pts_base - t_bc[packed.pose_idx]
+    pts_cam = np.einsum("ij,ijk->ik", diff, R_bc[packed.pose_idx])
+    proj = pts_cam @ packed.K_eval.T
+    uv_pred = proj[:, :2] / np.maximum(proj[:, 2:3], 1e-6)
+    return uv_pred - packed.obs_uv
+
+
+def _summarize_pixel_errors(
+    residuals_2d: np.ndarray,
+    pose_idx: np.ndarray,
+    n_poses: int,
+    pixel_source: str,
+    *,
+    max_reproj_px: float = DEFAULT_MAX_REPROJ_PX,
+) -> dict[str, Any]:
+    norms = np.linalg.norm(residuals_2d, axis=1)
+    per_pose_rms: list[float] = []
+    per_pose_max: list[float] = []
+    for i in range(n_poses):
+        mask = pose_idx == i
+        if np.any(mask):
+            vals = norms[mask]
+            per_pose_rms.append(float(np.sqrt(np.mean(vals ** 2))))
+            per_pose_max.append(float(np.max(vals)))
+        else:
+            per_pose_rms.append(0.0)
+            per_pose_max.append(0.0)
+    worst_idx = int(np.argmax(per_pose_max)) if per_pose_max else -1
+    return {
+        "rms_px": round(float(np.sqrt(np.mean(norms ** 2))), 3),
+        "p95_px": round(float(np.percentile(norms, 95)), 3),
+        "max_px": round(float(np.max(norms)), 3),
+        "n_at_or_above_3px": int(np.sum(norms >= float(max_reproj_px))),
+        "n_points": int(norms.size),
+        "n_poses": int(n_poses),
+        "worst_pose_idx": worst_idx,
+        "pixel_source": pixel_source,
+        "passed": bool(float(np.max(norms)) < float(max_reproj_px)),
+    }
+
+
+def solve_joint_common_board(
+    T_board_init: np.ndarray,
+    wrist_packed: Mapping[str, _PackedCameraObs],
+    wrist_init: Mapping[str, np.ndarray],
+    *,
+    fix_board: bool = False,
+    max_iter: int = 60,
+    eps: float = 1e-6,
+) -> tuple[np.ndarray, dict[str, np.ndarray], dict[str, Any]]:
+    """Jointly optimize one shared T_base_board and all wrist T_gripper_cam_cv via pure-NumPy LM."""
+    sides = tuple(sorted(wrist_packed.keys()))
+    if not sides:
+        raise ValueError("Joint common-board optimization requires at least one wrist camera")
+
+    T_board = np.asarray(T_board_init, dtype=np.float64).copy()
+    T_board[:3, :3] = _project_so3(T_board[:3, :3])
+    T_wrists = {
+        s: np.asarray(wrist_init[s], dtype=np.float64).copy()
+        for s in sides
+    }
+    for s in sides:
+        T_wrists[s][:3, :3] = _project_so3(T_wrists[s][:3, :3])
+
+    board_offset = 0 if fix_board else 6
+    n_params = board_offset + 6 * len(sides)
+
+    def unpack_apply(delta: np.ndarray) -> tuple[np.ndarray, dict[str, np.ndarray]]:
+        tb = T_board if fix_board else _apply_se3_delta(T_board, delta[:6])
+        tw = {
+            s: _apply_se3_delta(T_wrists[s], delta[board_offset + 6 * i : board_offset + 6 * (i + 1)])
+            for i, s in enumerate(sides)
+        }
+        return tb, tw
+
+    def residual_at(tb: np.ndarray, tw: Mapping[str, np.ndarray]) -> np.ndarray:
+        parts = [_camera_residuals_2d(tb, tw[s], wrist_packed[s]).ravel() for s in sides]
+        return np.concatenate(parts)
+
+    r0 = residual_at(T_board, T_wrists)
+    c0 = 0.5 * float(np.dot(r0, r0))
+    lam = 1e-3
+    iters = 0
+    converged = False
+
+    for it in range(max_iter):
+        iters = it + 1
+        J = np.empty((r0.size, n_params), dtype=np.float64)
+        for j in range(n_params):
+            dj = np.zeros(n_params, dtype=np.float64)
+            dj[j] = eps
+            tb_j, tw_j = unpack_apply(dj)
+            J[:, j] = (residual_at(tb_j, tw_j) - r0) / eps
+
+        A = J.T @ J
+        g = J.T @ r0
+        diag_A = np.maximum(np.diag(A), 1e-12)
+
+        accepted = False
+        for _ in range(12):
+            A_damped = A + lam * np.diag(diag_A)
+            try:
+                step = -np.linalg.solve(A_damped, g)
+            except np.linalg.LinAlgError:
+                lam *= 10.0
+                continue
+            tb_try, tw_try = unpack_apply(step)
+            r_try = residual_at(tb_try, tw_try)
+            c_try = 0.5 * float(np.dot(r_try, r_try))
+            if c_try < c0:
+                rel_improve = (c0 - c_try) / max(c0, 1e-12)
+                step_norm = float(np.linalg.norm(step))
+                T_board = tb_try
+                T_board[:3, :3] = _project_so3(T_board[:3, :3])
+                for s in sides:
+                    T_wrists[s] = tw_try[s]
+                    T_wrists[s][:3, :3] = _project_so3(T_wrists[s][:3, :3])
+                r0 = r_try
+                c0 = c_try
+                lam = max(lam * 0.3, 1e-10)
+                accepted = True
+                if rel_improve < 1e-10 or step_norm < 1e-9:
+                    converged = True
+                break
+            lam *= 5.0
+            if lam > 1e12:
+                break
+
+        if converged or not accepted:
+            converged = True
+            break
+
+    rms_px = float(np.sqrt(np.mean(np.sum(r0.reshape(-1, 2) ** 2, axis=1))))
+    return T_board, T_wrists, {"iterations": iters, "converged": converged, "joint_rms_px": round(rms_px, 4)}
+
+
+def _solve_cam_high_lm(
+    T_board: np.ndarray,
+    T_base_cam_init: np.ndarray,
+    packed: _PackedCameraObs,
+    *,
+    max_iter: int = 40,
+    eps: float = 1e-6,
+) -> np.ndarray:
+    """Refine static eye-to-hand T_base_cam_cv against a fixed shared T_base_board via LM."""
+    _, solved, _ = solve_joint_common_board(
+        T_board,
+        {"cam_high": packed},
+        {"cam_high": T_base_cam_init},
+        fix_board=True,
+        max_iter=max_iter,
+        eps=eps,
+    )
+    return solved["cam_high"]
+
+
+def _compute_excitation_metrics(
+    T_bg_list: Sequence[np.ndarray],
+    samples: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Summarize 6-DOF rotation/translation excitation and board distance range."""
+    rotvecs: list[np.ndarray] = []
+    n = len(T_bg_list)
+    for i in range(n):
+        for j in range(i + 1, n):
+            R_rel = T_bg_list[i][:3, :3].T @ T_bg_list[j][:3, :3]
+            rvec, _ = cv2.Rodrigues(R_rel)
+            vec = rvec.reshape(3)
+            if float(np.linalg.norm(vec)) > 0.05:
+                rotvecs.append(vec)
+    sv = [0.0, 0.0, 0.0]
+    cond_ratio = float("inf")
+    if rotvecs:
+        _, s, _ = np.linalg.svd(np.vstack(rotvecs), full_matrices=False)
+        sv = [round(float(v), 3) for v in s.tolist()]
+        if len(s) >= 3 and s[2] > 1e-9:
+            cond_ratio = round(float(s[0] / s[2]), 2)
+    pos = np.array([T[:3, 3] for T in T_bg_list], dtype=np.float64)
+    dists = [float(np.linalg.norm(np.asarray(s["T_cam_board"], dtype=np.float64)[:3, 3])) for s in samples]
+    info: dict[str, Any] = {
+        "rotvec_singular_values_rad": sv,
+        "rot_condition_ratio": cond_ratio,
+        "gripper_pos_ptp_mm": [round(float(v), 1) for v in (np.ptp(pos, axis=0) * 1000.0).tolist()],
+        "board_distance_m": {
+            "min": round(min(dists), 3),
+            "max": round(max(dists), 3),
+            "mean": round(float(np.mean(dists)), 3),
+        },
+    }
+    qs = [s["joints_deg"] for s in samples if "joints_deg" in s]
+    if len(qs) == len(samples) and qs:
+        q_arr = np.asarray(qs, dtype=np.float64)
+        info["joint_ptp_deg"] = [round(float(v), 1) for v in np.ptp(q_arr, axis=0).tolist()]
+    return info
+
+
+def _check_intrinsics_diagnostic(
+    samples: Sequence[Mapping[str, Any]],
+    all_corners: np.ndarray,
+    cam_intr: Mapping[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Read-only self-check comparing factory focal length against OpenCV intrinsics fit."""
+    if cam_intr is None or "camera_matrix" not in cam_intr or "width" not in cam_intr or "height" not in cam_intr:
+        return None
+    obj_list: list[np.ndarray] = []
+    img_list: list[np.ndarray] = []
+    for s in samples:
+        if "corners_px" in s and "corner_ids" in s and len(s["corner_ids"]) >= 8:
+            ids = np.asarray(s["corner_ids"], dtype=np.int64).reshape(-1)
+            pts = np.asarray(s["corners_px"], dtype=np.float32).reshape(-1, 1, 2)
+            obj_list.append(all_corners[ids].astype(np.float32).reshape(-1, 1, 3))
+            img_list.append(pts)
+    if len(obj_list) < 8:
+        return None
+    K_fac = np.asarray(cam_intr["camera_matrix"], dtype=np.float64)
+    D_fac = np.asarray(cam_intr.get("distortion_coefficients", [0.0] * 5), dtype=np.float64)
+    w, h = int(cam_intr["width"]), int(cam_intr["height"])
+    try:
+        rms, K_fit, _, _, _ = cv2.calibrateCamera(
+            obj_list,
+            img_list,
+            (w, h),
+            K_fac.copy(),
+            D_fac.copy(),
+            flags=cv2.CALIB_USE_INTRINSIC_GUESS | cv2.CALIB_FIX_PRINCIPAL_POINT | cv2.CALIB_FIX_K3,
+        )
+    except cv2.error:
+        return None
+    fx_diff_pct = (float(K_fit[0, 0]) - float(K_fac[0, 0])) / float(K_fac[0, 0]) * 100.0
+    fy_diff_pct = (float(K_fit[1, 1]) - float(K_fac[1, 1])) / float(K_fac[1, 1]) * 100.0
+    return {
+        "n_views": len(obj_list),
+        "factory_fx_fy": [round(float(K_fac[0, 0]), 2), round(float(K_fac[1, 1]), 2)],
+        "recal_fx_fy": [round(float(K_fit[0, 0]), 2), round(float(K_fit[1, 1]), 2)],
+        "focal_diff_pct": [round(fx_diff_pct, 2), round(fy_diff_pct, 2)],
+        "recal_rms_raw_px": round(float(rms), 3),
+    }
+
+
+def _evaluate_wrist_holdout(
+    wrist_samples: Mapping[str, Sequence[Mapping[str, Any]]],
+    wrist_T_bgs: Mapping[str, Sequence[np.ndarray]],
+    wrist_K_eval: Mapping[str, np.ndarray],
+    wrist_intr: Mapping[str, Mapping[str, Any] | None],
+    all_corners: np.ndarray,
+    *,
+    fixed_board: np.ndarray | None,
+    max_reproj_px: float,
+    n_folds: int = 3,
+) -> dict[str, dict[str, Any]]:
+    """Run 3-fold interleaved and contiguous cross-validation for the joint common-board pipeline."""
+    sides = tuple(sorted(wrist_samples.keys()))
+    if not sides or any(len(wrist_samples[s]) < max(6, n_folds * 2) for s in sides):
+        return {}
+
+    out: dict[str, dict[str, Any]] = {}
+    for split_kind in ("interleaved", "contiguous"):
+        pooled_res: dict[str, list[np.ndarray]] = {s: [] for s in sides}
+        pooled_pidx: dict[str, list[np.ndarray]] = {s: [] for s in sides}
+        sources: dict[str, set[str]] = {s: set() for s in sides}
+        for fold_idx in range(n_folds):
+            train_packed: dict[str, _PackedCameraObs] = {}
+            test_packed: dict[str, _PackedCameraObs] = {}
+            init_wrists: dict[str, np.ndarray] = {}
+            indep_boards: list[np.ndarray] = []
+            test_global_idx: dict[str, list[int]] = {}
+            for s in sides:
+                n_s = len(wrist_samples[s])
+                all_idx = np.arange(n_s)
+                if split_kind == "interleaved":
+                    held = all_idx[all_idx % n_folds == fold_idx].tolist()
+                else:
+                    held = np.array_split(all_idx, n_folds)[fold_idx].tolist()
+                train = sorted(set(all_idx.tolist()) - set(held))
+                test_global_idx[s] = held
+
+                tr_samples = [wrist_samples[s][i] for i in train]
+                tr_bgs = [wrist_T_bgs[s][i] for i in train]
+                te_samples = [wrist_samples[s][i] for i in held]
+                te_bgs = [wrist_T_bgs[s][i] for i in held]
+                tr_cbs = [np.asarray(p["T_cam_board"], dtype=np.float64) for p in tr_samples]
+
+                T_gc_init, _ = solve_eye_in_hand(tr_bgs, tr_cbs)
+                init_wrists[s] = T_gc_init
+                bposes = [T_bg @ T_gc_init @ T_cb for T_bg, T_cb in zip(tr_bgs, tr_cbs, strict=True)]
+                T_bb_s, _ = _average_transforms(bposes)
+                indep_boards.append(T_bb_s)
+
+                train_packed[s] = _pack_observations(tr_samples, tr_bgs, all_corners, wrist_K_eval[s], wrist_intr[s])
+                test_packed[s] = _pack_observations(te_samples, te_bgs, all_corners, wrist_K_eval[s], wrist_intr[s])
+                sources[s].add(test_packed[s].pixel_source)
+
+            if fixed_board is not None:
+                T_board_init = fixed_board
+                fix_b = True
+            else:
+                T_board_init, _ = _average_transforms(indep_boards)
+                fix_b = False
+
+            T_board_fit, T_wrists_fit, _ = solve_joint_common_board(
+                T_board_init, train_packed, init_wrists, fix_board=fix_b
+            )
+            for s in sides:
+                res_2d = _camera_residuals_2d(T_board_fit, T_wrists_fit[s], test_packed[s])
+                global_map = np.asarray(test_global_idx[s], dtype=np.int64)
+                pooled_res[s].append(res_2d)
+                pooled_pidx[s].append(global_map[test_packed[s].pose_idx])
+
+        out[split_kind] = {
+            f"cam_{s}_wrist": _summarize_pixel_errors(
+                np.vstack(pooled_res[s]),
+                np.concatenate(pooled_pidx[s]),
+                len(wrist_samples[s]),
+                next(iter(sources[s])) if len(sources[s]) == 1 else "mixed",
+                max_reproj_px=max_reproj_px,
+            )
+            for s in sides
+        }
+    return out
+
+
+def _evaluate_cam_high_holdout(
+    high_samples: Sequence[Mapping[str, Any]],
+    T_board: np.ndarray,
+    K_eval: np.ndarray,
+    cam_intr: Mapping[str, Any] | None,
+    all_corners: np.ndarray,
+    *,
+    max_reproj_px: float,
+    n_folds: int = 3,
+) -> dict[str, Any] | None:
+    n = len(high_samples)
+    if n < 3:
+        return None
+    folds = min(n_folds, n)
+    eye_list = [np.eye(4, dtype=np.float64) for _ in range(n)]
+    pooled_res: list[np.ndarray] = []
+    pooled_pidx: list[np.ndarray] = []
+    pixel_sources: set[str] = set()
+    all_idx = np.arange(n)
+    for k in range(folds):
+        held = all_idx[all_idx % folds == k].tolist()
+        train = sorted(set(all_idx.tolist()) - set(held))
+        tr_s = [high_samples[i] for i in train]
+        te_s = [high_samples[i] for i in held]
+        tr_cbs = [np.asarray(s["T_cam_board"], dtype=np.float64) for s in tr_s]
+        T_init, _ = solve_eye_to_hand_from_board(T_board, tr_cbs)
+        tr_pack = _pack_observations(tr_s, [eye_list[i] for i in train], all_corners, K_eval, cam_intr)
+        te_pack = _pack_observations(te_s, [eye_list[i] for i in held], all_corners, K_eval, cam_intr)
+        pixel_sources.add(te_pack.pixel_source)
+        T_fit = _solve_cam_high_lm(T_board, T_init, tr_pack)
+        pooled_res.append(_camera_residuals_2d(T_board, T_fit, te_pack))
+        pooled_pidx.append(np.asarray(held, dtype=np.int64)[te_pack.pose_idx])
+    return _summarize_pixel_errors(
+        np.vstack(pooled_res),
+        np.concatenate(pooled_pidx),
+        n,
+        next(iter(pixel_sources)) if len(pixel_sources) == 1 else "mixed",
+        max_reproj_px=max_reproj_px,
+    )
+
+
+def evaluate_common_point_touches(
+    chain: UrdfArmChain,
+    pairs: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Evaluate camera-free dual-arm FK agreement on paired touches at the same physical point."""
+    per_pair: list[dict[str, Any]] = []
+    deltas: list[np.ndarray] = []
+    for idx, entry in enumerate(pairs):
+        flange_to_tip_m = float(entry.get("flange_to_tip_m", 0.244))
+        tcp_l = np.asarray(entry.get("tcp_offset_left_m", [0.0, -flange_to_tip_m, 0.0]), dtype=np.float64)
+        tcp_r = np.asarray(entry.get("tcp_offset_right_m", [0.0, -flange_to_tip_m, 0.0]), dtype=np.float64)
+        T_l = chain.forward_kinematics(
+            "Arm_L_gripper_base",
+            {n: math.radians(float(d)) for n, d in zip(arm_joint_names("left"), entry["left_joints_deg"], strict=True)},
+        )
+        T_r = chain.forward_kinematics(
+            "Arm_R_gripper_base",
+            {n: math.radians(float(d)) for n, d in zip(arm_joint_names("right"), entry["right_joints_deg"], strict=True)},
+        )
+        p_l = T_l[:3, :3] @ tcp_l + T_l[:3, 3]
+        p_r = T_r[:3, :3] @ tcp_r + T_r[:3, 3]
+        d_mm = (p_l - p_r) * 1000.0
+        deltas.append(d_mm)
+        per_pair.append(
+            {
+                "pair_index": int(entry.get("pair_index", idx + 1)),
+                "left_tip_xyz_m": [round(float(v), 5) for v in p_l.tolist()],
+                "right_tip_xyz_m": [round(float(v), 5) for v in p_r.tolist()],
+                "left_minus_right_mm": [round(float(v), 2) for v in d_mm.tolist()],
+                "norm_mm": round(float(np.linalg.norm(d_mm)), 2),
+            }
+        )
+    arr = np.vstack(deltas)
+    mean_mm = np.mean(arr, axis=0)
+    return {
+        "pair_count": len(per_pair),
+        "mean_left_minus_right_mm": [round(float(v), 2) for v in mean_mm.tolist()],
+        "mean_norm_mm": round(float(np.linalg.norm(mean_mm)), 2),
+        "max_pair_norm_mm": round(float(np.max([p["norm_mm"] for p in per_pair])), 2),
+        "pairs": per_pair,
+    }
+
+
 def solve_captures_document(
     document: dict[str, Any],
     *,
     urdf_path: str | Path = DEFAULT_URDF_PATH,
+    max_reproj_px: float = DEFAULT_MAX_REPROJ_PX,
+    dual_arm_warn_mm: float = DEFAULT_DUAL_ARM_WARN_MM,
+    dual_arm_fail_mm: float = DEFAULT_DUAL_ARM_FAIL_MM,
 ) -> dict[str, Any]:
-    """Solve hand-eye, table_top_z, dual-arm consistency, and TCP from a capture JSON."""
+    """Solve joint common-board hand-eye, table_top_z, holdout validation, and TCP checks."""
     spec = CharucoBoardSpec(**document.get("board", {}))
     all_corners = board_corner_points(spec)
+    board_center_local = np.array(
+        [spec.squares_x * spec.square_length_m * 0.5, spec.squares_y * spec.square_length_m * 0.5, 0.0],
+        dtype=np.float64,
+    )
     chain = UrdfArmChain(urdf_path)
-    out: dict[str, Any] = {"board": document.get("board", {})}
+    cam_intr_map: dict[str, Any] = dict(document.get("camera_intrinsics") or {})
+    out: dict[str, Any] = {
+        "board": document.get("board", {}),
+        "solver": "joint_common_board_lm",
+    }
 
-    def fk_for(entry: dict[str, Any], side: str, target_link: str) -> np.ndarray:
+    def fk_for(entry: Mapping[str, Any], side: str, target_link: str) -> np.ndarray:
         if "matrix" in entry:
             return np.asarray(entry["matrix"], dtype=np.float64)
         j_names = arm_joint_names(side)
@@ -460,10 +1019,10 @@ def solve_captures_document(
                 "flange_link": link7,
                 "tcp_offset_flange_m": tcp_solved_m[side],
                 "pivot_world_m": [float(v) for v in pivot_world.tolist()],
-                "rms_residual_mm": rms_m * 1000.0,
+                "rms_residual_mm": round(rms_m * 1000.0, 3),
             }
 
-    T_base_board = None
+    fixed_board: np.ndarray | None = None
     board_touches = document.get("board_touches")
     if board_touches:
         side = board_touches.get("side", "right")
@@ -476,87 +1035,216 @@ def solve_captures_document(
             pts_board = board_touches["board_points_m"]
         else:
             pts_board = [all_corners[int(cid)].tolist() for cid in board_touches["corner_ids"]]
-        T_base_board, table_z, rms_m = solve_table_board_pose_from_touches(
+        fixed_board, table_z, rms_m = solve_table_board_pose_from_touches(
             touch_poses, pts_board, tcp_vec, board_thickness_m=spec.board_thickness_m
         )
         out["table"] = {
             "source": "board_touches",
             "top_z_m": round(table_z, 6),
-            "rms_fit_mm": rms_m * 1000.0,
-            "T_base_board": T_base_board.tolist(),
+            "rms_fit_mm": round(rms_m * 1000.0, 3),
+            "T_base_board": fixed_board.tolist(),
         }
+    elif "T_base_board" in document:
+        fixed_board = np.asarray(document["T_base_board"], dtype=np.float64)
 
-    # Solve wrist Eye-in-Hand first so they can derive T_base_board when corner touches are absent.
-    wrist_board_estimates: dict[str, tuple[np.ndarray, float]] = {}
+    # 1. Independent AX=XB initialization + dual-arm consistency diagnostic
+    wrist_samples: dict[str, list[Mapping[str, Any]]] = {}
+    wrist_T_bgs: dict[str, list[np.ndarray]] = {}
+    wrist_init: dict[str, np.ndarray] = {}
+    wrist_indep_boards: dict[str, tuple[np.ndarray, float]] = {}
+    wrist_packed: dict[str, _PackedCameraObs] = {}
+    wrist_K_eval: dict[str, np.ndarray] = {}
+    wrist_intr: dict[str, Mapping[str, Any] | None] = {}
+
     for side, key in (("left", "cam_left_wrist_samples"), ("right", "cam_right_wrist_samples")):
         pairs = document.get(key) or []
         if len(pairs) < 3:
             continue
+        cam_name = f"cam_{side}_wrist"
         gripper_link = f"Arm_{'L' if side == 'left' else 'R'}_gripper_base"
         T_bg_list = [fk_for(p, side, gripper_link) for p in pairs]
         T_cb_list = [np.asarray(p["T_cam_board"], dtype=np.float64) for p in pairs]
-        T_gc, spread_mm = solve_eye_in_hand(T_bg_list, T_cb_list)
-        board_poses = [T_bg @ T_gc @ T_cb for T_bg, T_cb in zip(T_bg_list, T_cb_list, strict=True)]
+        T_gc_init, spread_mm = solve_eye_in_hand(T_bg_list, T_cb_list)
+        board_poses = [T_bg @ T_gc_init @ T_cb for T_bg, T_cb in zip(T_bg_list, T_cb_list, strict=True)]
         T_bb_side, board_spread_mm = _average_transforms(board_poses)
-        wrist_board_estimates[side] = (T_bb_side, board_spread_mm)
-        mj = mujoco_camera_pose(T_gc)
-        out[f"cam_{side}_wrist"] = {
-            "parent": gripper_link,
-            "sample_count": len(pairs),
-            "consistency_spread_mm": round(spread_mm, 3),
-            "board_spread_mm": round(board_spread_mm, 3),
-            "T_gripper_cam_cv": T_gc.tolist(),
-            "T_base_board_estimate": T_bb_side.tolist(),
-            "mujoco": mj,
-        }
 
-    if "left" in wrist_board_estimates and "right" in wrist_board_estimates:
-        T_left, _ = wrist_board_estimates["left"]
-        T_right, _ = wrist_board_estimates["right"]
-        delta_m = (T_left[:3, 3] - T_right[:3, 3]).tolist()
+        intr = cam_intr_map.get(cam_name)
+        K_eval = _eval_camera_matrix(cam_name, intr)
+        wrist_samples[side] = list(pairs)
+        wrist_T_bgs[side] = T_bg_list
+        wrist_init[side] = T_gc_init
+        wrist_indep_boards[side] = (T_bb_side, board_spread_mm)
+        wrist_K_eval[side] = K_eval
+        wrist_intr[side] = intr
+        wrist_packed[side] = _pack_observations(pairs, T_bg_list, all_corners, K_eval, intr)
+
+    dual_arm_gap_mm: float | None = None
+    if "left" in wrist_indep_boards and "right" in wrist_indep_boards:
+        T_left, sp_l = wrist_indep_boards["left"]
+        T_right, sp_r = wrist_indep_boards["right"]
+        delta_origin = T_left[:3, 3] - T_right[:3, 3]
+        c_left = T_left[:3, :3] @ board_center_local + T_left[:3, 3]
+        c_right = T_right[:3, :3] @ board_center_local + T_right[:3, 3]
+        delta_center = c_left - c_right
         rot_diff_deg = _geodesic_angle_deg(T_left[:3, :3], T_right[:3, :3])
+        dual_arm_gap_mm = float(np.linalg.norm(delta_origin) * 1000.0)
         out["dual_arm_consistency"] = {
-            "dual_arm_board_delta_m": [round(float(v), 5) for v in delta_m],
+            "dual_arm_board_delta_m": [round(float(v), 5) for v in delta_origin.tolist()],
+            "dual_arm_board_center_delta_m": [round(float(v), 5) for v in delta_center.tolist()],
+            "independent_board_gap_mm": round(dual_arm_gap_mm, 3),
+            "independent_board_center_gap_mm": round(float(np.linalg.norm(delta_center) * 1000.0), 3),
             "dual_arm_board_rot_diff_deg": round(float(rot_diff_deg), 3),
-            "note": "delta_y ~ +0.052m indicates 349mm stand spacing vs URDF 401mm; ~0.0m confirms 401mm",
+            "independent_spread_mm": {"left": round(sp_l, 3), "right": round(sp_r, 3)},
         }
 
-    if T_base_board is None and "T_base_board" in document:
-        T_base_board = np.asarray(document["T_base_board"], dtype=np.float64)
-    if T_base_board is None and wrist_board_estimates:
-        if "left" in wrist_board_estimates and "right" in wrist_board_estimates:
-            T_l, sp_l = wrist_board_estimates["left"]
-            T_r, sp_r = wrist_board_estimates["right"]
-            if float(np.linalg.norm(T_l[:3, 3] - T_r[:3, 3])) < 0.015:
-                T_base_board, _ = _average_transforms([T_l, T_r])
-            else:
-                T_base_board = T_r if sp_r <= sp_l else T_l
+    # 2. Joint common-board nonlinear bundle adjustment (one shared board for all cameras)
+    T_base_board: np.ndarray | None = fixed_board
+    solved_wrists: dict[str, np.ndarray] = {}
+    if wrist_packed:
+        if fixed_board is not None:
+            T_board_init = fixed_board
+            fix_b = True
         else:
-            T_base_board = next(iter(wrist_board_estimates.values()))[0]
-        board_normal_z = float(T_base_board[2, 2])
-        tilt_deg = math.degrees(math.acos(max(-1.0, min(1.0, abs(board_normal_z)))))
-        table_z = float(T_base_board[2, 3] - spec.board_thickness_m)
-        out["table"] = {
-            "source": "eye_in_hand",
-            "top_z_m": round(table_z, 6),
-            "board_tilt_deg": round(tilt_deg, 3),
-            "T_base_board": T_base_board.tolist(),
-        }
+            T_board_init, _ = _average_transforms([v[0] for v in wrist_indep_boards.values()])
+            fix_b = False
 
-    if document.get("cam_high_samples"):
+        T_base_board, solved_wrists, opt_meta = solve_joint_common_board(
+            T_board_init, wrist_packed, wrist_init, fix_board=fix_b
+        )
+        out["joint_optimization"] = opt_meta
+
+        if fixed_board is None:
+            board_normal_z = float(T_base_board[2, 2])
+            tilt_deg = math.degrees(math.acos(max(-1.0, min(1.0, abs(board_normal_z)))))
+            table_z = float(T_base_board[2, 3] - spec.board_thickness_m)
+            out["table"] = {
+                "source": "joint_common_board",
+                "top_z_m": round(table_z, 6),
+                "board_tilt_deg": round(tilt_deg, 3),
+                "T_base_board": T_base_board.tolist(),
+            }
+
+        for side in ("left", "right"):
+            if side not in solved_wrists:
+                continue
+            cam_name = f"cam_{side}_wrist"
+            gripper_link = f"Arm_{'L' if side == 'left' else 'R'}_gripper_base"
+            T_gc = solved_wrists[side]
+            T_bb_indep, indep_spread_mm = wrist_indep_boards[side]
+            in_sample_res = _camera_residuals_2d(T_base_board, T_gc, wrist_packed[side])
+            in_sample_summary = _summarize_pixel_errors(
+                in_sample_res,
+                wrist_packed[side].pose_idx,
+                wrist_packed[side].n_poses,
+                wrist_packed[side].pixel_source,
+                max_reproj_px=max_reproj_px,
+            )
+            mount_shift_mm = (T_gc[:3, 3] - wrist_init[side][:3, 3]) * 1000.0
+            mount_rot_deg = _geodesic_angle_deg(T_gc[:3, :3], wrist_init[side][:3, :3])
+            rec: dict[str, Any] = {
+                "parent": gripper_link,
+                "sample_count": len(wrist_samples[side]),
+                "independent_board_spread_mm": round(indep_spread_mm, 3),
+                "joint_vs_independent_shift_mm": [round(float(v), 2) for v in mount_shift_mm.tolist()],
+                "joint_vs_independent_rot_deg": round(float(mount_rot_deg), 3),
+                "T_gripper_cam_cv": T_gc.tolist(),
+                "T_base_board_independent": T_bb_indep.tolist(),
+                "mujoco": mujoco_camera_pose(T_gc),
+                "reproj_320x240_in_sample": in_sample_summary,
+                "excitation": _compute_excitation_metrics(wrist_T_bgs[side], wrist_samples[side]),
+            }
+            intr_diag = _check_intrinsics_diagnostic(wrist_samples[side], all_corners, wrist_intr[side])
+            if intr_diag is not None:
+                rec["intrinsics_diagnostic"] = intr_diag
+            out[cam_name] = rec
+
+    # 3. Eye-to-hand cam_high solved directly on the same shared T_base_board
+    high_samples = document.get("cam_high_samples") or []
+    high_holdout: dict[str, Any] | None = None
+    if high_samples:
         if T_base_board is None:
             raise ValueError("cam_high_samples requires solved or provided T_base_board")
-        T_cb_list = [np.asarray(s["T_cam_board"], dtype=np.float64) for s in document["cam_high_samples"]]
-        T_base_cam, spread_mm = solve_eye_to_hand_from_board(T_base_board, T_cb_list)
-        mj = mujoco_camera_pose(T_base_cam)
+        T_cb_high = [np.asarray(s["T_cam_board"], dtype=np.float64) for s in high_samples]
+        T_bc_init, spread_mm = solve_eye_to_hand_from_board(T_base_board, T_cb_high)
+        high_intr = cam_intr_map.get("cam_high")
+        K_eval_high = _eval_camera_matrix("cam_high", high_intr)
+        high_packed = _pack_observations(
+            high_samples,
+            [np.eye(4, dtype=np.float64) for _ in high_samples],
+            all_corners,
+            K_eval_high,
+            high_intr,
+        )
+        T_base_cam = _solve_cam_high_lm(T_base_board, T_bc_init, high_packed)
+        high_res = _camera_residuals_2d(T_base_board, T_base_cam, high_packed)
+        high_in_sample = _summarize_pixel_errors(
+            high_res,
+            high_packed.pose_idx,
+            high_packed.n_poses,
+            high_packed.pixel_source,
+            max_reproj_px=max_reproj_px,
+        )
+        high_holdout = _evaluate_cam_high_holdout(
+            high_samples,
+            T_base_board,
+            K_eval_high,
+            high_intr,
+            all_corners,
+            max_reproj_px=max_reproj_px,
+        )
         out["cam_high"] = {
             "parent": "ZJ_Robot_link",
-            "sample_count": len(T_cb_list),
+            "sample_count": len(high_samples),
             "spread_mm": round(spread_mm, 3),
             "T_base_cam_cv": T_base_cam.tolist(),
-            "mujoco": mj,
+            "mujoco": mujoco_camera_pose(T_base_cam),
+            "reproj_320x240_in_sample": high_in_sample,
         }
+        if high_holdout is not None:
+            out["cam_high"]["reproj_320x240_holdout_interleaved"] = high_holdout
 
+    # 4. Holdout cross-validation (3-fold interleaved + contiguous) on wrist cameras
+    wrist_holdout = _evaluate_wrist_holdout(
+        wrist_samples,
+        wrist_T_bgs,
+        wrist_K_eval,
+        wrist_intr,
+        all_corners,
+        fixed_board=fixed_board,
+        max_reproj_px=max_reproj_px,
+    )
+    for split_kind, per_cam in wrist_holdout.items():
+        for cam_name, metrics in per_cam.items():
+            if cam_name in out:
+                out[cam_name][f"reproj_320x240_holdout_{split_kind}"] = metrics
+
+    # 5. Independent verification samples (e.g. from simultaneous dual_check recording)
+    verif_summary: dict[str, Any] = {}
+    verif_doc = document.get("verification_samples") or {}
+    verif_intr_map: dict[str, Any] = dict(document.get("verification_intrinsics") or {})
+    if T_base_board is not None and verif_doc:
+        for cam_name, v_samples in verif_doc.items():
+            if not v_samples or cam_name not in out:
+                continue
+            v_intr = verif_intr_map.get(cam_name) or cam_intr_map.get(cam_name)
+            K_eval = _eval_camera_matrix(cam_name, v_intr)
+            if cam_name == "cam_high":
+                T_local_cam = np.asarray(out[cam_name]["T_base_cam_cv"], dtype=np.float64)
+                T_bgs = [np.eye(4, dtype=np.float64) for _ in v_samples]
+            else:
+                side = "left" if "left" in cam_name else "right"
+                gripper_link = f"Arm_{'L' if side == 'left' else 'R'}_gripper_base"
+                T_local_cam = np.asarray(out[cam_name]["T_gripper_cam_cv"], dtype=np.float64)
+                T_bgs = [fk_for(s, side, gripper_link) for s in v_samples]
+            v_pack = _pack_observations(v_samples, T_bgs, all_corners, K_eval, v_intr)
+            v_res = _camera_residuals_2d(T_base_board, T_local_cam, v_pack)
+            verif_summary[cam_name] = _summarize_pixel_errors(
+                v_res, v_pack.pose_idx, v_pack.n_poses, v_pack.pixel_source, max_reproj_px=max_reproj_px
+            )
+    if verif_summary:
+        out["independent_verification_320x240"] = verif_summary
+
+    # 6. Physical tabletop & dual-arm common-point touch checks
     if document.get("table_plane_touches"):
         touch_check: dict[str, Any] = {}
         ref_z = out.get("table", {}).get("top_z_m")
@@ -565,707 +1253,617 @@ def solve_captures_document(
                 continue
             gripper_link = f"Arm_{'L' if side == 'left' else 'R'}_gripper_base"
             T_bg = fk_for(entry, side, gripper_link)
-            flange_to_tip_m = float(entry.get("flange_to_tip_m", 0.220))
+            flange_to_tip_m = float(entry.get("flange_to_tip_m", 0.244))
             p_tip = (T_bg @ np.array([0.0, -flange_to_tip_m, 0.0, 1.0], dtype=np.float64))[:3]
             touch_z = float(p_tip[2])
-            rec: dict[str, Any] = {
+            rec_t: dict[str, Any] = {
                 "flange_to_tip_m": flange_to_tip_m,
                 "tip_xyz_m": [round(float(v), 5) for v in p_tip.tolist()],
                 "touch_table_top_z_m": round(touch_z, 6),
             }
             if ref_z is not None:
-                rec["z_diff_mm"] = round((touch_z - float(ref_z)) * 1000.0, 2)
-            touch_check[side] = rec
+                rec_t["z_diff_mm"] = round((touch_z - float(ref_z)) * 1000.0, 2)
+            touch_check[side] = rec_t
         if touch_check:
             out["table_touch_check"] = touch_check
 
+    if document.get("common_point_touches"):
+        out["common_point_touch_check"] = evaluate_common_point_touches(chain, document["common_point_touches"])
+
+    # 7. Unified acceptance gate (shared board + holdout < max_reproj_px + dual-arm sanity)
+    failures: list[str] = []
+    warnings: list[str] = []
+    calibrated_cameras = [c for c in ("cam_high", "cam_left_wrist", "cam_right_wrist") if c in out]
+    if not calibrated_cameras:
+        failures.append("no calibration cameras solved (record high/left/right into the same --session-dir)")
+    for cam_name in calibrated_cameras:
+        for key_label in (
+            "reproj_320x240_in_sample",
+            "reproj_320x240_holdout_interleaved",
+            "reproj_320x240_holdout_contiguous",
+        ):
+            m = out[cam_name].get(key_label)
+            if m is None:
+                continue
+            if not m["passed"]:
+                failures.append(
+                    f"{cam_name}.{key_label}: max={m['max_px']:.3f}px >= {max_reproj_px:.1f}px "
+                    f"(rms={m['rms_px']:.3f}px, >={max_reproj_px:g}px: {m['n_at_or_above_3px']}/{m['n_points']})"
+                )
+        if cam_name in verif_summary and not verif_summary[cam_name]["passed"]:
+            vm = verif_summary[cam_name]
+            failures.append(
+                f"{cam_name}.independent_verification: max={vm['max_px']:.3f}px >= {max_reproj_px:.1f}px "
+                f"(rms={vm['rms_px']:.3f}px)"
+            )
+    if dual_arm_gap_mm is not None:
+        if dual_arm_gap_mm >= float(dual_arm_fail_mm):
+            failures.append(
+                f"dual_arm_consistency: independent left/right board gap {dual_arm_gap_mm:.2f}mm >= {dual_arm_fail_mm:.1f}mm"
+            )
+        elif dual_arm_gap_mm >= float(dual_arm_warn_mm):
+            warnings.append(
+                f"dual_arm_consistency: independent left/right board gap {dual_arm_gap_mm:.2f}mm >= {dual_arm_warn_mm:.1f}mm"
+            )
+
+    out["validation"] = {
+        "max_reproj_px_threshold": float(max_reproj_px),
+        "dual_arm_warn_mm": float(dual_arm_warn_mm),
+        "dual_arm_fail_mm": float(dual_arm_fail_mm),
+        "passed": len(failures) == 0,
+        "failures": failures,
+        "warnings": warnings,
+    }
     return out
 
 
-def _run_interactive_capture(
-    config_path: Path,
-    spec: CharucoBoardSpec,
-    capture_output: Path,
-) -> dict[str, Any]:
-    """Read-only drag-mode capture helper for TCP/table touches and multi-view hand-eye."""
-    from robot_backend_hardware.common.camera.capture import MultiCameraCapture
-    from robot_backend_hardware.tianji.apex_sdk import ApexClient
-    from robot_backend_hardware.tianji.config import load_config
+# ---------------------------------------------------------------------------
+# Step 2: Offline extraction from recorded video(s) + motion JSONL logs
+# ---------------------------------------------------------------------------
 
-    cfg = load_config(config_path)
-    rs_configs = [
-        cam.model_copy(update={"remap": None})
-        for cam in cfg.cameras
-        if cam.backend == "realsense" and cam.name in ("cam_high", "cam_left_wrist", "cam_right_wrist")
+def _read_jsonl(path: Path) -> list[dict[str, Any]]:
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def _read_video_frames_by_index(video_path: Path, target_indices: Sequence[int]) -> dict[int, np.ndarray]:
+    """Decode only requested frame indices in a single forward pass (exact on all codecs)."""
+    wanted = sorted({int(i) for i in target_indices if int(i) >= 0})
+    if not wanted:
+        return {}
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        raise OSError(f"Failed to open calibration video: {video_path}")
+    frames: dict[int, np.ndarray] = {}
+    ptr = 0
+    idx = 0
+    max_idx = wanted[-1]
+    try:
+        while idx <= max_idx and ptr < len(wanted):
+            if not cap.grab():
+                break
+            if idx == wanted[ptr]:
+                ok, bgr = cap.retrieve()
+                if ok and bgr is not None:
+                    frames[idx] = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+                ptr += 1
+            idx += 1
+    finally:
+        cap.release()
+    return frames
+
+
+def _find_stationary_frames(
+    frame_rows: Sequence[Mapping[str, Any]],
+    motion_rows: Sequence[Mapping[str, Any]],
+    side: str,
+    *,
+    settle_window_s: float = 0.6,
+    max_settle_ptp_deg: float = 0.15,
+    time_offset_s: float = 0.0,
+    max_bracket_gap_s: float = 0.35,
+) -> list[dict[str, Any]]:
+    """Align video frames to joint motion log and return strictly stationary frames with interpolated joints."""
+    q_key = f"{side}_deg"
+    valid_motion = [
+        (float(r.get("t_mid_s", r.get("t_mono_s"))), [float(v) for v in r[q_key]])
+        for r in motion_rows
+        if q_key in r and len(r[q_key]) == 7
     ]
-    cameras = MultiCameraCapture(rs_configs)
-    start_res = cameras.start_all()
-    missing = [c.name for c in rs_configs if not start_res.get(c.name, False)]
-    if missing:
-        cameras.stop_all()
-        raise RuntimeError(f"Failed to start RealSense cameras: {missing}")
+    if len(valid_motion) < 3:
+        return []
+    valid_motion.sort(key=lambda item: item[0])
+    t_m = np.asarray([item[0] for item in valid_motion], dtype=np.float64)
+    q_m = np.asarray([item[1] for item in valid_motion], dtype=np.float64)
 
-    time.sleep(0.8)
-    intrinsics = cameras.get_intrinsics()
-    cam_intr: dict[str, tuple[np.ndarray, np.ndarray]] = {}
-    for name in ("cam_high", "cam_left_wrist", "cam_right_wrist"):
-        info = intrinsics[name]
-        cam_intr[name] = (
-            np.asarray(info["camera_matrix"], dtype=np.float64),
-            np.asarray(info["distortion_coefficients"], dtype=np.float64),
-        )
+    half_w = 0.5 * float(settle_window_s)
+    min_span = 0.5 * float(settle_window_s)
+    stationary: list[dict[str, Any]] = []
 
-    inner_x = spec.squares_x - 1
-    inner_y = spec.squares_y - 1
-    corner_ids = [0, inner_x - 1, (inner_y - 1) * inner_x, inner_y * inner_x - 1]
+    for row in frame_rows:
+        f_idx = int(row["frame_idx"])
+        t_f = float(row["t_mono_s"])
+        t_q = t_f + float(time_offset_s)
+        lo = int(np.searchsorted(t_m, t_q - half_w, side="left"))
+        hi = int(np.searchsorted(t_m, t_q + half_w, side="right"))
+        if (hi - lo) < 3:
+            continue
+        if t_m[lo] > t_q or t_m[hi - 1] < t_q:
+            continue
+        if (t_m[hi - 1] - t_m[lo]) < min_span:
+            continue
+        pos = int(np.searchsorted(t_m, t_q, side="left"))
+        if pos <= 0 or pos >= len(t_m):
+            if pos == 0 and abs(t_m[0] - t_q) < 1e-6:
+                q_interp = q_m[0]
+            else:
+                continue
+        else:
+            dt_bracket = float(t_m[pos] - t_m[pos - 1])
+            if dt_bracket > max_bracket_gap_s:
+                continue
+            alpha = (t_q - float(t_m[pos - 1])) / max(dt_bracket, 1e-9)
+            q_interp = (1.0 - alpha) * q_m[pos - 1] + alpha * q_m[pos]
+
+        ptp_deg = float(np.max(np.ptp(q_m[lo:hi], axis=0)))
+        if ptp_deg <= float(max_settle_ptp_deg):
+            stationary.append(
+                {
+                    "frame_idx": f_idx,
+                    "t_mono_s": t_f,
+                    "settle_ptp_deg": round(ptp_deg, 4),
+                    "joints_deg": [round(float(v), 5) for v in q_interp.tolist()],
+                }
+            )
+    return stationary
+
+
+def _group_plateaus(
+    stationary: Sequence[dict[str, Any]],
+    *,
+    max_frame_gap: int = 3,
+    max_time_gap_s: float = 0.35,
+) -> list[list[dict[str, Any]]]:
+    if not stationary:
+        return []
+    plateaus: list[list[dict[str, Any]]] = [[stationary[0]]]
+    for item in stationary[1:]:
+        prev = plateaus[-1][-1]
+        if (item["frame_idx"] - prev["frame_idx"]) <= max_frame_gap and (
+            item["t_mono_s"] - prev["t_mono_s"]
+        ) <= max_time_gap_s:
+            plateaus[-1].append(item)
+        else:
+            plateaus.append([item])
+    return plateaus
+
+
+def _select_diverse_samples(
+    candidates: Sequence[dict[str, Any]],
+    T_bgs: Sequence[np.ndarray],
+    *,
+    min_pos_m: float,
+    min_rot_deg: float,
+    max_samples: int,
+) -> list[dict[str, Any]]:
+    """Deduplicate nearby poses keeping best detection, then select up to max_samples maximizing diversity."""
+    if not candidates:
+        return []
+    # 1. Greedy deduplication ordered by detection quality
+    quality_order = sorted(
+        range(len(candidates)),
+        key=lambda i: (-int(candidates[i]["n_corners"]), float(candidates[i]["reproj_rms_px"]), float(candidates[i].get("settle_ptp_deg", 0.0))),
+    )
+    kept_idx: list[int] = []
+    for i in quality_order:
+        T_i = T_bgs[i]
+        too_close = False
+        for j in kept_idx:
+            T_j = T_bgs[j]
+            dpos = float(np.linalg.norm(T_i[:3, 3] - T_j[:3, 3]))
+            drot = _geodesic_angle_deg(T_i[:3, :3], T_j[:3, :3])
+            if dpos < min_pos_m and drot < min_rot_deg:
+                too_close = True
+                break
+        if not too_close:
+            kept_idx.append(i)
+
+    # 2. If still above max_samples, farthest-point SE(3) sampling to maximize 6-DOF excitation
+    if max_samples > 0 and len(kept_idx) > max_samples:
+        selected = [kept_idx[0]]
+        remaining = list(kept_idx[1:])
+        while len(selected) < max_samples and remaining:
+            best_rem = None
+            best_dist = -1.0
+            for cand_i in remaining:
+                T_c = T_bgs[cand_i]
+                min_d = min(
+                    float(np.linalg.norm(T_c[:3, 3] - T_bgs[s][:3, 3])) / max(min_pos_m, 1e-4)
+                    + _geodesic_angle_deg(T_c[:3, :3], T_bgs[s][:3, :3]) / max(min_rot_deg, 1e-4)
+                    for s in selected
+                )
+                if min_d > best_dist:
+                    best_dist = min_d
+                    best_rem = cand_i
+            assert best_rem is not None
+            selected.append(best_rem)
+            remaining.remove(best_rem)
+        kept_idx = selected
+
+    # Restore chronological order for meaningful contiguous holdout splits
+    kept_idx.sort(key=lambda i: int(candidates[i].get("frame_idx", i)))
+    return [candidates[i] for i in kept_idx]
+
+
+def extract_session_captures(
+    session_dir: str | Path,
+    *,
+    urdf_path: str | Path = DEFAULT_URDF_PATH,
+    settle_window_s: float = 0.6,
+    max_settle_ptp_deg: float = 0.15,
+    time_offset_s: float = 0.0,
+    min_corners: int = 12,
+    max_pnp_rms_px: float = 1.2,
+    min_pos_m: float = 0.030,
+    min_rot_deg: float = 8.0,
+    max_samples: int = 24,
+    target_high_samples: int = 8,
+    max_image_diff: float = 10.0,
+) -> dict[str, Any]:
+    """Step-2a offline extractor: parse recorded videos & motion JSONLs into a captures document."""
+    root = Path(session_dir)
+    session = json.loads((root / "session.json").read_text(encoding="utf-8"))
+    spec = CharucoBoardSpec(**session.get("board", {}))
+    cameras_meta: dict[str, Any] = dict(session.get("cameras") or {})
+    segments: dict[str, Any] = dict(session.get("segments") or {})
+    chain = UrdfArmChain(urdf_path)
 
     doc: dict[str, Any] = {
-        "board": asdict(spec),
-        "camera_intrinsics": {
-            k: {"camera_matrix": v[0].tolist(), "distortion_coefficients": v[1].tolist()}
-            for k, v in cam_intr.items()
-        },
-        "pivot_touches_right": [],
-        "pivot_touches_left": [],
-        "board_touches": None,
-        "left_board_touches": [],
+        "board": session.get("board", asdict(spec)),
+        "camera_intrinsics": cameras_meta,
         "cam_high_samples": [],
         "cam_left_wrist_samples": [],
         "cam_right_wrist_samples": [],
+        "extraction_summary": {
+            "session_dir": str(root),
+            "params": {
+                "settle_window_s": float(settle_window_s),
+                "max_settle_ptp_deg": float(max_settle_ptp_deg),
+                "time_offset_s": float(time_offset_s),
+                "min_corners": int(min_corners),
+                "max_pnp_rms_px": float(max_pnp_rms_px),
+                "min_pos_m": float(min_pos_m),
+                "min_rot_deg": float(min_rot_deg),
+                "max_samples": int(max_samples),
+            },
+            "segments": {},
+        },
     }
 
-    try:
-        with ApexClient(cfg.arms.host, timeout=cfg.arms.connect_timeout_s) as client:
-            print("\n[interactive] Connected to APEX (read-only) and 3 RealSense cameras (raw 640x480).")
-            print("[interactive] Put arms in zero-torque drag mode on the teach pendant when dragging.\n")
-
-            # 1. Optional 4-pose pivot TCP touches for right arm
-            ans = input("Step C.1: Collect >=4 pivot touches on RIGHT arm for TCP calibration? [y/N]: ").strip().lower()
-            if ans == "y":
-                print("  Close right gripper tip onto a fixed point on the table, tilt wrist to >=4 orientations.")
-                while True:
-                    cmd = input(f"  Pivot sample #{len(doc['pivot_touches_right'])+1}: [Enter]=record, 'd'=done: ").strip().lower()
-                    if cmd == "d":
-                        break
-                    doc["pivot_touches_right"].append({"joints_deg": client.get_joint_positions(cfg.arms.right_arm, timeout=2.0)})
-                    print(f"    recorded ({len(doc['pivot_touches_right'])} total)")
-
-            # 2. 4-corner board touches for table.top_z + T_base_board
-            ans = input("\nStep C.2: Collect 4 ChArUco corner touches with RIGHT arm? [Y/n]: ").strip().lower()
-            if ans != "n":
-                touches = []
-                for cid in corner_ids:
-                    input(f"  Touch board inner corner ID {cid} with closed right gripper tip, then press [Enter]...")
-                    touches.append({"joints_deg": client.get_joint_positions(cfg.arms.right_arm, timeout=2.0)})
-                doc["board_touches"] = {
-                    "side": "right",
-                    "corner_ids": corner_ids,
-                    "touches": touches,
-                    "tcp_offset_flange_m": [0.0, -0.236, 0.0],
+    # 1. Extract cam_high static keyframes
+    if "high" in segments:
+        seg = segments["high"]
+        cam_info = seg["cameras"]["cam_high"]
+        frame_rows = _read_jsonl(root / cam_info["frames_jsonl"])
+        n_total = len(frame_rows)
+        cand_pos = sorted(
+            {int(round(i)) for i in np.linspace(0, max(0, n_total - 1), min(n_total, max(30, target_high_samples * 3)))}
+        )
+        cand_indices = [int(frame_rows[p]["frame_idx"]) for p in cand_pos]
+        decoded = _read_video_frames_by_index(root / cam_info["video"], cand_indices)
+        K = np.asarray(cameras_meta["cam_high"]["camera_matrix"], dtype=np.float64)
+        D = np.asarray(cameras_meta["cam_high"]["distortion_coefficients"], dtype=np.float64)
+        valid_high: list[dict[str, Any]] = []
+        for p in cand_pos:
+            f_idx = int(frame_rows[p]["frame_idx"])
+            img = decoded.get(f_idx)
+            if img is None:
+                continue
+            try:
+                det = detect_charuco_corners(img, K, D, spec, min_corners=min(min_corners, 8))
+            except Exception:
+                continue
+            if det["reproj_rms_px"] > max_pnp_rms_px:
+                continue
+            valid_high.append(
+                {
+                    "frame_idx": f_idx,
+                    "t_mono_s": float(frame_rows[p]["t_mono_s"]),
+                    "T_cam_board": det["T_cam_board"].tolist(),
+                    "reproj_rms_px": round(float(det["reproj_rms_px"]), 4),
+                    "n_corners": int(det["n_corners"]),
+                    "corner_ids": det["corner_ids"],
+                    "corners_px": det["corners_px"],
                 }
-                if doc["pivot_touches_right"]:
-                    doc["board_touches"].pop("tcp_offset_flange_m", None)
-
-            # 3. Optional left-arm touch on board corners to verify shoulder spacing
-            ans = input("\nStep C.3: Touch >=1 board corner with LEFT arm to cross-check shoulder width? [Y/n]: ").strip().lower()
-            if ans != "n":
-                for cid in (corner_ids[0], corner_ids[1]):
-                    cmd = input(f"  Touch corner ID {cid} with LEFT gripper tip ([Enter]=record, 's'=skip): ").strip().lower()
-                    if cmd == "s":
-                        continue
-                    doc["left_board_touches"].append({
-                        "corner_id": cid,
-                        "joints_deg": client.get_joint_positions(cfg.arms.left_arm, timeout=2.0),
-                    })
-
-            # 4. Multi-view ChArUco captures
-            for cam_name, key, arm_name, min_n in (
-                ("cam_high", "cam_high_samples", None, 3),
-                ("cam_left_wrist", "cam_left_wrist_samples", cfg.arms.left_arm, 12),
-                ("cam_right_wrist", "cam_right_wrist_samples", cfg.arms.right_arm, 12),
-            ):
-                print(f"\nStep C.4 ({cam_name}): Move arms clear / vary wrist 6-DOF poses seeing the board (need >= {min_n}).")
-                while True:
-                    cmd = input(f"  {cam_name} sample #{len(doc[key])+1}: [Enter]=capture, 'd'=done: ").strip().lower()
-                    if cmd == "d":
-                        break
-                    frame = cameras.get_frame(cam_name)
-                    if frame is None:
-                        print("    [WARN] No frame yet, try again.")
-                        continue
-                    K, D = cam_intr[cam_name]
-                    try:
-                        T_cb, rms_px, n_corners = detect_charuco_pose(frame, K, D, spec)
-                    except Exception as exc:
-                        print(f"    [RETRY] Board not detected cleanly: {exc}")
-                        continue
-                    sample: dict[str, Any] = {
-                        "T_cam_board": T_cb.tolist(),
-                        "reproj_rms_px": round(rms_px, 4),
-                        "n_corners": n_corners,
-                    }
-                    if arm_name is not None:
-                        sample["joints_deg"] = client.get_joint_positions(arm_name, timeout=2.0)
-                    doc[key].append(sample)
-                    print(f"    [OK] corners={n_corners}, reproj_rms={rms_px:.3f}px (total={len(doc[key])})")
-    finally:
-        cameras.stop_all()
-
-    capture_output.parent.mkdir(parents=True, exist_ok=True)
-    capture_output.write_text(json.dumps(doc, indent=2, sort_keys=True), encoding="utf-8")
-    print(f"[calibrate_handeye] saved interactive captures to {capture_output}")
-    return doc
-
-
-def _load_or_init_captures(path: Path, spec: CharucoBoardSpec) -> dict[str, Any]:
-    if path.exists():
-        doc = json.loads(path.read_text(encoding="utf-8"))
-    else:
-        doc = {}
-    doc["board"] = asdict(spec)
-    doc.setdefault("camera_intrinsics", {})
-    doc.setdefault("cam_high_samples", [])
-    doc.setdefault("cam_left_wrist_samples", [])
-    doc.setdefault("cam_right_wrist_samples", [])
-    doc.setdefault("table_plane_touches", {})
-    return doc
-
-
-def _save_captures(path: Path, doc: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(doc, indent=2, sort_keys=True), encoding="utf-8")
-
-
-_PREVIEW_HTML = """<!doctype html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8"/>
-<meta name="viewport" content="width=device-width,initial-scale=1"/>
-<title>{title} — ChArUco 标定实时引导</title>
-<style>
-  body {{ margin:0; padding:16px; background:#111418; color:#eef2f7; font-family:system-ui,-apple-system,sans-serif; }}
-  .wrap {{ max-width:980px; margin:0 auto; }}
-  .hdr {{ display:flex; align-items:baseline; justify-content:space-between; gap:16px; flex-wrap:wrap; }}
-  .title {{ font-size:22px; font-weight:700; }}
-  .count {{ font-size:40px; font-weight:800; color:#4ade80; }}
-  .bar-bg {{ width:100%; height:14px; background:#232933; border-radius:999px; overflow:hidden; margin:10px 0 14px; }}
-  .bar {{ height:100%; width:0%; background:linear-gradient(90deg,#22c55e,#38bdf8); transition:width .2s ease; }}
-  .banner {{ padding:12px 16px; border-radius:10px; font-size:20px; font-weight:700; margin-bottom:12px; background:#1e293b; border-left:6px solid #64748b; }}
-  .state-captured {{ background:#143623; border-left-color:#22c55e; color:#bbf7d0; }}
-  .state-ready {{ background:#0e3342; border-left-color:#38bdf8; color:#bae6fd; }}
-  .state-need_move {{ background:#3b260d; border-left-color:#f97316; color:#fed7aa; }}
-  .state-moving {{ background:#362e0e; border-left-color:#eab308; color:#fef08a; }}
-  .state-no_board {{ background:#3d161b; border-left-color:#ef4444; color:#fecaca; }}
-  .metrics {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(170px,1fr)); gap:8px; margin-bottom:12px; font-size:14px; }}
-  .card {{ background:#1b2028; padding:8px 12px; border-radius:8px; }}
-  .lbl {{ color:#94a3b8; font-size:12px; }}
-  .val {{ font-size:18px; font-weight:700; margin-top:2px; }}
-  img.feed {{ width:100%; max-width:960px; border-radius:10px; border:2px solid #334155; display:block; background:#000; }}
-</style>
-</head>
-<body>
-<div class="wrap">
-  <div class="hdr">
-    <div class="title" id="title">{title}</div>
-    <div class="count"><span id="count">0</span> / <span id="target">18</span></div>
-  </div>
-  <div class="bar-bg"><div class="bar" id="bar"></div></div>
-  <div class="banner" id="banner">正在初始化相机...</div>
-  <div class="metrics">
-    <div class="card"><div class="lbl">检测角点 (需 ≥10)</div><div class="val" id="corners">-</div></div>
-    <div class="card"><div class="lbl">重投影误差 (需 ≤1.5px)</div><div class="val" id="rms">-</div></div>
-    <div class="card"><div class="lbl">距最近已采位姿 (需 ≥3.5cm 或 ≥10°)</div><div class="val" id="delta">-</div></div>
-    <div class="card"><div class="lbl">关节稳定度 (需 &lt;0.8°)</div><div class="val" id="ptp">-</div></div>
-    <div class="card"><div class="lbl">剩余超时</div><div class="val" id="rem">-</div></div>
-  </div>
-  <img class="feed" src="/stream" alt="Live camera stream"/>
-</div>
-<script>
-async function poll() {{
-  try {{
-    const r = await fetch('/status.json', {{cache: 'no-store'}});
-    if (!r.ok) return;
-    const s = await r.json();
-    document.getElementById('count').textContent = s.count;
-    document.getElementById('target').textContent = s.target;
-    const pct = s.target > 0 ? Math.min(100, (100 * s.count / s.target)) : 0;
-    document.getElementById('bar').style.width = pct.toFixed(1) + '%';
-    const b = document.getElementById('banner');
-    b.className = 'banner state-' + (s.state || 'moving');
-    b.textContent = s.message || '';
-    document.getElementById('corners').textContent = s.corners + ' / ' + (s.max_corners || 24);
-    document.getElementById('rms').textContent = s.rms_px != null ? s.rms_px.toFixed(3) + ' px' : '-';
-    document.getElementById('delta').textContent = s.dpos_cm != null ? (s.dpos_cm.toFixed(1) + ' cm / ' + s.drot_deg.toFixed(1) + '°') : '首帧任意';
-    document.getElementById('ptp').textContent = s.ptp_deg != null ? s.ptp_deg.toFixed(2) + '°' : '-';
-    document.getElementById('rem').textContent = s.remaining_s != null ? Math.max(0, Math.round(s.remaining_s)) + ' s' : '-';
-  }} catch (e) {{}}
-}}
-setInterval(poll, 250);
-poll();
-</script>
-</body>
-</html>
-"""
-
-
-class _ReusableThreadingHTTPServer(ThreadingHTTPServer):
-    allow_reuse_address = True
-    daemon_threads = True
-
-
-class _LivePreviewServer:
-    """Zero-dependency local MJPEG + JSON HUD server for hand-eye auto-capture."""
-
-    def __init__(self, port: int, title: str) -> None:
-        self._port = int(port)
-        self._title = title
-        self._lock = threading.Lock()
-        self._cond = threading.Condition(self._lock)
-        self._seq = 0
-        self._jpeg: bytes | None = None
-        self._status: dict[str, Any] = {
-            "title": title,
-            "count": 0,
-            "target": 18,
-            "state": "moving",
-            "message": "正在初始化...",
-            "corners": 0,
-            "max_corners": 24,
-            "rms_px": None,
-            "dpos_cm": None,
-            "drot_deg": None,
-            "ptp_deg": None,
-            "remaining_s": None,
+            )
+        valid_high.sort(key=lambda s: (-int(s["n_corners"]), float(s["reproj_rms_px"]), int(s["frame_idx"])))
+        selected_high = sorted(valid_high[:target_high_samples], key=lambda s: int(s["frame_idx"]))
+        doc["cam_high_samples"] = selected_high
+        doc["extraction_summary"]["segments"]["high"] = {
+            "total_frames": n_total,
+            "tested_frames": len(cand_pos),
+            "valid_detections": len(valid_high),
+            "selected_samples": len(selected_high),
         }
-        self._stopped = False
-        self._server: _ReusableThreadingHTTPServer | None = None
-        self._thread: threading.Thread | None = None
 
-    def start(self) -> None:
-        outer = self
-        html_bytes = _PREVIEW_HTML.format(title=self._title).encode("utf-8")
+    # 2. Extract left & right eye-in-hand stationary keyframes
+    for side in ("left", "right"):
+        if side not in segments:
+            continue
+        seg = segments[side]
+        cam_name = f"cam_{side}_wrist"
+        cam_info = seg["cameras"][cam_name]
+        frame_rows = _read_jsonl(root / cam_info["frames_jsonl"])
+        motion_rows = _read_jsonl(root / seg["motion_jsonl"]) if seg.get("motion_jsonl") else []
 
-        class Handler(BaseHTTPRequestHandler):
-            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
-                return
+        stationary = _find_stationary_frames(
+            frame_rows,
+            motion_rows,
+            side,
+            settle_window_s=settle_window_s,
+            max_settle_ptp_deg=max_settle_ptp_deg,
+            time_offset_s=time_offset_s,
+        )
+        plateaus = _group_plateaus(stationary)
 
-            def do_GET(self) -> None:  # noqa: N802
-                path = self.path.split("?", 1)[0]
-                if path == "/":
-                    self.send_response(200)
-                    self.send_header("Content-Type", "text/html; charset=utf-8")
-                    self.send_header("Cache-Control", "no-store")
-                    self.send_header("Content-Length", str(len(html_bytes)))
-                    self.end_headers()
-                    self.wfile.write(html_bytes)
-                    return
-                if path == "/status.json":
-                    with outer._lock:
-                        payload = json.dumps(outer._status).encode("utf-8")
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json; charset=utf-8")
-                    self.send_header("Cache-Control", "no-store")
-                    self.send_header("Content-Length", str(len(payload)))
-                    self.end_headers()
-                    self.wfile.write(payload)
-                    return
-                if path == "/stream":
-                    self.send_response(200)
-                    self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
-                    self.send_header("Cache-Control", "no-store")
-                    self.end_headers()
-                    last_seq = -1
-                    try:
-                        while not outer._stopped:
-                            with outer._cond:
-                                if outer._seq == last_seq:
-                                    outer._cond.wait(timeout=0.2)
-                                if outer._stopped:
-                                    break
-                                if outer._jpeg is None or outer._seq == last_seq:
-                                    continue
-                                jpeg = outer._jpeg
-                                last_seq = outer._seq
-                            header = (
-                                b"--frame\r\n"
-                                b"Content-Type: image/jpeg\r\n"
-                                b"Content-Length: " + str(len(jpeg)).encode("ascii") + b"\r\n\r\n"
+        # Pick up to 5 evenly-spaced core frames per plateau (plus immediate neighbor for image stability)
+        plateau_candidates: list[list[dict[str, Any]]] = []
+        decode_indices: set[int] = set()
+        for plat in plateaus:
+            if len(plat) >= 5:
+                trim = max(1, int(round(len(plat) * 0.15)))
+                core = plat[trim : len(plat) - trim] or plat
+            else:
+                core = plat
+            pick_pos = sorted({int(round(i)) for i in np.linspace(0, len(core) - 1, min(len(core), 5))})
+            picks = [core[p] for p in pick_pos]
+            plateau_candidates.append(picks)
+            for item in picks:
+                f_idx = int(item["frame_idx"])
+                decode_indices.add(f_idx)
+                if f_idx > 0:
+                    decode_indices.add(f_idx - 1)
+
+        decoded = _read_video_frames_by_index(root / cam_info["video"], sorted(decode_indices))
+        K = np.asarray(cameras_meta[cam_name]["camera_matrix"], dtype=np.float64)
+        D = np.asarray(cameras_meta[cam_name]["distortion_coefficients"], dtype=np.float64)
+
+        best_per_plateau: list[dict[str, Any]] = []
+        rejected_blur = 0
+        for picks in plateau_candidates:
+            plat_valid: list[dict[str, Any]] = []
+            for item in picks:
+                f_idx = int(item["frame_idx"])
+                img = decoded.get(f_idx)
+                if img is None:
+                    continue
+                prev_img = decoded.get(f_idx - 1)
+                if prev_img is not None and max_image_diff > 0.0:
+                    diff = float(
+                        np.mean(
+                            np.abs(
+                                cv2.cvtColor(img, cv2.COLOR_RGB2GRAY).astype(np.float32)
+                                - cv2.cvtColor(prev_img, cv2.COLOR_RGB2GRAY).astype(np.float32)
                             )
-                            self.wfile.write(header + jpeg + b"\r\n")
-                            self.wfile.flush()
-                    except (BrokenPipeError, ConnectionResetError, OSError):
-                        return
-                    return
-                self.send_error(404)
+                        )
+                    )
+                    if diff > max_image_diff:
+                        rejected_blur += 1
+                        continue
+                try:
+                    det = detect_charuco_corners(img, K, D, spec, min_corners=min_corners)
+                except Exception:
+                    continue
+                if det["reproj_rms_px"] > max_pnp_rms_px:
+                    continue
+                plat_valid.append(
+                    {
+                        "frame_idx": f_idx,
+                        "t_mono_s": float(item["t_mono_s"]),
+                        "settle_ptp_deg": float(item["settle_ptp_deg"]),
+                        "joints_deg": list(item["joints_deg"]),
+                        "T_cam_board": det["T_cam_board"].tolist(),
+                        "reproj_rms_px": round(float(det["reproj_rms_px"]), 4),
+                        "n_corners": int(det["n_corners"]),
+                        "corner_ids": det["corner_ids"],
+                        "corners_px": det["corners_px"],
+                    }
+                )
+            if plat_valid:
+                plat_valid.sort(
+                    key=lambda s: (-int(s["n_corners"]), float(s["reproj_rms_px"]), float(s["settle_ptp_deg"]))
+                )
+                best_per_plateau.append(plat_valid[0])
 
-        self._server = _ReusableThreadingHTTPServer(("0.0.0.0", self._port), Handler)
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
-        self._thread.start()
-
-    def update(self, bgr_frame: np.ndarray, status: dict[str, Any]) -> None:
-        ok, buf = cv2.imencode(".jpg", bgr_frame, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
-        jpeg = buf.tobytes() if ok else None
-        with self._cond:
-            self._status = dict(status)
-            if jpeg is not None:
-                self._jpeg = jpeg
-                self._seq += 1
-            self._cond.notify_all()
-
-    def stop(self) -> None:
-        with self._cond:
-            self._stopped = True
-            self._cond.notify_all()
-        if self._server is not None:
-            self._server.shutdown()
-            self._server.server_close()
-            self._server = None
-        if self._thread is not None:
-            self._thread.join(timeout=2.0)
-            self._thread = None
-
-
-def _run_auto_capture_arm(
-    config_path: Path,
-    urdf_path: Path,
-    spec: CharucoBoardSpec,
-    captures_path: Path,
-    mode: str,
-    *,
-    target_samples: int,
-    timeout_s: float,
-    flange_to_tip_m: float,
-    preview_port: int = 8765,
-) -> None:
-    """Hands-free motion-settled auto-capture for high/left/right or tabletop plane touch."""
-    from robot_backend_hardware.common.camera.capture import RealSenseStream
-    from robot_backend_hardware.tianji.apex_sdk import ApexClient
-    from robot_backend_hardware.tianji.config import load_config
-
-    cfg = load_config(config_path)
-    doc = _load_or_init_captures(captures_path, spec)
-
-    if mode in ("table_touch_left", "table_touch_right"):
-        side = "left" if mode.endswith("left") else "right"
-        arm_name = cfg.arms.left_arm if side == "left" else cfg.arms.right_arm
-        chain = UrdfArmChain(urdf_path)
         j_names = arm_joint_names(side)
         gripper_link = f"Arm_{'L' if side == 'left' else 'R'}_gripper_base"
-        with ApexClient(cfg.arms.host, timeout=cfg.arms.connect_timeout_s, enable_udp=False) as client:
-            print(f"[auto_capture] waiting for {side} arm to hold steady on tabletop...")
-            history: list[tuple[float, np.ndarray]] = []
-            deadline = time.monotonic() + timeout_s
-            while time.monotonic() < deadline:
-                q = np.asarray(client.get_joint_positions_tcp(arm_name), dtype=np.float64)
-                now = time.monotonic()
-                history = [(t, x) for (t, x) in history if now - t <= 1.5]
-                history.append((now, q))
-                if len(history) >= 5 and (now - history[0][0]) >= 0.6:
-                    qs = np.vstack([x for _, x in history])
-                    if float(np.max(np.ptp(qs, axis=0))) < 0.4:
-                        q_list = [round(float(v), 4) for v in q.tolist()]
-                        T_bg = chain.forward_kinematics(
-                            gripper_link,
-                            {n: math.radians(d) for n, d in zip(j_names, q_list, strict=True)},
-                        )
-                        p_tip = (T_bg @ np.array([0.0, -flange_to_tip_m, 0.0, 1.0], dtype=np.float64))[:3]
-                        doc["table_plane_touches"][side] = {
-                            "joints_deg": q_list,
-                            "flange_to_tip_m": float(flange_to_tip_m),
-                        }
-                        _save_captures(captures_path, doc)
-                        print(
-                            f"[auto_capture] saved table_plane_touches[{side}] "
-                            f"tip_xyz={[round(float(v), 4) for v in p_tip.tolist()]}"
-                        )
-                        return
-                time.sleep(0.02)
-        raise TimeoutError(f"Timed out waiting for steady {side} tabletop touch")
+        T_bgs = [
+            chain.forward_kinematics(
+                gripper_link,
+                {n: math.radians(float(d)) for n, d in zip(j_names, s["joints_deg"], strict=True)},
+            )
+            for s in best_per_plateau
+        ]
+        selected = _select_diverse_samples(
+            best_per_plateau,
+            T_bgs,
+            min_pos_m=min_pos_m,
+            min_rot_deg=min_rot_deg,
+            max_samples=max_samples,
+        )
+        doc[f"{cam_name}_samples"] = selected
+        doc["extraction_summary"]["segments"][side] = {
+            "total_frames": len(frame_rows),
+            "motion_samples": len(motion_rows),
+            "stationary_frames": len(stationary),
+            "stationary_plateaus": len(plateaus),
+            "valid_plateaus": len(best_per_plateau),
+            "rejected_image_motion": rejected_blur,
+            "selected_samples": len(selected),
+        }
 
-    if mode == "high":
-        cam_cfg = next(c for c in cfg.cameras if c.name == "cam_high")
-        stream = None
-        for w, h in ((1280, 720), (cam_cfg.width, cam_cfg.height)):
-            cand = cam_cfg.model_copy(update={"width": w, "height": h, "remap": None})
-            s = RealSenseStream(cand)
-            if s.start():
-                stream = s
-                break
-            s.stop()
-        if stream is None:
-            raise RuntimeError("Failed to start cam_high RealSense stream")
-        try:
-            time.sleep(1.0)
-            intr = stream.get_intrinsics()
-            K = np.asarray(intr["camera_matrix"], dtype=np.float64)
-            D = np.asarray(intr["distortion_coefficients"], dtype=np.float64)
-            doc["camera_intrinsics"]["cam_high"] = {
-                "width": int(intr["width"]),
-                "height": int(intr["height"]),
-                "camera_matrix": K.tolist(),
-                "distortion_coefficients": D.tolist(),
-            }
-            samples: list[dict[str, Any]] = []
-            deadline = time.monotonic() + timeout_s
-            saved_debug = False
-            while len(samples) < target_samples and time.monotonic() < deadline:
-                frame = stream.get_frame()
-                if frame is None:
-                    time.sleep(0.1)
+    # 3. Extract optional simultaneous dual_check verification samples
+    if "dual_check" in segments:
+        seg = segments["dual_check"]
+        motion_rows = _read_jsonl(root / seg["motion_jsonl"]) if seg.get("motion_jsonl") else []
+        verif: dict[str, list[dict[str, Any]]] = {}
+        verif_intr: dict[str, Any] = {}
+        for cam_name, cam_info in seg.get("cameras", {}).items():
+            c_meta = cam_info.get("intrinsics") or cameras_meta.get(cam_name)
+            if c_meta is None:
+                continue
+            verif_intr[cam_name] = c_meta
+            frame_rows = _read_jsonl(root / cam_info["frames_jsonl"])
+            K = np.asarray(c_meta["camera_matrix"], dtype=np.float64)
+            D = np.asarray(c_meta["distortion_coefficients"], dtype=np.float64)
+            if cam_name == "cam_high":
+                picks = frame_rows[:: max(1, len(frame_rows) // 6)][:6]
+            else:
+                side = "left" if "left" in cam_name else "right"
+                stat = _find_stationary_frames(
+                    frame_rows,
+                    motion_rows,
+                    side,
+                    settle_window_s=settle_window_s,
+                    max_settle_ptp_deg=max_settle_ptp_deg,
+                    time_offset_s=time_offset_s,
+                )
+                picks = stat[:: max(1, len(stat) // 6)][:6]
+            decoded = _read_video_frames_by_index(root / cam_info["video"], [int(p["frame_idx"]) for p in picks])
+            cam_verif: list[dict[str, Any]] = []
+            for item in picks:
+                img = decoded.get(int(item["frame_idx"]))
+                if img is None:
                     continue
                 try:
-                    T_cb, rms_px, n_corners = detect_charuco_pose(frame, K, D, spec, min_corners=8)
+                    det = detect_charuco_corners(img, K, D, spec, min_corners=min(min_corners, 8))
                 except Exception:
-                    time.sleep(0.15)
                     continue
-                if rms_px > 1.5:
-                    time.sleep(0.15)
+                if det["reproj_rms_px"] > max_pnp_rms_px:
                     continue
-                samples.append({
-                    "T_cam_board": T_cb.tolist(),
-                    "reproj_rms_px": round(rms_px, 4),
-                    "n_corners": n_corners,
-                })
-                if not saved_debug:
-                    board = create_charuco_board(spec)
-                    det_params = cv2.aruco.DetectorParameters()
-                    det_params.minMarkerPerimeterRate = 0.01
-                    det_params.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
-                    detector = cv2.aruco.CharucoDetector(board, detectorParams=det_params)
-                    bgr = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
-                    cc, cid, _, _ = detector.detectBoard(cv2.cvtColor(frame, cv2.COLOR_RGB2GRAY))
-                    if cc is not None and cid is not None:
-                        cv2.aruco.drawDetectedCornersCharuco(bgr, cc, cid)
-                    cv2.imwrite(str(captures_path.parent / "debug_cam_high_corners.png"), bgr)
-                    saved_debug = True
-                print(
-                    f"[auto_capture] cam_high {len(samples)}/{target_samples} "
-                    f"({intr['width']}x{intr['height']}) corners={n_corners} rms={rms_px:.3f}px"
-                )
-                time.sleep(0.25)
-            if len(samples) < target_samples:
-                raise TimeoutError(f"cam_high captured only {len(samples)}/{target_samples} valid frames")
-            doc["cam_high_samples"] = samples
-            _save_captures(captures_path, doc)
-            print(f"[auto_capture] saved {len(samples)} cam_high samples to {captures_path}")
-        finally:
-            stream.stop()
-        return
+                entry: dict[str, Any] = {
+                    "frame_idx": int(item["frame_idx"]),
+                    "t_mono_s": float(item["t_mono_s"]),
+                    "T_cam_board": det["T_cam_board"].tolist(),
+                    "reproj_rms_px": round(float(det["reproj_rms_px"]), 4),
+                    "n_corners": int(det["n_corners"]),
+                    "corner_ids": det["corner_ids"],
+                    "corners_px": det["corners_px"],
+                }
+                if "joints_deg" in item:
+                    entry["joints_deg"] = item["joints_deg"]
+                cam_verif.append(entry)
+            if cam_verif:
+                verif[cam_name] = cam_verif
+        if verif:
+            doc["verification_samples"] = verif
+            doc["verification_intrinsics"] = verif_intr
 
-    # Eye-in-hand wrist auto-capture (left / right)
-    side = mode
-    cam_name = f"cam_{side}_wrist"
-    arm_name = cfg.arms.left_arm if side == "left" else cfg.arms.right_arm
-    sample_key = f"{cam_name}_samples"
-    cam_cfg = next(c for c in cfg.cameras if c.name == cam_name).model_copy(update={"remap": None})
-    stream = RealSenseStream(cam_cfg)
-    if not stream.start():
-        raise RuntimeError(f"Failed to start {cam_name}")
+    # 4. Copy optional tabletop & common-point touches
+    if session.get("table_plane_touches"):
+        doc["table_plane_touches"] = session["table_plane_touches"]
+    if "touch_common" in segments:
+        touch_rows = _read_jsonl(root / segments["touch_common"]["file"])
+        if touch_rows:
+            doc["common_point_touches"] = touch_rows
 
-    chain = UrdfArmChain(urdf_path)
-    j_names = arm_joint_names(side)
-    gripper_link = f"Arm_{'L' if side == 'left' else 'R'}_gripper_base"
+    extracted_path = root / "extracted_captures.json"
+    extracted_path.write_text(json.dumps(doc, indent=2, sort_keys=True), encoding="utf-8")
+    return doc
 
-    def fk_bg(q_deg: Sequence[float]) -> np.ndarray:
-        return chain.forward_kinematics(
-            gripper_link, {n: math.radians(float(d)) for n, d in zip(j_names, q_deg, strict=True)}
-        )
 
-    board = create_charuco_board(spec)
-    det_params = cv2.aruco.DetectorParameters()
-    det_params.minMarkerPerimeterRate = 0.01
-    det_params.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
-    detector = cv2.aruco.CharucoDetector(board, detectorParams=det_params)
-    max_corners = (spec.squares_x - 1) * (spec.squares_y - 1)
+def solve_session(
+    session_dir: str | Path,
+    *,
+    urdf_path: str | Path = DEFAULT_URDF_PATH,
+    settle_window_s: float = 0.6,
+    max_settle_ptp_deg: float = 0.15,
+    time_offset_s: float = 0.0,
+    min_corners: int = 12,
+    max_pnp_rms_px: float = 1.2,
+    min_pos_m: float = 0.030,
+    min_rot_deg: float = 8.0,
+    max_samples: int = 24,
+    max_reproj_px: float = DEFAULT_MAX_REPROJ_PX,
+) -> dict[str, Any]:
+    """Run full Step-2 offline pipeline: extract stationary keyframes from videos + joint BA solve."""
+    doc = extract_session_captures(
+        session_dir,
+        urdf_path=urdf_path,
+        settle_window_s=settle_window_s,
+        max_settle_ptp_deg=max_settle_ptp_deg,
+        time_offset_s=time_offset_s,
+        min_corners=min_corners,
+        max_pnp_rms_px=max_pnp_rms_px,
+        min_pos_m=min_pos_m,
+        min_rot_deg=min_rot_deg,
+        max_samples=max_samples,
+    )
+    result = solve_captures_document(doc, urdf_path=urdf_path, max_reproj_px=max_reproj_px)
+    result["extraction_summary"] = doc.get("extraction_summary", {})
+    return result
 
-    preview: _LivePreviewServer | None = None
-    if preview_port > 0:
-        preview = _LivePreviewServer(preview_port, title=cam_name)
-        preview.start()
+
+def _print_result_summary(result: Mapping[str, Any]) -> None:
+    print("\n=== Joint Common-Board Calibration Summary (320x240 remapped px) ===")
+    if "table" in result:
+        t = result["table"]
         print(
-            f"[auto_capture] live preview: http://localhost:{preview_port}/ "
-            f"(listening on 0.0.0.0:{preview_port})",
-            flush=True,
+            f"  table: source={t.get('source')} top_z={t.get('top_z_m')} m "
+            f"board_tilt={t.get('board_tilt_deg', '-')} deg"
         )
-
-    try:
-        time.sleep(0.8)
-        intr = stream.get_intrinsics()
-        K = np.asarray(intr["camera_matrix"], dtype=np.float64)
-        D = np.asarray(intr["distortion_coefficients"], dtype=np.float64)
-        doc["camera_intrinsics"][cam_name] = {
-            "width": int(intr["width"]),
-            "height": int(intr["height"]),
-            "camera_matrix": K.tolist(),
-            "distortion_coefficients": D.tolist(),
-        }
-        samples: list[dict[str, Any]] = []
-        recorded_T_bg: list[np.ndarray] = []
-        history: list[tuple[float, np.ndarray]] = []
-        last_status = 0.0
-        flash_until = 0.0
-
-        with ApexClient(cfg.arms.host, timeout=cfg.arms.connect_timeout_s, enable_udp=False) as client:
-            print(f"[auto_capture] {cam_name}: drag wrist over board; pause ~0.5s at {target_samples} diverse poses...")
-            deadline = time.monotonic() + timeout_s
-            while len(samples) < target_samples and time.monotonic() < deadline:
-                q = np.asarray(client.get_joint_positions_tcp(arm_name), dtype=np.float64)
-                now = time.monotonic()
-                remaining_s = deadline - now
-                history = [(t, x) for (t, x) in history if now - t <= 0.45]
-                history.append((now, q))
-                steady = False
-                ptp_deg: float | None = None
-                if len(history) >= 2:
-                    qs = np.vstack([x for _, x in history])
-                    ptp_deg = float(np.max(np.ptp(qs, axis=0)))
-                    if len(history) >= 3 and (now - history[0][0]) >= 0.35:
-                        steady = ptp_deg < 0.8
-
-                T_bg = fk_bg(q.tolist())
-                min_dpos_m: float | None = None
-                min_drot_deg: float | None = None
-                diverse = True
-                for T_prev in recorded_T_bg:
-                    dpos = float(np.linalg.norm(T_bg[:3, 3] - T_prev[:3, 3]))
-                    drot = _geodesic_angle_deg(T_bg[:3, :3], T_prev[:3, :3])
-                    if min_dpos_m is None or dpos < min_dpos_m:
-                        min_dpos_m = dpos
-                    if min_drot_deg is None or drot < min_drot_deg:
-                        min_drot_deg = drot
-                    if dpos < 0.035 and drot < 10.0:
-                        diverse = False
-
-                frame = stream.get_frame()
-                n_corners = 0
-                rms_px: float | None = None
-                T_cb: np.ndarray | None = None
-                bgr: np.ndarray | None = None
-
-                if frame is not None:
-                    bgr = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
-                    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
-                    charuco_corners, charuco_ids, _, _ = detector.detectBoard(gray)
-                    if charuco_corners is not None and charuco_ids is not None and len(charuco_ids) > 0:
-                        n_corners = int(len(charuco_ids))
-                        cv2.aruco.drawDetectedCornersCharuco(bgr, charuco_corners, charuco_ids, (0, 255, 0))
-                        if n_corners >= 6:
-                            obj_points, img_points = board.matchImagePoints(charuco_corners, charuco_ids)
-                            ok, rvec, tvec = cv2.solvePnP(obj_points, img_points, K, D, flags=cv2.SOLVEPNP_ITERATIVE)
-                            if ok:
-                                projected, _ = cv2.projectPoints(obj_points, rvec, tvec, K, D)
-                                rms_px = float(
-                                    np.sqrt(np.mean(np.sum((projected.reshape(-1, 2) - img_points.reshape(-1, 2)) ** 2, axis=1)))
-                                )
-                                R_cb, _ = cv2.Rodrigues(rvec)
-                                T_cb = np.eye(4, dtype=np.float64)
-                                T_cb[:3, :3] = R_cb
-                                T_cb[:3, 3] = tvec.reshape(3)
-                                cv2.drawFrameAxes(bgr, K, D, rvec, tvec, 0.06)
-
-                can_capture = (
-                    steady
-                    and diverse
-                    and T_cb is not None
-                    and n_corners >= 10
-                    and rms_px is not None
-                    and rms_px <= 1.5
+    if "dual_arm_consistency" in result:
+        d = result["dual_arm_consistency"]
+        print(
+            f"  dual-arm independent check: gap={d['independent_board_gap_mm']:.2f} mm "
+            f"delta_xyz={d['dual_arm_board_delta_m']} m rot_diff={d['dual_arm_board_rot_diff_deg']:.3f} deg"
+        )
+    if "common_point_touch_check" in result:
+        c = result["common_point_touch_check"]
+        print(
+            f"  common-point physical touch ({c['pair_count']} pairs): "
+            f"mean(L-R)={c['mean_left_minus_right_mm']} mm (norm={c['mean_norm_mm']:.2f} mm)"
+        )
+    val = result.get("validation", {})
+    thresh = float(val.get("max_reproj_px_threshold", DEFAULT_MAX_REPROJ_PX))
+    for cam in ("cam_high", "cam_left_wrist", "cam_right_wrist"):
+        if cam not in result:
+            continue
+        info = result[cam]
+        parts = [f"n={info['sample_count']}"]
+        for tag, key in (
+            ("in", "reproj_320x240_in_sample"),
+            ("interleaved", "reproj_320x240_holdout_interleaved"),
+            ("contiguous", "reproj_320x240_holdout_contiguous"),
+        ):
+            m = info.get(key)
+            if m is not None:
+                parts.append(
+                    f"{tag}: rms={m['rms_px']:.2f} max={m['max_px']:.2f} "
+                    f"(>={thresh:g}px:{m['n_at_or_above_3px']}/{m['n_points']})"
                 )
+        if "excitation" in info:
+            ex = info["excitation"]
+            parts.append(f"cond={ex['rot_condition_ratio']}")
+        if "intrinsics_diagnostic" in info:
+            idg = info["intrinsics_diagnostic"]
+            parts.append(f"dfocal={idg['focal_diff_pct']}%")
+        print(f"  {cam:16s}: " + " | ".join(parts))
 
-                if can_capture and T_cb is not None and rms_px is not None:
-                    recorded_T_bg.append(T_bg)
-                    samples.append({
-                        "joints_deg": [round(float(v), 4) for v in q.tolist()],
-                        "T_cam_board": T_cb.tolist(),
-                        "reproj_rms_px": round(rms_px, 4),
-                        "n_corners": n_corners,
-                    })
-                    doc[sample_key] = samples
-                    _save_captures(captures_path, doc)
-                    flash_until = now + 0.8
-                    last_status = now
-                    print(
-                        f"[auto_capture] {cam_name} {len(samples)}/{target_samples} CAPTURED "
-                        f"corners={n_corners} rms={rms_px:.3f}px"
-                    )
-                    state = "captured"
-                    hud_msg = f"CAPTURED #{len(samples)}!"
-                elif now < flash_until:
-                    state = "captured"
-                    hud_msg = f"CAPTURED #{len(samples)}! Move >=3.5cm / 10deg for next"
-                elif not diverse:
-                    state = "need_move"
-                    hud_msg = "Move >=3.5cm or rotate >=10deg from last pose"
-                    if now - last_status >= 2.5:
-                        print(f"[auto_capture] {cam_name} {len(samples)}/{target_samples} (move >=3.5cm or rotate >=10deg)")
-                        last_status = now
-                elif n_corners < 10:
-                    state = "no_board"
-                    hud_msg = f"Need >=10 corners (now {n_corners}) - aim wrist at board"
-                    if now - last_status >= 2.5:
-                        print(f"[auto_capture] {cam_name} {len(samples)}/{target_samples} (only {n_corners} corners)")
-                        last_status = now
-                elif rms_px is not None and rms_px > 1.5:
-                    state = "no_board"
-                    hud_msg = f"RMS too high ({rms_px:.2f}px > 1.5px) - hold steady / less blur"
-                elif not steady:
-                    state = "moving"
-                    hud_msg = "Good view! Hold steady ~0.5s to capture..."
-                    if now - last_status >= 2.5:
-                        print(f"[auto_capture] {cam_name} {len(samples)}/{target_samples} (moving/waiting...)")
-                        last_status = now
-                else:
-                    state = "ready"
-                    hud_msg = "Capturing..."
+    if "independent_verification_320x240" in result:
+        for cam, vm in result["independent_verification_320x240"].items():
+            print(
+                f"  verify {cam:10s}: rms={vm['rms_px']:.2f} max={vm['max_px']:.2f} "
+                f"(>={thresh:g}px:{vm['n_at_or_above_3px']}/{vm['n_points']}, src={vm['pixel_source']})"
+            )
 
-                if preview is not None and bgr is not None:
-                    if now < flash_until:
-                        cv2.rectangle(bgr, (0, 0), (bgr.shape[1] - 1, bgr.shape[0] - 1), (0, 230, 0), 8)
-                    cv2.rectangle(bgr, (0, 0), (bgr.shape[1], 34), (20, 24, 30), -1)
-                    rms_str = f"{rms_px:.2f}px" if rms_px is not None else "-"
-                    top_txt = f"{cam_name} {len(samples)}/{target_samples} | c={n_corners} rms={rms_str} | {hud_msg}"
-                    color_map = {
-                        "captured": (80, 255, 120),
-                        "ready": (255, 220, 80),
-                        "need_move": (80, 170, 255),
-                        "moving": (80, 235, 255),
-                        "no_board": (100, 100, 255),
-                    }
-                    cv2.putText(
-                        bgr,
-                        top_txt[:78],
-                        (8, 23),
-                        cv2.FONT_HERSHEY_SIMPLEX,
-                        0.55,
-                        color_map.get(state, (230, 230, 230)),
-                        1,
-                        cv2.LINE_AA,
-                    )
-                    preview.update(
-                        bgr,
-                        {
-                            "title": cam_name,
-                            "count": len(samples),
-                            "target": target_samples,
-                            "state": state,
-                            "message": hud_msg,
-                            "corners": n_corners,
-                            "max_corners": max_corners,
-                            "rms_px": round(rms_px, 4) if rms_px is not None else None,
-                            "dpos_cm": round(min_dpos_m * 100.0, 2) if min_dpos_m is not None else None,
-                            "drot_deg": round(min_drot_deg, 2) if min_drot_deg is not None else None,
-                            "ptp_deg": round(ptp_deg, 3) if ptp_deg is not None else None,
-                            "remaining_s": round(remaining_s, 1),
-                        },
-                    )
-
-                time.sleep(0.01)
-    finally:
-        if preview is not None:
-            preview.stop()
-        stream.stop()
-
-    print(f"[auto_capture] finished {cam_name} with {len(samples)}/{target_samples} samples saved to {captures_path}")
+    status = "PASSED" if val.get("passed") else "FAILED"
+    print(f"=== VALIDATION GATE (<{thresh:.1f} px): {status} ===")
+    for w in val.get("warnings", []):
+        print(f"  [WARN] {w}")
+    for f in val.get("failures", []):
+        print(f"  [FAIL] {f}")
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -1279,29 +1877,61 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--board-thickness-m", type=float, default=0.003)
     parser.add_argument("--generate-board-png", type=Path, default=None)
     parser.add_argument("--generate-board-pdf", type=Path, default=None)
-    parser.add_argument("--interactive-capture", type=Path, default=None)
+
+    # Step 1: Online recording of raw video + motion JSONL
     parser.add_argument(
-        "--auto-capture-arm",
-        choices=("high", "left", "right", "table_touch_left", "table_touch_right"),
+        "--record",
+        choices=("high", "left", "right", "dual_check", "touch_common", "table_touch"),
         default=None,
+        help="Step 1: record raw camera video and joint motion log into --session-dir",
     )
-    parser.add_argument(
-        "--captures-file",
-        type=Path,
-        default=Path("/data/_system/debug/tianji_calibration/handeye_captures.json"),
-    )
-    parser.add_argument("--target-samples", type=int, default=None)
-    parser.add_argument("--timeout-s", type=float, default=120.0)
-    parser.add_argument("--flange-to-tip-m", type=float, default=0.220)
+    parser.add_argument("--session-dir", type=Path, default=DEFAULT_SESSION_DIR)
+    parser.add_argument("--duration-s", type=float, default=None)
+    parser.add_argument("--record-fps", type=float, default=None)
+    parser.add_argument("--flange-to-tip-m", type=float, default=0.244)
     parser.add_argument(
         "--preview-port",
         type=int,
         default=8765,
-        help="HTTP port for live MJPEG capture preview (0 to disable)",
+        help="HTTP port for live MJPEG recording preview (0 to disable)",
     )
-    parser.add_argument("--solve-captures", type=Path, default=None)
-    parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT_PATH)
+
+    # Step 2: Offline extraction + joint optimization + holdout validation
+    parser.add_argument(
+        "--solve-session",
+        type=Path,
+        default=None,
+        help="Step 2: extract stationary keyframes from recorded session dir and run joint BA solve",
+    )
+    parser.add_argument(
+        "--solve-captures",
+        type=Path,
+        default=None,
+        help="Step 2 (JSON only): solve directly from an existing captures JSON",
+    )
+    parser.add_argument("--settle-window-s", type=float, default=0.6)
+    parser.add_argument("--max-settle-ptp-deg", type=float, default=0.15)
+    parser.add_argument("--time-offset-s", type=float, default=0.0)
+    parser.add_argument("--min-corners", type=int, default=12)
+    parser.add_argument("--max-pnp-rms-px", type=float, default=1.2)
+    parser.add_argument("--min-pos-m", type=float, default=0.030)
+    parser.add_argument("--min-rot-deg", type=float, default=8.0)
+    parser.add_argument("--max-samples", type=int, default=24)
+    parser.add_argument("--max-reproj-px", type=float, default=DEFAULT_MAX_REPROJ_PX)
+    parser.add_argument("--output", type=Path, default=None)
     args = parser.parse_args(argv)
+
+    selected_actions = [
+        name
+        for name, enabled in (
+            ("--record", args.record is not None),
+            ("--solve-session", args.solve_session is not None),
+            ("--solve-captures", args.solve_captures is not None),
+        )
+        if enabled
+    ]
+    if len(selected_actions) > 1:
+        parser.error(f"mutually exclusive options cannot be combined: {', '.join(selected_actions)}")
 
     spec = CharucoBoardSpec(
         squares_x=args.squares_x,
@@ -1309,11 +1939,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         square_length_m=args.square_length_m,
         marker_length_m=args.marker_length_m,
         board_thickness_m=args.board_thickness_m,
-    )
-    print(
-        f"[calibrate_handeye] config={args.config} urdf={args.urdf} "
-        f"board={spec.squares_x}x{spec.squares_y} ({spec.square_length_m*1000:.1f}mm sq) "
-        f"output={args.output}"
     )
 
     if args.generate_board_png is not None:
@@ -1324,47 +1949,72 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"[calibrate_handeye] generated board PDF: {dest}")
     if (
         (args.generate_board_png is not None or args.generate_board_pdf is not None)
-        and args.solve_captures is None
-        and args.interactive_capture is None
-        and args.auto_capture_arm is None
+        and not selected_actions
     ):
         return 0
 
-    if args.auto_capture_arm is not None:
-        default_n = 5 if args.auto_capture_arm == "high" else 18
-        _run_auto_capture_arm(
+    if args.record is not None:
+        from robot_backend_hardware.tianji.calibration.handeye_recorder import record_calibration_segment
+
+        print(
+            f"[calibrate_handeye] mode=record:{args.record} config={args.config} urdf={args.urdf} "
+            f"board={spec.squares_x}x{spec.squares_y} ({spec.square_length_m*1000:.1f}mm sq, "
+            f"thickness={spec.board_thickness_m*1000:.1f}mm) session={args.session_dir}"
+        )
+        record_calibration_segment(
             args.config,
             args.urdf,
             spec,
-            args.captures_file,
-            args.auto_capture_arm,
-            target_samples=args.target_samples if args.target_samples is not None else default_n,
-            timeout_s=args.timeout_s,
+            args.session_dir,
+            args.record,
+            duration_s=args.duration_s,
+            record_fps=args.record_fps,
             flange_to_tip_m=args.flange_to_tip_m,
             preview_port=args.preview_port,
         )
         return 0
 
-    if args.interactive_capture is not None:
-        doc = _run_interactive_capture(args.config, spec, args.interactive_capture)
-        if args.solve_captures is None:
-            result = solve_captures_document(doc, urdf_path=args.urdf)
-            args.output.parent.mkdir(parents=True, exist_ok=True)
-            args.output.write_text(json.dumps(result, indent=2, sort_keys=True), encoding="utf-8")
-            print(f"[calibrate_handeye] saved {args.output}")
-        return 0
+    output_path = args.output
+    if output_path is None:
+        output_path = (args.solve_session / "handeye_result.json") if args.solve_session is not None else DEFAULT_OUTPUT_PATH
 
-    if args.solve_captures is None:
+    if args.solve_session is not None:
+        print(
+            f"[calibrate_handeye] mode=solve_session session={args.solve_session} urdf={args.urdf} "
+            f"output={output_path} settle={args.settle_window_s}s/ptp<={args.max_settle_ptp_deg}deg "
+            f"min_corners={args.min_corners} max_pnp_rms={args.max_pnp_rms_px}px "
+            f"max_samples={args.max_samples} gate<{args.max_reproj_px}px"
+        )
+        result = solve_session(
+            args.solve_session,
+            urdf_path=args.urdf,
+            settle_window_s=args.settle_window_s,
+            max_settle_ptp_deg=args.max_settle_ptp_deg,
+            time_offset_s=args.time_offset_s,
+            min_corners=args.min_corners,
+            max_pnp_rms_px=args.max_pnp_rms_px,
+            min_pos_m=args.min_pos_m,
+            min_rot_deg=args.min_rot_deg,
+            max_samples=args.max_samples,
+            max_reproj_px=args.max_reproj_px,
+        )
+    elif args.solve_captures is not None:
+        print(
+            f"[calibrate_handeye] mode=solve_captures captures={args.solve_captures} urdf={args.urdf} "
+            f"output={output_path} gate<{args.max_reproj_px}px"
+        )
+        doc = json.loads(args.solve_captures.read_text(encoding="utf-8"))
+        result = solve_captures_document(doc, urdf_path=args.urdf, max_reproj_px=args.max_reproj_px)
+    else:
         raise SystemExit(
-            "--solve-captures, --interactive-capture, --auto-capture-arm, --generate-board-png, or --generate-board-pdf is required"
+            "--record, --solve-session, --solve-captures, --generate-board-png, or --generate-board-pdf is required"
         )
 
-    doc = json.loads(args.solve_captures.read_text(encoding="utf-8"))
-    result = solve_captures_document(doc, urdf_path=args.urdf)
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(json.dumps(result, indent=2, sort_keys=True), encoding="utf-8")
-    print(f"[calibrate_handeye] saved {args.output}")
-    return 0
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(json.dumps(result, indent=2, sort_keys=True), encoding="utf-8")
+    print(f"[calibrate_handeye] saved {output_path}")
+    _print_result_summary(result)
+    return 0 if result.get("validation", {}).get("passed", False) else 1
 
 
 if __name__ == "__main__":

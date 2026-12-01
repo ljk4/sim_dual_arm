@@ -21,7 +21,7 @@ POS_PASS_THRESHOLD_MM = 0.5
 ROT_PASS_THRESHOLD_DEG = 0.05
 APEX_CHEST_Z_M = 1.121
 APEX_NOMINAL_SHOULDER_Y_M = 0.1745
-URDF_NOMINAL_SHOULDER_Y_M = 0.2005
+URDF_NOMINAL_SHOULDER_Y_M = 0.211
 R_GRIPPER_BASE_TO_APEX_FLANGE = np.array(
     [[-1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, -1.0, 0.0]],
     dtype=np.float64,
@@ -269,7 +269,7 @@ def reconcile_samples(
         }
     if direct_apex_mode and base_link is None:
         raw_shift = np.array([0.0, 0.0, -APEX_CHEST_Z_M], dtype=np.float64)
-        c_pos_200 = [
+        c_pos_stand = [
             float(
                 np.linalg.norm(
                     (Tu_raw[:3, 3] + raw_shift) - Ta[:3, 3]
@@ -278,13 +278,13 @@ def reconcile_samples(
             )
             for Tu_raw, Ta in zip(T_urdf_raw_list, T_apex_list, strict=True)
         ]
-        c_rot_200 = [
+        c_rot_stand = [
             float(_geodesic_angle_deg(Tu_raw[:3, :3] @ R_GRIPPER_BASE_TO_APEX_FLANGE, Ta[:3, :3]))
             for Tu_raw, Ta in zip(T_urdf_raw_list, T_apex_list, strict=True)
         ]
-        candidate_summary["urdf_stand_200p5mm"] = {
-            "max_pos_err_mm": max(c_pos_200),
-            "max_rot_err_deg": max(c_rot_200),
+        candidate_summary["urdf_stand_211mm"] = {
+            "max_pos_err_mm": max(c_pos_stand),
+            "max_rot_err_deg": max(c_rot_stand),
         }
 
     max_pos_mm = max(pos_errors_mm)

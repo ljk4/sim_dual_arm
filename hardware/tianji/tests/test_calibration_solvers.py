@@ -1,8 +1,10 @@
 """Offline tests for FK reconciliation, gripper caliper, ChArUco hand-eye, and Sys-ID."""
 from __future__ import annotations
 
+import json
 import math
 from pathlib import Path
+from typing import Any
 
 import cv2
 import numpy as np
@@ -25,18 +27,22 @@ from robot_backend_hardware.tianji.calibration.gripper_caliper import (
 )
 from robot_backend_hardware.tianji.calibration.handeye_charuco import (
     CharucoBoardSpec,
+    _compute_excitation_metrics,
     board_corner_points,
     create_charuco_board,
     detect_charuco_pose,
     generate_board_pdf,
+    main as handeye_main,
     mujoco_camera_pose,
     opencv_to_mujoco_rotation,
     solve_captures_document,
     solve_eye_in_hand,
     solve_eye_to_hand_from_board,
+    solve_session,
     solve_table_board_pose_from_touches,
     solve_tcp_offset_from_pivot_touches,
 )
+from robot_backend_hardware.tianji.calibration.handeye_recorder import _load_or_init_session, _save_session
 from robot_backend_hardware.tianji.calibration.sysid import fit_servo_dynamics
 
 
@@ -136,7 +142,7 @@ def test_urdf_fk_default_apex_flange_mode_and_board_pdf(tmp_path: Path) -> None:
         assert res["passed"] is True
         assert res["max_pos_err_mm"] < 1e-3
         assert res["max_rot_err_deg"] < 1e-3
-        assert "urdf_stand_200p5mm" in res["candidate_frames"]
+        assert "urdf_stand_211mm" in res["candidate_frames"]
 
     pdf_path = generate_board_pdf(CharucoBoardSpec(), tmp_path / "board.pdf")
     raw = pdf_path.read_bytes()
@@ -357,11 +363,296 @@ def test_eye_in_hand_first_solves_board_table_cam_high_and_touch_check() -> None
         },
     }
     res = solve_captures_document(doc, urdf_path=URDF_PATH)
-    assert res["table"]["source"] == "eye_in_hand"
+    assert res["table"]["source"] == "joint_common_board"
     assert res["table"]["top_z_m"] == pytest.approx(0.78, abs=1e-3)
     assert res["dual_arm_consistency"]["dual_arm_board_delta_m"] == pytest.approx([0.0, 0.0, 0.0], abs=1e-3)
+    assert res["dual_arm_consistency"]["independent_board_gap_mm"] < 0.5
     assert res["table_touch_check"]["right"]["z_diff_mm"] == pytest.approx(0.0, abs=1.0)
     assert np.allclose(np.asarray(res["cam_high"]["T_base_cam_cv"]), T_base_cam_high_gt, atol=2e-3)
+    assert res["validation"]["passed"] is True
+    for side_cam in ("cam_left_wrist", "cam_right_wrist"):
+        assert res[side_cam]["reproj_320x240_in_sample"]["max_px"] < 0.1
+        assert res[side_cam]["reproj_320x240_holdout_interleaved"]["max_px"] < 0.1
+        assert res[side_cam]["reproj_320x240_holdout_contiguous"]["max_px"] < 0.1
+
+
+def test_joint_common_board_flags_large_dual_arm_conflict() -> None:
+    T_board_left = _se3((0.0, 0.0, 0.10), (0.55, 0.00, 0.78))
+    T_board_right = _se3((0.0, 0.0, 0.10), (0.55, 0.020, 0.78))  # 20 mm Y discrepancy
+    T_gc_left = _se3((-0.12, 0.03, 0.04), (0.04, -0.03, -0.06))
+    T_gc_right = _se3((0.10, -0.02, 0.05), (-0.04, -0.03, -0.07))
+
+    poses = [
+        _se3(rv, tv)
+        for rv, tv in (
+            ((0.4, -0.2, 0.1), (0.35, -0.25, 1.15)),
+            ((-0.5, 0.4, -0.3), (0.48, -0.10, 1.10)),
+            ((0.1, 0.6, -0.6), (0.40, -0.30, 1.22)),
+            ((-0.3, -0.5, 0.7), (0.55, -0.18, 1.08)),
+            ((0.7, 0.1, -0.4), (0.32, -0.05, 1.18)),
+            ((-0.2, 0.7, 0.5), (0.52, -0.22, 1.25)),
+            ((0.5, 0.3, 0.2), (0.42, -0.15, 1.12)),
+            ((-0.4, -0.2, -0.5), (0.50, -0.28, 1.20)),
+            ((0.2, -0.6, 0.3), (0.38, -0.08, 1.16)),
+        )
+    ]
+    doc = {
+        "board": {"board_thickness_m": 0.0},
+        "cam_left_wrist_samples": [
+            {"matrix": T_bg.tolist(), "T_cam_board": (np.linalg.inv(T_bg @ T_gc_left) @ T_board_left).tolist()}
+            for T_bg in poses
+        ],
+        "cam_right_wrist_samples": [
+            {"matrix": T_bg.tolist(), "T_cam_board": (np.linalg.inv(T_bg @ T_gc_right) @ T_board_right).tolist()}
+            for T_bg in poses
+        ],
+    }
+    res = solve_captures_document(doc, urdf_path=URDF_PATH)
+    assert res["dual_arm_consistency"]["independent_board_gap_mm"] == pytest.approx(20.0, abs=0.5)
+    assert res["validation"]["passed"] is False
+    assert any("dual_arm_consistency" in msg for msg in res["validation"]["failures"])
+
+
+def test_two_step_offline_video_and_motion_session_extraction_and_solve(tmp_path: Path) -> None:
+    spec = CharucoBoardSpec(board_thickness_m=0.0)
+    chain = UrdfArmChain(URDF_PATH)
+
+    # Known ground truth board + cameras in URDF base frame (matching real Marvin tabletop workspace)
+    T_board_gt = _se3((math.pi, 0.0, 0.02), (0.635, 0.130, 0.726))
+    T_gc_left_gt = np.eye(4, dtype=np.float64)
+    T_gc_left_gt[:3, :3] = np.array(
+        [[-1.0, 0.0, 0.0], [0.0, 0.5, -math.sqrt(0.75)], [0.0, -math.sqrt(0.75), -0.5]],
+        dtype=np.float64,
+    )
+    T_gc_left_gt[:3, 3] = [0.005, -0.120, 0.085]
+
+    T_gc_right_gt = np.eye(4, dtype=np.float64)
+    T_gc_right_gt[:3, :3] = np.array(
+        [[1.0, 0.0, 0.0], [0.0, 0.5, -math.sqrt(0.75)], [0.0, math.sqrt(0.75), 0.5]],
+        dtype=np.float64,
+    )
+    T_gc_right_gt[:3, 3] = [-0.004, -0.115, -0.085]
+
+    K_wrist = np.array([[400.0, 0.0, 320.0], [0.0, 400.0, 240.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    K_high = np.array([[900.0, 0.0, 640.0], [0.0, 900.0, 360.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    D_zero = [0.0, 0.0, 0.0, 0.0, 0.0]
+
+    # Aim cam_high directly at board center from chest mount
+    board_center_w = (T_board_gt @ np.array([0.105, 0.075, 0.0, 1.0]))[:3]
+    cam_pos = np.array([0.10, 0.02, 1.22])
+    z_cam = board_center_w - cam_pos
+    z_cam /= np.linalg.norm(z_cam)
+    x_cam = np.cross(z_cam, np.array([0.0, 0.0, 1.0]))
+    x_cam /= np.linalg.norm(x_cam)
+    y_cam = np.cross(z_cam, x_cam)
+    T_bc_high_gt = np.eye(4, dtype=np.float64)
+    T_bc_high_gt[:3, :3] = np.column_stack([x_cam, y_cam, z_cam])
+    T_bc_high_gt[:3, 3] = cam_pos
+
+    # 9 diverse URDF joint poses per arm looking at the tabletop board
+    qs_left = [
+        [-166.0, 48.0, 149.0, -87.0, 27.0, -43.0, -72.0],
+        [-164.0, 47.0, 133.0, -82.0, 23.0, -20.0, -80.0],
+        [-165.0, 37.0, 145.0, -83.0, 24.0, -49.0, -61.0],
+        [-166.0, 38.0, 148.0, -70.0, 2.0, -32.0, -66.0],
+        [-165.0, 42.0, 140.0, -67.0, 10.0, -49.0, -66.0],
+        [-163.0, 48.0, 139.0, -41.0, -4.0, -51.0, -72.0],
+        [-164.0, 41.0, 130.0, -52.0, -9.0, -9.0, -81.0],
+        [-164.0, 43.0, 126.0, -76.0, 7.0, 10.0, -82.0],
+        [-162.0, 44.0, 135.0, -86.0, 17.0, 13.0, -82.0],
+    ]
+    qs_right = [
+        [30.0, -18.0, -21.0, -91.0, -31.0, -48.0, 11.0],
+        [31.0, -37.0, -17.0, -87.0, -31.0, -49.0, 21.0],
+        [33.0, -36.0, -18.0, -88.0, -4.0, -48.0, 38.0],
+        [35.0, -68.0, -32.0, -57.0, -1.0, -48.0, 31.0],
+        [37.0, -69.0, -25.0, -59.0, 30.0, -20.0, 65.0],
+        [38.0, -69.0, -24.0, -58.0, 44.0, -3.0, 67.0],
+        [18.0, -67.0, -28.0, -39.0, 40.0, -48.0, 57.0],
+        [16.0, -72.0, -45.0, -25.0, 81.0, -15.0, 65.0],
+        [26.0, -79.0, -50.0, -23.0, 69.0, -11.0, 76.0],
+    ]
+    q_l0, q_r0 = qs_left[0], qs_right[0]
+
+    session_dir = tmp_path / "session"
+    session_dir.mkdir(parents=True, exist_ok=True)
+
+    def write_wrist_segment(side: str, qs: list[list[float]], T_gc: np.ndarray) -> dict[str, Any]:
+        cam_name = f"cam_{side}_wrist"
+        prefix = "L" if side == "left" else "R"
+        j_names = arm_joint_names(side)
+        video_path = session_dir / f"{cam_name}.avi"
+        frames_path = session_dir / f"{cam_name}_frames.jsonl"
+        motion_path = session_dir / f"motion_{side}.jsonl"
+        writer = cv2.VideoWriter(str(video_path), cv2.VideoWriter_fourcc(*"MJPG"), 10.0, (640, 480))
+        assert writer.isOpened()
+
+        frame_rows: list[str] = []
+        motion_rows: list[str] = []
+        t = 100.0
+        f_idx = 0
+        dt_f = 0.1
+        for k, q in enumerate(qs):
+            # 1) Moving ramp between poses (should be rejected by offline stillness filter!)
+            if k > 0:
+                q_prev = qs[k - 1]
+                for step in range(3):
+                    alpha = (step + 1) / 4.0
+                    q_mid = [(1.0 - alpha) * a + alpha * b for a, b in zip(q_prev, q, strict=True)]
+                    motion_rows.append(json.dumps({"t_mid_s": round(t, 4), f"{side}_deg": q_mid}))
+                    # Write blank frame during motion to verify it is never picked
+                    writer.write(np.full((480, 640, 3), 120, dtype=np.uint8))
+                    frame_rows.append(json.dumps({"frame_idx": f_idx, "t_mono_s": round(t, 4)}))
+                    f_idx += 1
+                    t += dt_f
+            # 2) Stationary plateau (9 frames = 0.8 s at 10 Hz)
+            T_bg = chain.forward_kinematics(
+                f"Arm_{prefix}_gripper_base",
+                {n: math.radians(v) for n, v in zip(j_names, q, strict=True)},
+            )
+            T_cb = np.linalg.inv(T_bg @ T_gc) @ T_board_gt
+            rgb = _render_charuco_view(spec, K_wrist, 640, 480, T_cb)
+            bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+            for _ in range(9):
+                motion_rows.append(json.dumps({"t_mid_s": round(t - 0.02, 4), f"{side}_deg": q}))
+                motion_rows.append(json.dumps({"t_mid_s": round(t + 0.02, 4), f"{side}_deg": q}))
+                writer.write(bgr)
+                frame_rows.append(json.dumps({"frame_idx": f_idx, "t_mono_s": round(t, 4)}))
+                f_idx += 1
+                t += dt_f
+        writer.release()
+        frames_path.write_text("\n".join(frame_rows) + "\n", encoding="utf-8")
+        motion_path.write_text("\n".join(motion_rows) + "\n", encoding="utf-8")
+        return {
+            "cameras": {cam_name: {"video": video_path.name, "frames_jsonl": frames_path.name, "frame_count": f_idx}},
+            "motion_jsonl": motion_path.name,
+            "motion_sample_count": len(motion_rows),
+        }
+
+    # Write cam_high video (6 frames)
+    high_vid = session_dir / "cam_high.avi"
+    high_frames = session_dir / "cam_high_frames.jsonl"
+    hw = cv2.VideoWriter(str(high_vid), cv2.VideoWriter_fourcc(*"MJPG"), 10.0, (1280, 720))
+    assert hw.isOpened()
+    T_cb_high = np.linalg.inv(T_bc_high_gt) @ T_board_gt
+    high_bgr = cv2.cvtColor(_render_charuco_view(spec, K_high, 1280, 720, T_cb_high), cv2.COLOR_RGB2BGR)
+    h_rows = []
+    for i in range(6):
+        hw.write(high_bgr)
+        h_rows.append(json.dumps({"frame_idx": i, "t_mono_s": round(10.0 + i * 0.1, 4)}))
+    hw.release()
+    high_frames.write_text("\n".join(h_rows) + "\n", encoding="utf-8")
+
+    seg_left = write_wrist_segment("left", qs_left, T_gc_left_gt)
+    seg_right = write_wrist_segment("right", qs_right, T_gc_right_gt)
+
+    # Write a physical common-point touch pair (same physical point under URDF FK -> ~0 mm delta)
+    touch_path = session_dir / "touch_common.jsonl"
+    touch_path.write_text(
+        json.dumps({"pair_index": 1, "flange_to_tip_m": 0.244, "left_joints_deg": q_l0, "right_joints_deg": q_r0}) + "\n",
+        encoding="utf-8",
+    )
+
+    session_doc = {
+        "format_version": 2,
+        "board": {
+            "squares_x": spec.squares_x,
+            "squares_y": spec.squares_y,
+            "square_length_m": spec.square_length_m,
+            "marker_length_m": spec.marker_length_m,
+            "dictionary_name": spec.dictionary_name,
+            "board_thickness_m": spec.board_thickness_m,
+        },
+        "cameras": {
+            "cam_high": {
+                "width": 1280,
+                "height": 720,
+                "fps": 10,
+                "camera_matrix": K_high.tolist(),
+                "distortion_coefficients": D_zero,
+                "eval_remap": {"target_width": 320, "target_height": 240, "target_fovy_deg": 42.0},
+            },
+            "cam_left_wrist": {
+                "width": 640,
+                "height": 480,
+                "fps": 10,
+                "camera_matrix": K_wrist.tolist(),
+                "distortion_coefficients": D_zero,
+                "eval_remap": {"target_width": 320, "target_height": 240, "target_fovy_deg": 60.0},
+            },
+            "cam_right_wrist": {
+                "width": 640,
+                "height": 480,
+                "fps": 10,
+                "camera_matrix": K_wrist.tolist(),
+                "distortion_coefficients": D_zero,
+                "eval_remap": {"target_width": 320, "target_height": 240, "target_fovy_deg": 60.0},
+            },
+        },
+        "segments": {
+            "high": {"cameras": {"cam_high": {"video": high_vid.name, "frames_jsonl": high_frames.name, "frame_count": 6}}},
+            "left": seg_left,
+            "right": seg_right,
+            "touch_common": {"file": touch_path.name, "pair_count": 1, "flange_to_tip_m": 0.244},
+        },
+    }
+    (session_dir / "session.json").write_text(json.dumps(session_doc, indent=2), encoding="utf-8")
+
+    res = solve_session(
+        session_dir,
+        urdf_path=URDF_PATH,
+        settle_window_s=0.5,
+        max_settle_ptp_deg=0.15,
+        min_corners=12,
+        min_pos_m=0.01,
+        min_rot_deg=3.0,
+    )
+    assert (session_dir / "extracted_captures.json").is_file()
+    assert res["validation"]["passed"] is True
+    assert res["cam_left_wrist"]["sample_count"] == len(qs_left)
+    assert res["cam_right_wrist"]["sample_count"] == len(qs_right)
+    assert res["cam_left_wrist"]["reproj_320x240_in_sample"]["pixel_source"] == "detected_corners"
+    assert res["cam_right_wrist"]["reproj_320x240_in_sample"]["pixel_source"] == "detected_corners"
+    assert res["cam_high"]["reproj_320x240_in_sample"]["pixel_source"] == "detected_corners"
+    assert res["cam_left_wrist"]["reproj_320x240_holdout_interleaved"]["max_px"] < 1.5
+    assert res["cam_right_wrist"]["reproj_320x240_holdout_contiguous"]["max_px"] < 1.5
+    assert res["dual_arm_consistency"]["independent_board_gap_mm"] < 5.0
+    assert "common_point_touch_check" in res
+    assert np.linalg.norm(np.asarray(res["cam_left_wrist"]["T_gripper_cam_cv"])[:3, 3] - T_gc_left_gt[:3, 3]) < 0.003
+    assert np.linalg.norm(np.asarray(res["cam_right_wrist"]["T_gripper_cam_cv"])[:3, 3] - T_gc_right_gt[:3, 3]) < 0.003
+    assert np.linalg.norm(np.asarray(res["cam_high"]["T_base_cam_cv"])[:3, 3] - T_bc_high_gt[:3, 3]) < 0.005
+
+
+def test_solve_captures_document_fails_when_no_camera_calibrated() -> None:
+    res = solve_captures_document(
+        {"board": {"squares_x": 7, "squares_y": 5, "square_length_m": 0.03, "marker_length_m": 0.022}},
+        urdf_path=URDF_PATH,
+    )
+    assert res["validation"]["passed"] is False
+    assert any("no calibration cameras solved" in msg for msg in res["validation"]["failures"])
+
+
+def test_excitation_180deg_cli_mutual_exclusion_and_session_board_guard(tmp_path: Path) -> None:
+    T0 = np.eye(4, dtype=np.float64)
+    T180 = np.diag([-1.0, -1.0, 1.0, 1.0])
+    T90 = np.array([[0.0, 0.0, 1.0, 0.1], [0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]])
+    T90x = np.array([[1.0, 0.0, 0.0, 0.0], [0.0, 0.0, -1.0, 0.1], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]])
+    T_cb = np.eye(4, dtype=np.float64)
+    T_cb[2, 3] = 0.5
+    metrics = _compute_excitation_metrics([T0, T180, T90, T90x], [{"T_cam_board": T_cb.tolist()} for _ in range(4)])
+    assert all(math.isfinite(v) for v in metrics["rotvec_singular_values_rad"])
+    assert math.isfinite(metrics["rot_condition_ratio"])
+
+    with pytest.raises(SystemExit):
+        handeye_main(["--record", "high", "--solve-session", str(tmp_path)])
+
+    spec_a = CharucoBoardSpec(board_thickness_m=0.0)
+    spec_b = CharucoBoardSpec(board_thickness_m=0.003)
+    doc = _load_or_init_session(tmp_path, spec_a)
+    _save_session(tmp_path, doc)
+    assert _load_or_init_session(tmp_path, spec_a)["board"] == doc["board"]
+    with pytest.raises(ValueError, match="does not match"):
+        _load_or_init_session(tmp_path, spec_b)
 
 
 def test_sysid_identifies_delay_step_clamp_and_gripper_deadband() -> None:

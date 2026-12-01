@@ -77,8 +77,23 @@ APEX 在线目标由控制器 OnlinePlanner 平滑。配置中的 `poll_hz` 用�
 | --- | --- | --- |
 | `scripts/reconcile_fk.sh` | URDF 链与 APEX 控制器正运动学（`forward_kinematics`）核对 | `fk_reconcile.json` |
 | `scripts/probe_gripper_caliper.sh` | 90C 软垫空闭合零位 `pad_inward_offset_m` 与夹爪卡尺测宽 | `gripper_caliper.json` |
-| `scripts/calibrate_handeye.sh` | ChArUco 标定板生成、TCP 枢轴标定、`table.top_z` 拟合及 Eye-to-Hand / Eye-in-Hand 解算 | `handeye_result.json` |
+| `scripts/calibrate_handeye.sh` | 两步离线 ChArUco 手眼标定：第一步录制原始视频与关节动作流（`--record`），第二步离线提取静止关键帧、三路共板联合优化并执行留出 `< 3 px` 门禁验收（`--solve-session` / `--solve-captures`） | `handeye_result.json` |
 | `scripts/run_sysid.sh` | 时延（`arm_delay_steps`、`gripper_delay_steps`）、步幅与夹爪死区辨识 | `sysid_result.json` |
+
+手眼标定采用两步离线流程，所有原始录像、关节日志与求解结果归档于同一 `--session-dir`：
+
+```bash
+SESSION=/data/_system/debug/tianji_calibration/session
+# 第一步：分别录制物理同点裁决（可选）、胸部相机、左/右腕扫描与三路同步校验片段
+./env.sh exec tianji scripts/calibrate_handeye.sh --record touch_common --session-dir "$SESSION"
+./env.sh exec tianji scripts/calibrate_handeye.sh --record high --session-dir "$SESSION"
+./env.sh exec tianji scripts/calibrate_handeye.sh --record left --session-dir "$SESSION"
+./env.sh exec tianji scripts/calibrate_handeye.sh --record right --session-dir "$SESSION"
+./env.sh exec tianji scripts/calibrate_handeye.sh --record dual_check --session-dir "$SESSION"
+
+# 第二步：纯离线提取静止关键帧、三路共板联合优化并输出留出 < 3 px 门禁报告
+./env.sh exec tianji scripts/calibrate_handeye.sh --solve-session "$SESSION"
+```
 
 ## 离线测试
 

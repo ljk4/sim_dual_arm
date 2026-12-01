@@ -138,21 +138,21 @@
       "width": 320,
       "height": 240,
       "frame_id": "cam_high_optical_frame",
-      "calibration_digest": "47beba260e38d0f5a721ffa4f714d15d49a7ac1ec5ea931fb84a0a8d6aaa1b9e"
+      "calibration_digest": "dff1c806c1cb40c832e84d7c26746cf88328a9bfaa511223d9b561638e082ec5"
     },
     {
       "name": "cam_left_wrist",
       "width": 320,
       "height": 240,
       "frame_id": "cam_left_wrist_optical_frame",
-      "calibration_digest": "1bfbf98ebb90074b5737203e85ba6909447d1bc51af6689730db08cae57cee7b"
+      "calibration_digest": "f30c048dab60f7ba12bd7627f18671d3fdfe1d2d7ce03f71869bce5e16fc5205"
     },
     {
       "name": "cam_right_wrist",
       "width": 320,
       "height": 240,
       "frame_id": "cam_right_wrist_optical_frame",
-      "calibration_digest": "ae3b78b53c70924cdee500c784d1be20403e662f79fec7dbbcb40230f2f2f98a"
+      "calibration_digest": "407ad39f6ece7c3cadf9d8f5535c7232aa0220594ed45ced727930a64b810439"
     }
   ]
 }

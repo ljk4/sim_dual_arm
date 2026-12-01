@@ -77,11 +77,12 @@ class CameraConfig(StrictMappingModel):
             raise contract_error("quaternion_wxyz", "must be a non-zero finite quaternion")
         if abs(norm - 1.0) > 1e-3:
             raise contract_error("quaternion_wxyz", "must be a unit quaternion")
-        object.__setattr__(
-            self,
-            "quaternion_wxyz",
-            tuple(component / norm for component in self.quaternion_wxyz),
-        )
+        if abs(norm - 1.0) > 1e-12:
+            object.__setattr__(
+                self,
+                "quaternion_wxyz",
+                tuple(component / norm for component in self.quaternion_wxyz),
+            )
         return self
 
 

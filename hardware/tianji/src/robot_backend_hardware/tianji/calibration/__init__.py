@@ -26,9 +26,21 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "robot_backend_hardware.tianji.calibration.handeye_charuco",
         "create_charuco_board",
     ),
+    "detect_charuco_corners": (
+        "robot_backend_hardware.tianji.calibration.handeye_charuco",
+        "detect_charuco_corners",
+    ),
     "detect_charuco_pose": (
         "robot_backend_hardware.tianji.calibration.handeye_charuco",
         "detect_charuco_pose",
+    ),
+    "evaluate_common_point_touches": (
+        "robot_backend_hardware.tianji.calibration.handeye_charuco",
+        "evaluate_common_point_touches",
+    ),
+    "extract_session_captures": (
+        "robot_backend_hardware.tianji.calibration.handeye_charuco",
+        "extract_session_captures",
     ),
     "generate_board_image": (
         "robot_backend_hardware.tianji.calibration.handeye_charuco",
@@ -57,6 +69,14 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "solve_eye_to_hand_from_board": (
         "robot_backend_hardware.tianji.calibration.handeye_charuco",
         "solve_eye_to_hand_from_board",
+    ),
+    "solve_joint_common_board": (
+        "robot_backend_hardware.tianji.calibration.handeye_charuco",
+        "solve_joint_common_board",
+    ),
+    "solve_session": (
+        "robot_backend_hardware.tianji.calibration.handeye_charuco",
+        "solve_session",
     ),
     "solve_table_board_pose_from_touches": (
         "robot_backend_hardware.tianji.calibration.handeye_charuco",

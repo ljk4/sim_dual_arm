@@ -58,27 +58,27 @@ task:
     mass: 0.06
     rgba: [0.16, 0.38, 0.85, 1.0]
   camera_mount:
-    position: [0.101645, 0.022997, 1.209233]
+    position: [0.106239, 0.042154, 1.211288]
 
 cameras:
   cam_high:
     parent: camera_mount
     position: [0.0, 0.0, 0.0]
-    quaternion_wxyz: [0.620038, 0.335817, -0.3461, -0.618866]
+    quaternion_wxyz: [0.623173, 0.326587, -0.350394, -0.61824]
     fovy: 42.0
     width: 320
     height: 240
   cam_left_wrist:
     parent: Arm_L_gripper_base
-    position: [0.011935, -0.129929, 0.087466]
-    quaternion_wxyz: [0.00322, -0.007124, -0.494509, -0.869138]
+    position: [0.022592, -0.124541, 0.08071]
+    quaternion_wxyz: [0.001718, 0.015836, 0.503093, 0.864085]
     fovy: 60.0
     width: 320
     height: 240
   cam_right_wrist:
     parent: Arm_R_gripper_base
-    position: [-0.002787, -0.112888, -0.087564]
-    quaternion_wxyz: [0.496711, -0.866922, -0.018394, -0.037224]
+    position: [-0.007821, -0.114612, -0.087427]
+    quaternion_wxyz: [0.493511, -0.868816, -0.023273, -0.032611]
     fovy: 60.0
     width: 320
     height: 240

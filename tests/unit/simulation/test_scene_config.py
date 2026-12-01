@@ -62,7 +62,7 @@ def test_default_config_loads_frozen_typed_values():
     assert config.robot.gripper_closed_total == pytest.approx(0.0)
     assert config.task.environment == "stack"
     assert config.task.frame == "robot_base"
-    assert config.task.camera_mount.position == (0.101645, 0.022997, 1.209233)
+    assert config.task.camera_mount.position == (0.106239, 0.042154, 1.211288)
     assert config.table.top_z == pytest.approx(0.725)
     assert [obj.name for obj in config.objects] == ["source", "target"]
     assert [camera.name for camera in config.cameras] == [
@@ -161,6 +161,15 @@ def test_replaced_typed_camera_geometry_with_old_declaration_is_rejected():
     with pytest.raises(StackSceneConfigError) as caught:
         camera_declared_description(changed)
     assert caught.value.field == "cameras.cam_high.position"
+
+
+def test_camera_quaternion_normalization_is_idempotent_under_revalidation(tmp_path):
+    # Rounded 6-decimal unit quaternion whose first normalization leaves norm = 1 - 2e-16.
+    rounded_q = [0.623173, 0.326587, -0.350394, -0.61824]
+    path = config_with(tmp_path, set_value("cameras", "cam_high", "quaternion_wxyz", value=rounded_q))
+    camera = load_marvin_stack_scene_config(path).cameras[0]
+    declaration = camera_declared_description(camera)
+    assert declaration["quaternion_wxyz"] == rounded_q
 
 
 def test_error_reports_file_and_field_source(tmp_path):
