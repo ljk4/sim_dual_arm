@@ -19,13 +19,17 @@
 
 ## 启动环境
 
-从仓库根目录执行：
+在宿主机仓库根目录构建并进入 `tianji` 容器：
 
 ```bash
 ./env.sh build tianji
-./env.sh up tianji
-./env.sh exec tianji scripts/check_config.sh
 ./env.sh tianji
+```
+
+在 `tianji` 容器内（工作目录 `/app`）校验设备配置：
+
+```bash
+scripts/check_config.sh
 ```
 
 镜像提供 ROS 2 Jazzy、Python 3.12、NumPy、Pydantic、PyYAML、MinimalModbus、PySerial、RealSense、OpenCV、FFmpeg 和 V4L2 工具。源码与配置只读挂载为 `/app`，公共代码挂载为 `/shared`，运行输出（`output/`）挂载为 `/data`，`output/build/` 只读挂载为 `/data/build`，`output/build/ros-dev/` 只读挂载为 `/opt/ros-dev`。容器使用宿主机网络并挂载 `/dev`、`/sys` 和 `/run/udev`，可访问 USB、串口和相机节点。容器启动后保持空闲，设备启动由驱动调用者管理。
@@ -80,19 +84,19 @@ APEX 在线目标由控制器 OnlinePlanner 平滑。配置中的 `poll_hz` 用�
 | `scripts/calibrate_handeye.sh` | 两步离线 ChArUco 手眼标定：第一步录制原始视频与关节动作流（`--record`），第二步离线提取静止关键帧、三路共板联合优化并执行留出 `< 3 px` 门禁验收（`--solve-session` / `--solve-captures`） | `handeye_result.json` |
 | `scripts/run_sysid.sh` | 时延（`arm_delay_steps`、`gripper_delay_steps`）、步幅与夹爪死区辨识 | `sysid_result.json` |
 
-手眼标定采用两步离线流程，所有原始录像、关节日志与求解结果归档于同一 `--session-dir`：
+手眼标定采用两步离线流程，所有原始录像、关节日志与求解结果归档于同一 `--session-dir`。在 `tianji` 容器内（工作目录 `/app`）执行：
 
 ```bash
 SESSION=/data/_system/debug/tianji_calibration/session
 # 第一步：分别录制物理同点裁决（可选）、胸部相机、左/右腕扫描与三路同步校验片段
-./env.sh exec tianji scripts/calibrate_handeye.sh --record touch_common --session-dir "$SESSION"
-./env.sh exec tianji scripts/calibrate_handeye.sh --record high --session-dir "$SESSION"
-./env.sh exec tianji scripts/calibrate_handeye.sh --record left --session-dir "$SESSION"
-./env.sh exec tianji scripts/calibrate_handeye.sh --record right --session-dir "$SESSION"
-./env.sh exec tianji scripts/calibrate_handeye.sh --record dual_check --session-dir "$SESSION"
+scripts/calibrate_handeye.sh --record touch_common --session-dir "$SESSION"
+scripts/calibrate_handeye.sh --record high --session-dir "$SESSION"
+scripts/calibrate_handeye.sh --record left --session-dir "$SESSION"
+scripts/calibrate_handeye.sh --record right --session-dir "$SESSION"
+scripts/calibrate_handeye.sh --record dual_check --session-dir "$SESSION"
 
 # 第二步：纯离线提取静止关键帧、三路共板联合优化并输出留出 < 3 px 门禁报告
-./env.sh exec tianji scripts/calibrate_handeye.sh --solve-session "$SESSION"
+scripts/calibrate_handeye.sh --solve-session "$SESSION"
 ```
 
 ## 离线测试

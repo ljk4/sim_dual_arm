@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run one reserved teacher attempt against the already running MuJoCo backend."""
+"""Run one reserved collection attempt (teacher or policy) against the running backend."""
 
 from __future__ import annotations
 
@@ -71,9 +71,43 @@ def check_ros_sdk(
     return result.returncode
 
 
+def policy_sdk_check_command(
+    project_root: Path = ROOT,
+    *,
+    shared_root: Path | None = None,
+) -> list[str]:
+    return [
+        sys.executable,
+        str(
+            (shared_root or Path(os.environ.get("SHARED_ROOT", project_root / "shared")))
+            / "common/tools/scripts/policy_sdk.py"
+        ),
+        "check",
+        "--project-root",
+        str(project_root),
+        "--sdk-root",
+        os.environ.get("POLICY_SDK_ROOT", "/build/generated/policy-sdk"),
+    ]
+
+
+def check_policy_sdk(
+    project_root: Path = ROOT,
+    *,
+    shared_root: Path | None = None,
+) -> int:
+    command = policy_sdk_check_command(project_root, shared_root=shared_root)
+    result = subprocess.run(command, check=False, capture_output=True, text=True)
+    if result.returncode:
+        print(result.stdout.strip(), file=sys.stderr)
+        print(result.stderr.strip(), file=sys.stderr)
+    return result.returncode
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--source", choices=("teacher", "policy"), default="teacher")
     parser.add_argument("--backend-log", type=Path, default=None)
+    parser.add_argument("--policy-endpoint", metavar="HOST:PORT", default=None)
     parser.add_argument(
         "--campaign-config",
         type=Path,
@@ -101,13 +135,15 @@ def main(argv: list[str] | None = None) -> int:
     robot = args.robot or os.environ.get("CAMPAIGN_ROBOT") or None
     backend = args.backend or os.environ.get("CAMPAIGN_BACKEND") or None
     task = args.task or os.environ.get("CAMPAIGN_TASK") or None
-    backend_log = (
-        args.backend_log
-        if args.backend_log is not None
-        else default_backend_log(robot, backend, task)
-    ).resolve()
-    if not backend_log.is_dir():
-        raise FileNotFoundError(f"teacher backend log is missing: {backend_log}")
+    backend_log: Path | None = None
+    if args.source == "teacher":
+        backend_log = (
+            args.backend_log
+            if args.backend_log is not None
+            else default_backend_log(robot, backend, task)
+        ).resolve()
+        if not backend_log.is_dir():
+            raise FileNotFoundError(f"teacher backend log is missing: {backend_log}")
     shared_root = args.shared_root
     if shared_root is None and os.environ.get("SHARED_ROOT"):
         shared_root = Path(os.environ["SHARED_ROOT"])
@@ -116,6 +152,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     if code:
         return code
+    if args.source == "policy":
+        code = check_policy_sdk(ROOT, shared_root=shared_root)
+        if code:
+            return code
 
     campaign_document = yaml.safe_load(args.campaign_config.read_text(encoding="utf-8"))
     logs = attempt_logs_root(campaign_document, ROOT) / attempt.name
@@ -130,7 +170,7 @@ def main(argv: list[str] | None = None) -> int:
             "--task",
             task,
             "--role",
-            "teacher",
+            args.source,
         ]
         if shared_root is not None:
             runtime_arguments += ["--shared-root", str(shared_root)]
@@ -148,6 +188,8 @@ def main(argv: list[str] | None = None) -> int:
         config = logs / "runtime.yaml"
         config.write_text(yaml.safe_dump(recipe, sort_keys=False), encoding="utf-8")
         runtime_arguments = ["--config", str(config)]
+    if args.policy_endpoint is not None:
+        runtime_arguments += ["--policy-endpoint", args.policy_endpoint]
     result = subprocess.run(
         [
             sys.executable,
@@ -157,13 +199,13 @@ def main(argv: list[str] | None = None) -> int:
             str(ROOT),
             "--once",
             *runtime_arguments,
-            "--reset-seed",
+            "--seed",
             str(seed),
             "--run-id",
             run_id,
             "--episode-id",
             episode_id,
-            "--output",
+            "--output-dir",
             str(raw),
             "--episode-dir",
             str(raw),
@@ -175,24 +217,22 @@ def main(argv: list[str] | None = None) -> int:
     if not (raw / "manifest.json").is_file() or not (raw / "task_result.json").is_file():
         return result.returncode or 1
 
-    export = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "dual_arm_runtime.offline.export.export_episode",
-            "--episode-dir",
-            str(raw),
-            "--out",
-            str(attempt / "export"),
-            "--campaign-config",
-            str(args.campaign_config),
-            "--runtime-log",
-            str(logs / run_id / "logs" / "runtime"),
-            "--backend-log",
-            str(backend_log),
-        ],
-        check=False,
-    )
+    export_command = [
+        sys.executable,
+        "-m",
+        "dual_arm_runtime.offline.export.export_episode",
+        "--episode-dir",
+        str(raw),
+        "--out",
+        str(attempt / "export"),
+        "--campaign-config",
+        str(args.campaign_config),
+        "--runtime-log",
+        str(logs / run_id / "logs" / "runtime"),
+    ]
+    if backend_log is not None:
+        export_command += ["--backend-log", str(backend_log)]
+    export = subprocess.run(export_command, check=False)
     quality = attempt / "export" / "quality.json"
     return result.returncode or export.returncode or (0 if quality.is_file() else 1)
 

@@ -21,7 +21,7 @@ options:
   --role <role>         teacher | policy | teleop (scenario mode default: teacher)
   --seed <int>          initial simulation seed (default: random)
   --run-id <id>         backend run id prefix
-  --run-root <path>     override backend run root
+  --output-dir <path>   override backend log output directory
   --shared-root <path>  override shared scenarios root
   --realtime-speed <n>  simulation seconds per wall-clock second
   --namespace <ns>      override robot.namespace
@@ -37,7 +37,7 @@ task=""
 role=""
 seed=""
 run_id=""
-run_root=""
+output_dir=""
 shared_root=""
 realtime_speed=""
 namespace=""
@@ -58,8 +58,8 @@ while [[ $# -gt 0 ]]; do
     --seed=*) seed="${1#*=}"; shift ;;
     --run-id) run_id="${2:?missing value for --run-id}"; shift 2 ;;
     --run-id=*) run_id="${1#*=}"; shift ;;
-    --run-root) run_root="${2:?missing value for --run-root}"; shift 2 ;;
-    --run-root=*) run_root="${1#*=}"; shift ;;
+    --output-dir) output_dir="${2:?missing value for --output-dir}"; shift 2 ;;
+    --output-dir=*) output_dir="${1#*=}"; shift ;;
     --shared-root) shared_root="${2:?missing value for --shared-root}"; shift 2 ;;
     --shared-root=*) shared_root="${1#*=}"; shift ;;
     --realtime-speed) realtime_speed="${2:?missing value for --realtime-speed}"; shift 2 ;;
@@ -90,8 +90,12 @@ if [[ -n "$direct_config" ]]; then
     printf 'scripts/backend.sh: --config cannot be combined with --robot/--backend/--task\n' >&2
     exit 2
   fi
-  target_root="${run_root:-$DATA_ROOT/_direct/logs/backend}"
-  cmd=(python3 -m robot_backend_sim.common.ros.node --config "$direct_config" --run-root "$target_root")
+  if [[ -n "$role" || -n "$shared_root" ]]; then
+    printf 'scripts/backend.sh: --role and --shared-root require --robot/--backend/--task\n' >&2
+    exit 2
+  fi
+  target_dir="${output_dir:-$DATA_ROOT/_direct/logs/backend}"
+  cmd=(python3 -m robot_backend_sim.common.ros.node --config "$direct_config" --output-dir "$target_dir")
   [[ -n "$seed" ]] && cmd+=(--seed "$seed")
   [[ -n "$run_id" ]] && cmd+=(--run-id "$run_id")
   [[ -n "$realtime_speed" ]] && cmd+=(--realtime-speed "$realtime_speed")
@@ -106,7 +110,7 @@ if [[ -z "$robot" || -z "$backend" || -z "$task" ]]; then
 fi
 
 role="${role:-teacher}"
-run_root="${run_root:-$DATA_ROOT/$robot/$backend/$task/logs/backend}"
+output_dir="${output_dir:-$DATA_ROOT/$robot/$backend/$task/logs/backend}"
 
 ts="$(date +%Y%m%d_%H%M%S)"
 base="${run_id:-${role}-backend}"
@@ -115,9 +119,9 @@ if [[ ! "$base" =~ (_[0-9]{8}_[0-9]{6}|-[0-9]{8}T[0-9]{6}Z)$ ]]; then
 else
   run_id="$base"
 fi
-if [[ -e "$run_root/$run_id" ]]; then
+if [[ -e "$output_dir/$run_id" ]]; then
   suffix=2
-  while [[ -e "$run_root/${run_id}_${suffix}" ]]; do
+  while [[ -e "$output_dir/${run_id}_${suffix}" ]]; do
     suffix=$((suffix + 1))
   done
   run_id="${run_id}_${suffix}"
@@ -130,7 +134,7 @@ cmd=(
   --task "$task"
   --role "$role"
   --run-id "$run_id"
-  --run-root "$run_root"
+  --output-dir "$output_dir"
 )
 [[ -n "$seed" ]] && cmd+=(--seed "$seed")
 [[ -n "$shared_root" ]] && cmd+=(--shared-root "$shared_root")

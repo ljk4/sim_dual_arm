@@ -73,7 +73,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_selection_arguments(convert_parser)
     convert_parser.add_argument("--select", type=Path, default=None, help="campaign select JSON")
-    convert_parser.add_argument("--output-root", type=Path, default=None)
+    convert_parser.add_argument(
+        "--output-dir", type=Path, default=None, help="override dataset output directory"
+    )
     convert_parser.add_argument(
         "--replace", action="store_true", help="replace our own incomplete output"
     )
@@ -253,9 +255,9 @@ def _command_convert(args: argparse.Namespace, root: Path) -> int:
     if args.select is not None:
         changes["select_path"] = _resolve(args.select, root)
         overrides["select"] = str(changes["select_path"])
-    if args.output_root is not None:
-        changes["output_root"] = _resolve(args.output_root, root)
-        overrides["output_root"] = str(changes["output_root"])
+    if args.output_dir is not None:
+        changes["output_root"] = _resolve(args.output_dir, root)
+        overrides["output_dir"] = str(changes["output_root"])
     if args.replace:
         overrides["replace"] = True
     if args.synthetic:

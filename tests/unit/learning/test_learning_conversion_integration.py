@@ -35,7 +35,7 @@ def test_two_independent_datasets_train_only_processors_and_padding(tmp_path):
     result = subprocess.run(
         ["bash", str(ROOT / "learning/lerobot/scripts/convert.sh"),
          "--config", str(SCENARIO / "configs/learning/act_dataset.yaml"),
-         "--select", str(select), "--output-root", str(config.output_root),
+         "--select", str(select), "--output-dir", str(config.output_root),
          "--synthetic", "--log-file", str(log)],
         capture_output=True, text=True, timeout=180,
         env=os.environ | {"LEARNING_CACHE_ROOT": str(config.cache_root)},

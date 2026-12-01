@@ -67,24 +67,26 @@ raise SystemExit(130 if state == "interrupted" else 1 if state == "runtime_failu
 '''
     )
 
-    def run(states, *extra):
+    def run(states, *extra, source="teacher", purpose="formal"):
         monkeypatch.setattr(
             record, "_collector_command",
             lambda args: [sys.executable, str(collector), json.dumps(states)],
         )
-        return record.main(
-            [
-                "--project-root",
-                str(tmp_path),
-                "--config",
-                "campaign.yaml",
-                "--runtime-config",
-                "runtime.yaml",
-                "--backend-log",
-                "backend-log",
-                *extra,
-            ]
-        )
+        argv = [
+            "--project-root",
+            str(tmp_path),
+            source,
+            "--campaign-config",
+            "campaign.yaml",
+            "--runtime-config",
+            "runtime.yaml",
+        ]
+        if purpose is not None:
+            argv += ["--purpose", purpose]
+        if source == "teacher":
+            argv += ["--backend-log", "backend-log"]
+        argv += list(extra)
+        return record.main(argv)
 
     return tmp_path, config, sdk_check, run
 
@@ -106,7 +108,7 @@ def test_records_requested_qualified_count_and_resets_failure_streak(recording, 
     states = ["quality_failure", "task_failure", "qualified",
               "recording_failure", "runtime_failure", "qualified", "qualified"]
 
-    assert run(states, "--count", "2") == 0
+    assert run(states, "--episodes", "2") == 0
 
     summary = _summary(capsys)
     assert summary["qualified"] == 2
@@ -129,7 +131,7 @@ def test_default_stops_after_three_consecutive_failures(recording, capsys):
 
 def test_failed_export_keeps_diagnostics_in_ledger_after_cleanup(recording):
     root, _, _, run = recording
-    assert run(["quality_failure"], "--max-consecutive-failures", "1") == 1
+    assert run(["quality_failure"], "--max-failures", "1") == 1
 
     terminal = json.loads((root / "out/attempts.jsonl").read_text().splitlines()[-1])
     assert not Path(terminal["attempt_dir"]).exists()
@@ -144,7 +146,7 @@ def test_failed_export_keeps_diagnostics_in_ledger_after_cleanup(recording):
 def test_configured_consecutive_failure_limit(recording, capsys):
     root, _, _, run = recording
     assert run(["task_failure", "quality_failure", "qualified"],
-               "--count", "2", "--max-consecutive-failures", "2") == 1
+               "--episodes", "2", "--max-failures", "2") == 1
 
     assert _summary(capsys)["attempted"] == 2
     assert _seeds(root) == [10000, 10001]
@@ -157,6 +159,19 @@ def test_default_count_is_one_new_qualified_episode_per_invocation(recording, ca
         summary = _summary(capsys)
         assert summary["qualified"] == summary["attempted"] == summary["requested"] == 1
     assert _seeds(root) == [10000, 10001]
+
+
+def test_default_purpose_is_pilot_to_prevent_accidental_formal_pollution(recording, capsys):
+    root, config, _, run = recording
+    config["budget"]["pilot_seed_first"] = 10000
+    (root / "campaign.yaml").write_text(yaml.safe_dump(config))
+    assert run(["qualified"], purpose=None) == 0
+    summary = _summary(capsys)
+    assert summary["qualified"] == 1
+    assert "formal_select" not in summary
+    assert not (root / "out/formal-select.json").exists()
+    reserved = json.loads((root / "out/attempts.jsonl").read_text().splitlines()[0])
+    assert reserved["purpose"] == "pilot"
 
 
 def test_disk_free_guard_stops_batch_without_reserving_extra_seed(recording, capsys):
@@ -174,7 +189,7 @@ def test_disk_free_guard_stops_batch_without_reserving_extra_seed(recording, cap
 
 def test_interrupt_does_not_start_next_attempt(recording, capsys):
     root, _, _, run = recording
-    assert run(["interrupted", "qualified"], "--count", "2") == 130
+    assert run(["interrupted", "qualified"], "--episodes", "2") == 130
     assert _summary(capsys)["reason"] == "interrupted"
     assert _seeds(root) == [10000]
 
@@ -182,7 +197,7 @@ def test_interrupt_does_not_start_next_attempt(recording, capsys):
 def test_formal_target_reached_publishes_formal_select_atomically(recording, capsys):
     root, _, _, run = recording
 
-    assert run(["qualified", "qualified"], "--count", "2") == 0
+    assert run(["qualified", "qualified"], "--episodes", "2") == 0
 
     destination = root / "out" / "formal-select.json"
     assert _summary(capsys)["formal_select"] == str(destination)
@@ -190,15 +205,41 @@ def test_formal_target_reached_publishes_formal_select_atomically(recording, cap
     assert document["status"] == "SELECTED"
     assert document["qualified"] == 2
     assert [item["seed"] for item in document["selected"]] == [10000, 10001]
+    assert [item["mode"] for item in document["selected"]] == ["teacher", "teacher"]
     assert not list(destination.parent.glob("*.tmp"))
 
-    assert record.main(["status", "--project-root", str(root), "--config", "campaign.yaml"]) == 0
-    assert "SELECTED（2 条）" in capsys.readouterr().out
+    assert record.main(
+        ["status", "--project-root", str(root), "--campaign-config", "campaign.yaml"]
+    ) == 0
+    status_output = capsys.readouterr().out
+    assert "SELECTED（2 条）" in status_output
+    assert "teacher 2/2" in status_output
+
+
+def test_policy_subcommand_records_policy_mode_and_checks_policy_sdk(
+    recording, monkeypatch, capsys
+):
+    root, _, _, run = recording
+    policy_sdk = Mock(return_value=0)
+    monkeypatch.setattr(record, "check_policy_sdk", policy_sdk)
+
+    assert run(["qualified"], "--policy-endpoint", "127.0.0.1:50051", source="policy") == 0
+    policy_sdk.assert_called_once()
+    summary = _summary(capsys)
+    assert summary["source"] == "policy"
+    assert summary["mode"] == "policy"
+    assert summary["qualified"] == 1
+    reserved = json.loads((root / "out/attempts.jsonl").read_text().splitlines()[0])
+    assert reserved["mode"] == "policy"
+    assert record.main(
+        ["status", "--project-root", str(root), "--campaign-config", "campaign.yaml"]
+    ) == 0
+    assert "policy 1/1" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize(
-    "arguments", [["--count", "0"], ["--count", "-1"], ["--count", "abc"],
-                  ["--max-consecutive-failures", "0"], ["--set", "reset.seed=9"]],
+    "arguments", [["--episodes", "0"], ["--episodes", "-1"], ["--episodes", "abc"],
+                  ["--max-failures", "0"], ["--set", "reset.seed=9"]],
 )
 def test_invalid_options_do_not_reserve_or_check_sdk(recording, arguments):
     root, _, sdk_check, run = recording

@@ -268,7 +268,7 @@ class BaseDockerWorkers:
         explicit = getattr(self.args, "backend", None)
         if explicit:
             return str(explicit)
-        template = getattr(self.args, "backend_template", None)
+        template = getattr(self.args, "backend_config", None)
         if template:
             candidate = Path(template)
             if not candidate.is_absolute():
@@ -301,7 +301,7 @@ class BaseDockerWorkers:
             if len(backends) == 1:
                 return backends[0]
         raise ValueError(
-            "cannot infer simulation backend in direct mode; place --backend-template "
+            "cannot infer simulation backend in direct mode; place --backend-config "
             "under simulation/<backend>/ or shared/scenarios/<robot>/<backend>/<task>/"
         )
 
@@ -399,8 +399,8 @@ class BaseDockerWorkers:
         return [
             "--runtime-config",
             host_path_to_container(self.args.runtime_config, self.args.project_root),
-            "--backend-template",
-            host_path_to_container(self.args.backend_template, self.args.project_root),
+            "--backend-config",
+            host_path_to_container(self.args.backend_config, self.args.project_root),
         ]
 
     def start_backend(self, worker: dict) -> str:
@@ -437,7 +437,7 @@ class BaseDockerWorkers:
             worker["namespace"],
             *(["--realtime-speed", str(speed)] if speed is not None else []),
             "--no-visualization",
-            "--run-root",
+            "--output-dir",
             worker["run_root"],
             "--run-id",
             "backend",

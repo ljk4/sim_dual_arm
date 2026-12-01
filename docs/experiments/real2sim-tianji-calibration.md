@@ -10,7 +10,7 @@
 
 | 阶段 | 执行入口与方式 | 实测目的 |
 | :--- | :--- | :--- |
-| **Step A：FK 对齐** | `./env.sh exec tianji scripts/reconcile_fk.sh` | 多姿态只读比对 URDF 与 APEX 控制器正运动学，消除关节轴向与基座坐标系偏差 |
+| **Step A：FK 对齐** | `scripts/reconcile_fk.sh`（`tianji` 容器内） | 多姿态只读比对 URDF 与 APEX 控制器正运动学，消除关节轴向与基座坐标系偏差 |
 | **Step B：夹爪与指形实测** | `scripts/probe_gripper_caliper.sh --side both --mode empty` + 卡尺实测 | 获取 90C 空闭合软垫零位编码器读数 `pad_inward_offset_m` 与指座/硅胶尺寸 |
 | **Step C：手眼、桌面与内参** | `scripts/calibrate_handeye.sh`（1:1 ChArUco PDF、`--record` 原始视频+关节流录制、`--solve-session` 离线共板联合优化与留出验证） | 先落盘原始视频与 TCP 关节动作流，再离线提取静止关键帧、三路共享同一 `T_base_board` 联合优化并执行留出 `< 3 px` 门禁 |
 | **Step D：伺服系统辨识** | `scripts/run_sysid.sh --arm {left,right} --live` + MuJoCo 回放对比 | 辨识关节/夹爪传输延迟、单步限速与死区并在 MuJoCo 中同轨迹对比 |
@@ -119,5 +119,5 @@
 - **留存标定数据包**：最终定案产物位于 `output/_system/debug/tianji_calibration/session_v2_final/`（含 `handeye_result.json`、`extracted_captures.json` 与 `overlay_v1_422mm_closed.png`）；早期基线与偏差排查复算结果分别留存于 `output/_system/debug/tianji_calibration/` 与 `output/_system/debug/tianji_board_alignment/`。
 - **现场后续待办**（开始真实任务数采前补齐）：
   1. 复装左侧夹爪反向安装的固定手指；并按需在 `assembly.py` 中核对 90C 双指开合轴方向（当前仿真沿局部 `Z` 开合，真机在腕部相机画面中沿左右 `X` 开合）；
-  2. 下次真机上电时补跑一次在线 `./env.sh exec tianji scripts/reconcile_fk.sh`，记录 `URDF_NOMINAL_SHOULDER_Y_M = 0.211`（`stand_shoulder_delta_y_mm = ±36.5 mm`）下的实时对账档案；
+  2. 下次真机上电时在 `tianji` 容器内补跑一次在线 `scripts/reconcile_fk.sh`，记录 `URDF_NOMINAL_SHOULDER_Y_M = 0.211`（`stand_shoulder_delta_y_mm = ±36.5 mm`）下的实时对账档案；
   3. 实物堆叠/交接任务道具到位后，使用 `probe_gripper_caliper.sh --mode block` 实测压缩夹持宽度并测定实物表面尺寸、位置与质量回填对应场景配置。

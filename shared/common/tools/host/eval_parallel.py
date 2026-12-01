@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Host-only launcher for isolated parallel policy inference workers (stdlib + Docker)."""
+"""Host-only launcher for isolated parallel policy evaluation workers (stdlib + Docker)."""
 
 from __future__ import annotations
 
@@ -32,15 +32,23 @@ from host.docker_pool import (
 
 
 def parser() -> argparse.ArgumentParser:
-    result = argparse.ArgumentParser(description=__doc__)
+    result = argparse.ArgumentParser(
+        prog="./eval_parallel.sh",
+        description=__doc__,
+    )
     result.add_argument(
-        "--count", type=positive_int, default=10, help="number of episodes (default: 10)"
+        "--episodes", type=positive_int, default=10, help="number of episodes (default: 10)"
     )
     result.add_argument(
         "--seed-start", type=int, default=None, help="first reset seed (default: random)"
     )
     result.add_argument("--workers", default="auto", help="1..16 or auto (default: auto)")
-    result.add_argument("--max-consecutive-failures", type=positive_int, default=None)
+    result.add_argument(
+        "--max-failures",
+        type=positive_int,
+        default=None,
+        help="stop early after this many consecutive failures per worker",
+    )
     result.add_argument("--project-root", type=Path, default=ROOT)
     result.add_argument("--robot")
     result.add_argument("--backend")
@@ -54,7 +62,7 @@ def parser() -> argparse.ArgumentParser:
         "--runtime-config", default=None, help="direct runtime policy recipe"
     )
     result.add_argument(
-        "--backend-template", default=None, help="direct simulation policy recipe"
+        "--backend-config", default=None, help="direct simulation policy recipe"
     )
     result.add_argument(
         "--policy-endpoint", metavar="HOST:PORT", help="Policy Service gRPC address"
@@ -92,8 +100,8 @@ class DockerWorkers(BaseDockerWorkers):
         return [
             "--runtime-config",
             host_path_to_container(self.args.runtime_config, self.args.project_root),
-            "--backend-template",
-            host_path_to_container(self.args.backend_template, self.args.project_root),
+            "--backend-config",
+            host_path_to_container(self.args.backend_config, self.args.project_root),
         ]
 
     def preflight(self) -> dict:
@@ -158,14 +166,13 @@ class DockerWorkers(BaseDockerWorkers):
     def wait_ready(self, workers: list[dict]) -> None:
         super().wait_ready(
             workers,
-            timeout_message="parallel inference backends did not become ready within 60 seconds",
+            timeout_message="parallel eval backends did not become ready within 60 seconds",
         )
 
     def runtime_command(
         self, arguments: list[str], *, pid_file: str | None = None
     ) -> list[str]:
         command = super().runtime_command(arguments, pid_file=pid_file)
-        # Insert INFERENCE_HOST_MANAGED=1 right after "docker exec"
         return [*command[:2], "-e", "INFERENCE_HOST_MANAGED=1", *command[2:]]
 
     def run(self) -> int:
@@ -197,8 +204,8 @@ class DockerWorkers(BaseDockerWorkers):
                 ),
                 "--batch-id",
                 self.batch_id,
-                "--count",
-                str(self.args.count),
+                "--episodes",
+                str(self.args.episodes),
                 "--seed-start",
                 str(self.args.seed_start),
                 *(
@@ -207,11 +214,8 @@ class DockerWorkers(BaseDockerWorkers):
                     else []
                 ),
                 *(
-                    [
-                        "--max-consecutive-failures",
-                        str(self.args.max_consecutive_failures),
-                    ]
-                    if self.args.max_consecutive_failures is not None
+                    ["--max-failures", str(self.args.max_failures)]
+                    if self.args.max_failures is not None
                     else []
                 ),
             ],
@@ -230,7 +234,7 @@ class DockerWorkers(BaseDockerWorkers):
 
 
 def _print_startup_info(args: argparse.Namespace, plan: dict, directory: Path) -> None:
-    print("=== 并行推理启动 ===", flush=True)
+    print("=== 并行评估启动 ===", flush=True)
     selection = plan.get("selection") or {}
     if selection.get("mode") == "scenario":
         print(
@@ -240,11 +244,11 @@ def _print_startup_info(args: argparse.Namespace, plan: dict, directory: Path) -
         )
     else:
         print(f"Runtime 配方: {args.runtime_config}", flush=True)
-        print(f"Backend 配方: {args.backend_template}", flush=True)
+        print(f"Backend 配方: {args.backend_config}", flush=True)
     print(
-        f"局数: {args.count} | 起始 seed: {args.seed_start} | "
+        f"局数: {args.episodes} | 起始 seed: {args.seed_start} | "
         f"并行 worker: {args.workers}（无可视化） | "
-        f"最大连败: {args.max_consecutive_failures or '不限'} | "
+        f"最大连败: {args.max_failures or '不限'} | "
         f"实时倍速: {args.realtime_speed if args.realtime_speed is not None else '配方默认'}",
         flush=True,
     )
@@ -259,18 +263,18 @@ def main(argv: list[str] | None = None) -> int:
     if any(value is not None for value in (args.robot, args.backend, args.task)):
         if not (args.robot and args.backend and args.task):
             cli.error("--robot, --backend, and --task must be passed together")
-        if args.runtime_config is not None or args.backend_template is not None:
+        if args.runtime_config is not None or args.backend_config is not None:
             cli.error("--robot/--backend/--task cannot be combined with direct recipes")
     else:
         if args.shared_root is not None:
             cli.error("--shared-root requires --robot/--backend/--task")
-        if args.runtime_config is None or args.backend_template is None:
+        if args.runtime_config is None or args.backend_config is None:
             cli.error(
-                "one of --robot/--backend/--task or --runtime-config/--backend-template is required"
+                "one of --robot/--backend/--task or --runtime-config/--backend-config is required"
             )
     if args.seed_start is None:
-        args.seed_start = secrets.randbelow(max(1, 2**31 - args.count))
-    if args.seed_start < 0 or args.seed_start + args.count - 1 > 2**63 - 1:
+        args.seed_start = secrets.randbelow(max(1, 2**31 - args.episodes))
+    if args.seed_start < 0 or args.seed_start + args.episodes - 1 > 2**63 - 1:
         cli.error("--seed-start must keep episode seeds within [0, 2^63-1]")
     if args.robot and args.backend and args.task:
         segment = f"{args.robot}/{args.backend}/{args.task}"
@@ -322,7 +326,7 @@ def main(argv: list[str] | None = None) -> int:
     previous = signal.signal(signal.SIGTERM, interrupted)
     try:
         plan = docker.preflight()
-        args.workers = min(args.workers, args.count)
+        args.workers = min(args.workers, args.episodes)
         _print_startup_info(args, plan, directory)
         directory.parent.mkdir(parents=True, exist_ok=True)
         workers = docker.prepare(plan)
@@ -330,16 +334,16 @@ def main(argv: list[str] | None = None) -> int:
         with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as executor:
             list(executor.map(docker.start_backend, workers))
         docker.wait_ready(workers)
-        print(f"全部 {args.workers} 个 worker 已就绪，开始并行推理。", flush=True)
+        print(f"全部 {args.workers} 个 worker 已就绪，开始并行评估。", flush=True)
         code = docker.run()
         if report_path.is_file():
             print(f"报告: {report_path}", flush=True)
         return code
     except KeyboardInterrupt:
-        print("\n收到中断信号，正在停止并行推理并清理 worker 容器...", file=sys.stderr, flush=True)
+        print("\n收到中断信号，正在停止并行评估并清理 worker 容器...", file=sys.stderr, flush=True)
         return 130
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
-        print(f"错误: 并行推理失败: {error}", file=sys.stderr, flush=True)
+        print(f"错误: 并行评估失败: {error}", file=sys.stderr, flush=True)
         return 2
     finally:
         signal.signal(signal.SIGTERM, previous)

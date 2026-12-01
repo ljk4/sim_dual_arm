@@ -314,7 +314,7 @@ def _profile_records(resolved: ResolvedBinding) -> dict[str, dict[str, Any]]:
     return records
 
 
-def select_collection(
+def _load_scenario_binding(
     *,
     robot: str,
     backend: str,
@@ -322,9 +322,7 @@ def select_collection(
     shared_root: Path | None,
     project_root: Path,
     binding_sha256: str | None = None,
-    require_parallel: bool = False,
-) -> dict[str, Any]:
-    """Resolve the collection recipes, profiles and capabilities from a binding."""
+) -> tuple[Path, ResolvedBinding]:
     root = shared_root_path(shared_root, project_root)
     binding_path = scenario_binding_path(root, robot, backend, task)
     try:
@@ -345,6 +343,28 @@ def select_collection(
             f"binding changed after preflight: {resolved.path} "
             f"sha256 {resolved.sha256} != {binding_sha256}"
         )
+    return root, resolved
+
+
+def select_collection(
+    *,
+    robot: str,
+    backend: str,
+    task: str,
+    shared_root: Path | None,
+    project_root: Path,
+    binding_sha256: str | None = None,
+    require_parallel: bool = False,
+) -> dict[str, Any]:
+    """Resolve the collection recipes, profiles and capabilities from a binding."""
+    root, resolved = _load_scenario_binding(
+        robot=robot,
+        backend=backend,
+        task=task,
+        shared_root=shared_root,
+        project_root=project_root,
+        binding_sha256=binding_sha256,
+    )
     try:
         resolved.validate_stage("collection")
     except BindingError as error:
@@ -403,6 +423,137 @@ def select_collection(
     }
 
 
+def select_campaign_status(
+    *,
+    robot: str,
+    backend: str,
+    task: str,
+    shared_root: Path | None,
+    project_root: Path,
+) -> dict[str, Any]:
+    """Resolve the campaign recipe for status inspection across simulation and hardware."""
+    _root, resolved = _load_scenario_binding(
+        robot=robot,
+        backend=backend,
+        task=task,
+        shared_root=shared_root,
+        project_root=project_root,
+    )
+    if resolved.binding.recipes.campaign is None:
+        raise CampaignError(
+            f"scenario {resolved.binding.scenario_id!r} declares no recipes.campaign"
+        )
+    campaign_ref = resolved.references["recipes.campaign"]
+    load_campaign(campaign_ref.path)
+    return {
+        "mode": "scenario",
+        "robot": robot,
+        "backend": backend,
+        "task": task,
+        "scenario_id": resolved.binding.scenario_id,
+        "binding": {"path": str(resolved.path), "sha256": resolved.sha256},
+        "recipes": {"campaign": campaign_ref.record()},
+        "profiles": _profile_records(resolved),
+        "capabilities": {
+            "backend": f"{resolved.binding.backend.kind}/{resolved.binding.backend.implementation}",
+            "runtime": resolved.binding.runtime.implementation,
+        },
+    }
+
+
+def select_policy_collection(
+    *,
+    robot: str,
+    backend: str,
+    task: str,
+    shared_root: Path | None,
+    project_root: Path,
+    binding_sha256: str | None = None,
+    require_parallel: bool = False,
+) -> dict[str, Any]:
+    """Resolve policy-driven collection recipes (simulation or hardware) from a binding."""
+    _root, resolved = _load_scenario_binding(
+        robot=robot,
+        backend=backend,
+        task=task,
+        shared_root=shared_root,
+        project_root=project_root,
+        binding_sha256=binding_sha256,
+    )
+    if require_parallel and resolved.binding.backend.kind != "simulation":
+        raise CampaignError(
+            f"parallel policy collection requires a simulation backend, got {resolved.binding.backend.kind!r}"
+        )
+    try:
+        resolved.validate_stage("inference")
+    except BindingError as error:
+        raise CampaignError(str(error)) from error
+    if resolved.binding.recipes.campaign is None:
+        raise CampaignError(
+            f"scenario {resolved.binding.scenario_id!r} declares no recipes.campaign"
+        )
+    required_fields = ["runtime_policy", "campaign"]
+    if resolved.binding.backend.kind == "simulation":
+        required_fields.append("simulation_policy")
+    recipes: dict[str, dict[str, Any]] = {}
+    for field in required_fields:
+        declared = getattr(resolved.binding.recipes, field)
+        if declared is None:
+            raise CampaignError(
+                f"scenario {resolved.binding.scenario_id!r} declares no recipes.{field}"
+            )
+        recipes[field] = resolved.references[f"recipes.{field}"].record()
+    runtime_path = Path(recipes["runtime_policy"]["path"])
+    runtime_document = _load_yaml(runtime_path, "runtime policy recipe")
+    if runtime_document.get("action_source") != "policy":
+        raise CampaignError(
+            f"runtime policy recipe must declare action_source: policy ({runtime_path})"
+        )
+    _check_runtime_references(runtime_path, runtime_document)
+    if "simulation_policy" in recipes:
+        backend_path = Path(recipes["simulation_policy"]["path"])
+        backend_document = _load_yaml(backend_path, "simulation policy recipe")
+        robot_section = backend_document.get("robot")
+        if not isinstance(robot_section, dict):
+            raise CampaignError(
+                f"simulation policy recipe has no robot object: {backend_path}"
+            )
+        if "task_mode" in robot_section and robot_section.get("task_mode") != "inference":
+            raise CampaignError(
+                f"simulation policy recipe must declare robot.task_mode: inference ({backend_path})"
+            )
+        for name in SIMULATION_REFERENCE_FIELDS:
+            declared = robot_section.get(name)
+            if isinstance(declared, str):
+                path = (backend_path.parent / declared).resolve()
+                if not path.exists():
+                    raise CampaignError(
+                        f"simulation policy recipe robot.{name} is missing: {path}"
+                    )
+    load_campaign(Path(recipes["campaign"]["path"]))
+    return {
+        "mode": "scenario",
+        "robot": robot,
+        "backend": backend,
+        "task": task,
+        "scenario_id": resolved.binding.scenario_id,
+        "binding": {"path": str(resolved.path), "sha256": resolved.sha256},
+        "recipes": recipes,
+        "profiles": _profile_records(resolved),
+        "interfaces": {
+            "common_ros": list(resolved.binding.interfaces.common_ros),
+            "extension_ros": list(resolved.binding.interfaces.extension_ros),
+            "policy_api": resolved.binding.interfaces.policy_api,
+        },
+        "capabilities": {
+            "backend": f"{resolved.binding.backend.kind}/{resolved.binding.backend.implementation}",
+            "runtime": resolved.binding.runtime.implementation,
+            "policy_api": resolved.binding.interfaces.policy_api,
+        },
+        "overrides": [],
+    }
+
+
 def select_inference(
     *,
     robot: str,
@@ -413,26 +564,14 @@ def select_inference(
     binding_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Resolve the inference recipes and profiles from a binding."""
-    root = shared_root_path(shared_root, project_root)
-    binding_path = scenario_binding_path(root, robot, backend, task)
-    try:
-        resolved = load_binding(binding_path, shared_root=root)
-    except (BindingError, ContractError, OSError) as error:
-        raise CampaignError(str(error)) from error
-    if (
-        resolved.binding.robot_id != robot
-        or resolved.binding.backend.implementation != backend
-        or resolved.binding.task_id != task
-    ):
-        raise CampaignError(
-            f"binding {binding_path} declares {resolved.binding.scenario_id!r}, "
-            f"expected {robot}/{backend}/{task!r}"
-        )
-    if binding_sha256 is not None and resolved.sha256 != binding_sha256:
-        raise CampaignError(
-            f"binding changed after preflight: {resolved.path} "
-            f"sha256 {resolved.sha256} != {binding_sha256}"
-        )
+    _root, resolved = _load_scenario_binding(
+        robot=robot,
+        backend=backend,
+        task=task,
+        shared_root=shared_root,
+        project_root=project_root,
+        binding_sha256=binding_sha256,
+    )
     try:
         resolved.validate_stage("inference")
     except BindingError as error:
@@ -491,9 +630,10 @@ def select_inference(
 def direct_selection(
     *,
     campaign: Path,
-    runtime_teacher: Path,
+    runtime_config: Path,
     project_root: Path,
-    simulation_teacher: Path | None = None,
+    backend_config: Path | None = None,
+    source: str = "teacher",
 ) -> dict[str, Any]:
     """Describe explicit direct-mode inputs with real file identities."""
     project_root = Path(project_root).resolve()
@@ -509,12 +649,14 @@ def direct_selection(
             "sha256": _sha256(path),
         }
 
+    runtime_field = "runtime_policy" if source == "policy" else "runtime_teacher"
+    backend_field = "simulation_policy" if source == "policy" else "simulation_teacher"
     recipes = {
         "campaign": record("campaign", campaign),
-        "runtime_teacher": record("runtime_teacher", runtime_teacher),
+        runtime_field: record(runtime_field, runtime_config),
     }
-    if simulation_teacher is not None:
-        recipes["simulation_teacher"] = record("simulation_teacher", simulation_teacher)
+    if backend_config is not None:
+        recipes[backend_field] = record(backend_field, backend_config)
     return {
         "mode": "direct",
         "robot": None,
@@ -548,7 +690,7 @@ def campaign_config_path(
             raise CampaignError(
                 "--robot/--backend/--task cannot be combined with --campaign-config"
             )
-        selection = select_collection(
+        selection = select_campaign_status(
             robot=robot,
             backend=backend,
             task=task,

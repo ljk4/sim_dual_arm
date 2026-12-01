@@ -17,7 +17,7 @@ import yaml
 from robot_contracts.project_paths import project_path
 
 PURPOSES = {"pilot", "formal"}
-MODES = {"teacher", "teleop_gamepad"}
+MODES = {"teacher", "teleop_gamepad", "policy"}
 KINDS = {"rollout"}
 TERMINAL_EVENTS = {"FINISHED", "FAILED", "INTERRUPTED"}
 
@@ -228,11 +228,31 @@ def summarize(
         reserved = attempts(records, purpose)
         terminal_records = [terminal.get(str(item["attempt_id"])) for item in reserved]
         qualified = sum(1 for item in terminal_records if item and item.get("qualified"))
+        by_mode: dict[str, dict[str, int]] = {}
+        for item, term in zip(reserved, terminal_records, strict=True):
+            mode_name = str(item.get("mode") or "unknown")
+            bucket = by_mode.setdefault(
+                mode_name,
+                {
+                    "reserved_attempts": 0,
+                    "terminal_attempts": 0,
+                    "running_or_crashed": 0,
+                    "qualified": 0,
+                },
+            )
+            bucket["reserved_attempts"] += 1
+            if term is None:
+                bucket["running_or_crashed"] += 1
+            else:
+                bucket["terminal_attempts"] += 1
+                if term.get("qualified"):
+                    bucket["qualified"] += 1
         summary["purposes"][purpose] = {
             "reserved_attempts": len(reserved),
             "terminal_attempts": sum(1 for item in terminal_records if item is not None),
             "running_or_crashed": sum(1 for item in terminal_records if item is None),
             "qualified": qualified,
+            "by_mode": by_mode,
         }
     summary["raw_bytes"] = raw_consumed(records, root)
     return summary

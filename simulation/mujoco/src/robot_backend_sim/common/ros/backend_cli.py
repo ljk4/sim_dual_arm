@@ -90,13 +90,8 @@ def _safe_id_part(value: str) -> str:
     return cleaned or "unknown"
 
 
-def _parser(argv: list[str] | None = None) -> argparse.ArgumentParser:
-    raw_argv = list(sys.argv[1:] if argv is None else argv)
-    inference_entry = "--inference-entry" in raw_argv
-    parser = argparse.ArgumentParser(
-        prog="scripts/inference_backend.sh" if inference_entry else None,
-        description=__doc__,
-    )
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, help="direct backend recipe path")
     parser.add_argument(
         "--robot", help="robot id under <shared-root>/scenarios/<robot>/<backend>/<task>/"
@@ -107,8 +102,7 @@ def _parser(argv: list[str] | None = None) -> argparse.ArgumentParser:
     parser.add_argument(
         "--task", help="task id under <shared-root>/scenarios/<robot>/<backend>/<task>/"
     )
-    if not inference_entry:
-        parser.add_argument("--role", choices=("teacher", "policy", "teleop"), default=None)
+    parser.add_argument("--role", choices=("teacher", "policy", "teleop"), default=None)
     parser.add_argument("--shared-root", type=Path, help="shared tree containing scenarios/")
     parser.add_argument(
         "--seed",
@@ -125,18 +119,15 @@ def _parser(argv: list[str] | None = None) -> argparse.ArgumentParser:
         action="store_true",
         help="disable MuJoCo state visualization topic",
     )
-    parser.add_argument("--run-root", type=Path, default=None)
-    if not inference_entry:
-        parser.add_argument("--run-id", default=None)
-    parser.add_argument("--inference-entry", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument(
+        "--output-dir", type=Path, default=None, help="override backend log output directory"
+    )
+    parser.add_argument("--run-id", default=None)
     return parser
 
 
 def _parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
-    parsed = _parser(argv).parse_args(argv)
-    if getattr(parsed, "inference_entry", False):
-        parsed.run_id = None
-        parsed.role = None
+    parsed = _parser().parse_args(argv)
     if parsed.seed is not None and not 0 <= parsed.seed <= 2**63 - 1:
         raise SystemExit("--seed must be within [0, 2^63-1]")
     return parsed
@@ -172,29 +163,6 @@ def _unique_run_id(run_root: Path, base: str) -> str:
     return f"{base}_{suffix}"
 
 
-def _inference_backend_run_id_base(
-    target: tuple[str, str, str] | None,
-    config: Any,
-    parsed: argparse.Namespace,
-    stamp: str | None = None,
-) -> str:
-    stamp = stamp or _default_run_suffix()
-    if target is not None:
-        robot_part = _safe_id_part(target[0])
-        backend_part = _safe_id_part(target[1])
-        task_part = _safe_id_part(target[2])
-        head = f"inference_backend_{robot_part}_{backend_part}_{task_part}"[:80].rstrip("._-")
-    else:
-        scene_config = load_scene_config_for(config.scene_path)
-        robot_part = _safe_id_part(scene_config.robot.assembly)
-        task_env = (
-            getattr(scene_config.task, "environment", "") if hasattr(scene_config, "task") else ""
-        )
-        task_part = _safe_id_part(str(task_env) or parsed.config.stem)
-        head = f"inference_backend_{robot_part}_{task_part}"[:80].rstrip("._-")
-    return f"{head}_{stamp}"
-
-
 def _validate_selection_arguments(
     parsed: argparse.Namespace, target: tuple[str, str, str] | None
 ) -> None:
@@ -216,8 +184,7 @@ def _validate_arguments(
     _validate_selection_arguments(parsed, target)
     if target is not None:
         parsed.role = parsed.role or "teacher"
-        robot, backend, task = target
-        return parsed.run_id or f"{robot}-{backend}-{task}-{parsed.role}_{_default_run_suffix()}"
+        return parsed.run_id or f"{parsed.role}-backend_{_default_run_suffix()}"
     stem = re.sub(r"[^A-Za-z0-9._-]", "-", parsed.config.stem)
     return parsed.run_id or f"backend-{stem or 'run'}_{_default_run_suffix()}"
 
@@ -270,15 +237,8 @@ def _write_snapshot(run_dir: Path, document: dict[str, Any]) -> Path:
 def _prepare_run(parsed: argparse.Namespace):
     target = _target(parsed)
     robot, backend, task = target if target is not None else (None, None, None)
-    run_root = (parsed.run_root or _default_run_root(robot, backend, task)).resolve()
-    inference_entry = bool(getattr(parsed, "inference_entry", False))
-    if inference_entry:
-        _validate_selection_arguments(parsed, target)
-        if target is not None:
-            parsed.role = "policy"
-        raw_run_id = None
-    else:
-        raw_run_id = _validate_run_id(_validate_arguments(parsed, target))
+    run_root = (parsed.output_dir or _default_run_root(robot, backend, task)).resolve()
+    raw_run_id = _validate_run_id(_validate_arguments(parsed, target))
     effective_seed = parsed.seed if parsed.seed is not None else _random_seed()
     selection: dict[str, Any]
     try:
@@ -315,12 +275,7 @@ def _prepare_run(parsed: argparse.Namespace):
         config = load_backend_document(document, parsed.config or "scenario:selection")
     except (ScenarioError, BackendConfigError) as error:
         raise SystemExit(str(error)) from error
-    if inference_entry:
-        base_run_id = _validate_run_id(_inference_backend_run_id_base(target, config, parsed))
-        run_id = _unique_run_id(run_root, base_run_id)
-    else:
-        assert raw_run_id is not None
-        run_id = raw_run_id if parsed.run_id is not None else _unique_run_id(run_root, raw_run_id)
+    run_id = raw_run_id if parsed.run_id is not None else _unique_run_id(run_root, raw_run_id)
     run_dir = (run_root / run_id).resolve()
     if not _inside(run_dir, run_root) or run_dir == run_root:
         raise SystemExit("run directory escapes run root")

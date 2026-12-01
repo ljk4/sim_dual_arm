@@ -124,16 +124,16 @@ scripts/build_sdk.sh
 ./env.sh mujoco
 ```
 
-在 `mujoco` 容器内直接以方案启动示教后端（显式指定机器人/后端/任务；`--seed` 未传时随机，`--run-id` 默认 `teacher-backend`，启动时会打印所用配置文件路径与完整生效参数）：
+在 `mujoco` 容器内直接以方案启动示教后端（显式指定机器人/后端/任务；`--seed` 未传时随机，`--run-id` 默认自动带时间戳，启动时会打印所用配置文件路径与完整生效参数）：
 
 ```bash
-scripts/teacher_backend.sh --robot marvin --backend mujoco --task stack
+scripts/backend.sh --robot marvin --backend mujoco --task stack --role teacher
 ```
 
 降低仿真速度时使用 `--realtime-speed`。其他仿真参数在方案的 Teacher 后端配方中修改。
 
 ```bash
-scripts/teacher_backend.sh --robot marvin --backend mujoco --task stack --seed 0 --run-id teacher-backend --realtime-speed 0.4
+scripts/backend.sh --robot marvin --backend mujoco --task stack --role teacher --seed 0 --run-id teacher-backend --realtime-speed 0.4
 ```
 
 ### 2.3 试采时开启实时 MuJoCo 可视化（可选）
@@ -146,12 +146,12 @@ scripts/teacher_backend.sh --robot marvin --backend mujoco --task stack --seed 0
 
 ### 2.4 单路试采一次，确认完整链路
 
-回到 `runtime` 容器终端，使用刚启动的手动 teacher backend 试采一次。试采指定 `pilot`，不占正式采集名额：
+回到 `runtime` 容器终端，使用刚启动的手动 teacher backend 试采一次。`scripts/record.sh` 统一承载 `teacher`、`teleop`、`policy` 三种单路采集方式与 `status` 查询，单路采集默认 `--purpose pilot`（不占正式采集名额）：
 
 ```bash
 # 只试一次：合格即结束，失败也立即结束
-scripts/record.sh \
-  --robot marvin --backend mujoco --task stack --purpose pilot --count 1 --max-consecutive-failures 1
+scripts/record.sh teacher \
+  --robot marvin --backend mujoco --task stack --purpose pilot --episodes 1 --max-failures 1
 ```
 
 确认试采命令退出码为 0，末尾 `采集结束：目标达成 | 合格 1/1`；本局应同时满足任务成功、录制完整、导出质量合格。
@@ -162,19 +162,19 @@ scripts/record.sh \
 
 ### 2.6 宿主机并行采集，补足 50 条合格正式数据
 
-在**宿主机新终端的项目根目录**执行：
+在**宿主机新终端的项目根目录**执行（默认 `--source teacher`，支持 `--source policy` 用于大规模策略/RL 采数）：
 
 ```bash
 ./record_parallel.sh \
-  --robot marvin --backend mujoco --task stack --purpose formal --target-total 50 \
-  --workers auto --max-consecutive-failures 3
+  --robot marvin --backend mujoco --task stack --purpose formal --target-episodes 50 \
+  --workers auto --max-failures 3
 ```
 
-`--target-total 50` 表示正式台账累计达到 50 条合格数据：已有正式数据时只补足差额；已经达到目标则直接成功退出。配置、backend 日志和性能汇总保存到 `output/marvin/mujoco/stack/logs/collection/record-pools/pool_*/`。
+`--target-episodes 50` 表示正式台账累计达到 50 条合格数据：已有正式数据时只补足差额；已经达到目标则直接成功退出。配置、backend 日志和性能汇总保存到 `output/marvin/mujoco/stack/logs/collection/record-pools/pool_*/`。
 
 ### 2.7 查看采集与正式清单状态
 
-在 **runtime 容器终端**查看合格条数、磁盘占用与正式清单状态：
+在 **runtime 容器终端**查看合格条数、来源分布、磁盘占用与正式清单状态：
 
 ```bash
 scripts/record.sh status --robot marvin --backend mujoco --task stack
@@ -217,9 +217,9 @@ scripts/train.sh --robot marvin --backend mujoco --task stack --mode full
 在 `lerobot` 容器内启动 gRPC Policy 服务；省略 `--model` 时自动选择 `/data/marvin/mujoco/stack/models/` 下最新的 `act_*` 模型目录，也可显式指定模型目录或 `model.safetensors`：
 
 ```bash
-scripts/server_policy.sh --robot marvin --backend mujoco --task stack
+scripts/serve_policy.sh --robot marvin --backend mujoco --task stack
 # 或显式指定模型
-scripts/server_policy.sh --robot marvin --backend mujoco --task stack \
+scripts/serve_policy.sh --robot marvin --backend mujoco --task stack \
   --model /data/marvin/mujoco/stack/models/act_<YYYYMMDD_HHMMSS>
 ```
 
@@ -227,45 +227,44 @@ scripts/server_policy.sh --robot marvin --backend mujoco --task stack \
 
 ### 3.4 直接启动推理仿真后端
 
-回到 `mujoco` 容器，以 policy 角色启动后端（自动生成 `inference_backend_<robot>_<backend>_<task>_<YYYYMMDD_HHMMSS>` 作为 `run_id`，`--seed` 未传时随机）：
+回到 `mujoco` 容器，以 policy 角色启动后端（`--seed` 未传时随机）：
 
 ```bash
-scripts/inference_backend.sh \
-  --robot marvin --backend mujoco --task stack
+scripts/backend.sh --robot marvin --backend mujoco --task stack --role policy
 ```
 
-就绪标记、运行快照与日志分别位于 `/data/marvin/mujoco/stack/logs/backend/inference_backend_marvin_mujoco_stack_<YYYYMMDD_HHMMSS>/ready.json`、`backend.yaml` 与 `log`。后端与第 3.3 节的 Policy 服务、第 3.5 节的 runtime 需同时在线。
+就绪标记、运行快照与日志分别位于 `/data/marvin/mujoco/stack/logs/backend/policy-backend_<YYYYMMDD_HHMMSS>/ready.json`、`backend.yaml` 与 `log`。后端与第 3.3 节的 Policy 服务、第 3.5 节的 runtime 需同时在线。
 
 ### 3.5 直接运行推理或交互闭环
 
-回到 `runtime` 容器，启动一局交互式闭环（输入 `y` 复位环境并执行一局，结束后保持 `IDLE` 直至 `Ctrl-C` 退出）：
+回到 `runtime` 容器，使用 `scripts/run_policy.sh` 运行单局策略闭环；加 `-i`（`--interactive`）开启交互模式（输入 `y` 复位环境并执行一局，结束后保持 `IDLE` 直至 `Ctrl-C` 退出）：
 
 ```bash
-scripts/client_interactive.sh \
+scripts/run_policy.sh -i \
   --robot marvin --backend mujoco --task stack \
   --seed 6000
 ```
 
-非交互式单局执行使用 `scripts/client_policy.sh`，录制默认落到 `/data/marvin/mujoco/stack/logs/recordings/<run-id>`：
+非交互式单局执行直接省略 `-i`，录制默认落到 `/data/marvin/mujoco/stack/logs/recordings/<run-id>`：
 
 ```bash
-scripts/client_policy.sh \
+scripts/run_policy.sh \
   --robot marvin --backend mujoco --task stack \
-  --reset-seed 6000 --run-id policy-run
+  --seed 6000 --run-id policy-run
 ```
 
-如需无人工干预的**并行**批量仿真推理测试，在**本机项目根目录**执行（需保持第 3.3 节 `lerobot` 容器的 `scripts/server_policy.sh` 在线）：
+如需无人工干预的**并行**批量仿真评估，在**本机项目根目录**执行（需保持第 3.3 节 `lerobot` 容器的 `scripts/serve_policy.sh` 在线）：
 
 ```bash
-./inference_parallel.sh \
+./eval_parallel.sh \
   --robot marvin --backend mujoco --task stack \
-  --count 10 --seed-start 6000 --workers auto
+  --episodes 10 --seed-start 6000 --workers auto
 ```
 
-如需将录制的单局或批量推理 MCAP 合成为多视角可视化 MP4（默认保存到同目录下的 `<目录名>.mp4`），可在宿主机项目根目录运行：
+如需将录制的单局或批量 MCAP 合成为多视角可视化 MP4（默认保存到同目录下的 `<目录名>.mp4`），可在宿主机项目根目录运行：
 
 ```bash
-./recording_to_video.sh output/marvin/mujoco/stack/logs/recordings/policy-run
+./export_video.sh output/marvin/mujoco/stack/logs/recordings/policy-run
 ```
 
 ---
@@ -276,31 +275,31 @@ scripts/client_policy.sh \
 
 ```bash
 # mujoco：示教后端
-scripts/teacher_backend.sh --robot marvin --backend mujoco --task handover --seed 0 --run-id teacher-backend
+scripts/backend.sh --robot marvin --backend mujoco --task handover --role teacher --seed 0 --run-id teacher-backend
 
 # 宿主机（可选）：MuJoCo 实时可视化
 ./env.sh viewer --robot marvin --backend mujoco --task handover
 
 # runtime：试采
-scripts/record.sh --robot marvin --backend mujoco --task handover \
-  --purpose pilot --count 1 --max-consecutive-failures 1
+scripts/record.sh teacher --robot marvin --backend mujoco --task handover \
+  --purpose pilot --episodes 1 --max-failures 1
 
 # 宿主机项目根目录：并行补足 50 条正式数据
 ./record_parallel.sh --robot marvin --backend mujoco --task handover \
-  --purpose formal --target-total 50 --workers auto
+  --purpose formal --target-episodes 50 --workers auto
 
 # lerobot：正式转换与 full 训练
 scripts/convert.sh --robot marvin --backend mujoco --task handover
 scripts/train.sh --robot marvin --backend mujoco --task handover --mode full
 
 # 推理：lerobot 策略服务、mujoco 后端、runtime 交互闭环
-scripts/server_policy.sh --robot marvin --backend mujoco --task handover
-scripts/inference_backend.sh --robot marvin --backend mujoco --task handover --seed 5100
-scripts/client_interactive.sh --robot marvin --backend mujoco --task handover --seed 5100
+scripts/serve_policy.sh --robot marvin --backend mujoco --task handover
+scripts/backend.sh --robot marvin --backend mujoco --task handover --role policy --seed 5100
+scripts/run_policy.sh -i --robot marvin --backend mujoco --task handover --seed 5100
 
-# 本机项目根目录：并行批量推理
-./inference_parallel.sh --robot marvin --backend mujoco --task handover \
-  --count 10 --seed-start 5100 --workers auto
+# 本机项目根目录：并行批量评估
+./eval_parallel.sh --robot marvin --backend mujoco --task handover \
+  --episodes 10 --seed-start 5100 --workers auto
 ```
 
 方案详细说明见 [`shared/scenarios/marvin/mujoco/handover/README.md`](shared/scenarios/marvin/mujoco/handover/README.md)。

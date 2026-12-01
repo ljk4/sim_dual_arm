@@ -49,13 +49,13 @@ scripts/backend.sh --robot marvin --backend mujoco --task handover --role teache
   --seed 0 --run-id teacher-backend
 
 # runtime 容器：试采与查看状态
-scripts/record.sh --robot marvin --backend mujoco --task handover \
-  --purpose pilot --count 1 --max-consecutive-failures 1
+scripts/record.sh teacher --robot marvin --backend mujoco --task handover \
+  --purpose pilot --episodes 1 --max-failures 1
 scripts/record.sh status --robot marvin --backend mujoco --task handover
 
 # 宿主机项目根目录：并行补足 50 条正式数据
 ./record_parallel.sh --robot marvin --backend mujoco --task handover \
-  --purpose formal --target-total 50 --workers auto
+  --purpose formal --target-episodes 50 --workers auto
 ```
 
 正式采集达到 campaign 目标时，Runtime 将有序合格局写入 `output/marvin/mujoco/handover/datasets/raw/formal-select.json`。
@@ -70,20 +70,20 @@ scripts/train.sh --robot marvin --backend mujoco --task handover --mode full
 
 ```bash
 # lerobot 容器：从 models/ 选择最新模型，可用 --model 指定目录
-scripts/server_policy.sh --robot marvin --backend mujoco --task handover
+scripts/serve_policy.sh --robot marvin --backend mujoco --task handover
 
 # mujoco 容器：推理后端（不使用 Teacher）
 scripts/backend.sh --robot marvin --backend mujoco --task handover --role policy \
   --seed 5100 --run-id policy-backend
 
 # runtime 容器：交互式一局或非交互式单局
-scripts/client_interactive.sh --robot marvin --backend mujoco --task handover --seed 5100
-scripts/client_policy.sh --robot marvin --backend mujoco --task handover \
-  --reset-seed 5100 --run-id policy-run
+scripts/run_policy.sh -i --robot marvin --backend mujoco --task handover --seed 5100
+scripts/run_policy.sh --robot marvin --backend mujoco --task handover \
+  --seed 5100 --run-id policy-run
 
-# 宿主机根目录：批量推理
-./inference_parallel.sh --robot marvin --backend mujoco --task handover \
-  --count 10 --seed-start 5100
+# 宿主机根目录：批量评估
+./eval_parallel.sh --robot marvin --backend mujoco --task handover \
+  --episodes 10 --seed-start 5100
 ```
 
 目录导航：[公共层与方案绑定](../../../../README.md) · [根 README](../../../../../README.md)

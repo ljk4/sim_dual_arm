@@ -49,32 +49,32 @@ def simulation_path(path: Path, project: Path, backend_impl: str | None = None) 
 
 
 def backend_config_for_simulation(
-    backend_template: Path, project: Path, backend_impl: str | None = None
+    backend_config: Path, project: Path, backend_impl: str | None = None
 ) -> str:
-    """Return the simulation container path for the read-only backend template."""
+    """Return the simulation container path for the read-only backend recipe."""
     try:
-        return simulation_path(backend_template, project, backend_impl)
+        return simulation_path(backend_config, project, backend_impl)
     except CampaignError:
-        if backend_template.is_relative_to(project):
-            return str(backend_template)
+        if backend_config.is_relative_to(project):
+            return str(backend_config)
         raise
 
 
 def validate_backend_references(
     backend_document: dict,
-    backend_template: Path,
+    backend_config: Path,
     project: Path,
     backend_impl: str | None = None,
 ) -> dict[str, str]:
-    """Validate that all robot.* references inside backend_template map into simulation."""
+    """Validate that all robot.* references inside backend_config map into simulation."""
     robot = backend_document.get("robot")
     if not isinstance(robot, dict):
-        raise CampaignError(f"backend template has no robot mapping: {backend_template}")
+        raise CampaignError(f"backend config has no robot mapping: {backend_config}")
     resolved: dict[str, str] = {}
     for name in SIMULATION_REFERENCE_FIELDS:
         value = robot.get(name)
         if value:
-            source = (backend_template.parent / str(value)).resolve()
+            source = (backend_config.parent / str(value)).resolve()
             resolved[name] = simulation_path(source, project, backend_impl)
     return resolved
 
@@ -90,8 +90,8 @@ def validate_worker_bounds(
 
 def recipe_records(
     names: tuple[str, str],
-    runtime_template: Path,
-    backend_template: Path,
+    runtime_config: Path,
+    backend_config: Path,
     selection: dict[str, Any] | None,
 ) -> dict[str, Any]:
     runtime_field, sim_field = names
@@ -104,14 +104,14 @@ def recipe_records(
         runtime_field: {
             "field": f"direct.{runtime_field}",
             "declared": None,
-            "path": str(runtime_template),
-            "sha256": sha256_file(runtime_template),
+            "path": str(runtime_config),
+            "sha256": sha256_file(runtime_config),
         },
         sim_field: {
             "field": f"direct.{sim_field}",
             "declared": None,
-            "path": str(backend_template),
-            "sha256": sha256_file(backend_template),
+            "path": str(backend_config),
+            "sha256": sha256_file(backend_config),
         },
     }
 
@@ -194,35 +194,40 @@ def write_worker_manifest(
 
 
 def parse_worker_prep_args(
-    description: str, *, default_speed: float | None
+    description: str,
+    *,
+    default_speed: float | None,
+    with_source: bool = False,
 ) -> tuple[argparse.ArgumentParser, argparse.Namespace]:
     parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--directory", type=Path, required=True)
     parser.add_argument("--workers", type=int, required=True)
     parser.add_argument("--domain-base", type=int, required=True)
     parser.add_argument("--realtime-speed", type=float, default=default_speed)
+    if with_source:
+        parser.add_argument("--source", choices=("teacher", "policy"), default="teacher")
     parser.add_argument("--robot")
     parser.add_argument("--backend")
     parser.add_argument("--task")
     parser.add_argument("--shared-root", type=Path)
     parser.add_argument("--binding-sha256")
     parser.add_argument("--runtime-config", type=Path)
-    parser.add_argument("--backend-template", type=Path)
+    parser.add_argument("--backend-config", type=Path)
     args = parser.parse_args()
     if any(value is not None for value in (args.robot, args.backend, args.task)):
         if not (args.robot and args.backend and args.task):
             parser.error("--robot, --backend, and --task must be passed together")
-        if args.runtime_config is not None or args.backend_template is not None:
+        if args.runtime_config is not None or args.backend_config is not None:
             parser.error(
-                "--robot/--backend/--task cannot be combined with --runtime-config or --backend-template"
+                "--robot/--backend/--task cannot be combined with --runtime-config or --backend-config"
             )
     else:
         if args.shared_root is not None:
             parser.error("--shared-root requires --robot/--backend/--task")
         if args.binding_sha256 is not None:
             parser.error("--binding-sha256 requires --robot/--backend/--task")
-        if args.runtime_config is None or args.backend_template is None:
-            parser.error("direct mode requires --runtime-config and --backend-template")
+        if args.runtime_config is None or args.backend_config is None:
+            parser.error("direct mode requires --runtime-config and --backend-config")
     return parser, args
 
 

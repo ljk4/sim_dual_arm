@@ -464,6 +464,23 @@ def _quality(
     )
 
 
+def policy_quality(rows: list[dict[str, Any]], summary: dict[str, Any]) -> dict[str, Any]:
+    """Check capture/reference integrity for policy rollouts without Teacher phases."""
+    failures: list[str] = []
+    if not rows:
+        failures.append("no executed policy labels")
+    rejected = summary.get("rejected") if isinstance(summary.get("rejected"), dict) else {}
+    if rejected.get("missing_reference") or rejected.get("non_uniform_observation_period"):
+        failures.append("missing policy reference or non-uniform capture samples")
+    return {
+        "qualified": not failures,
+        "failure_reasons": failures,
+        "quality_source": "policy_capture_and_reference",
+        "visibility_qualified": None,
+        "visibility_source": "policy_rollout",
+    }
+
+
 def _trajectory_flags(
     rows: list[dict[str, Any]],
     camera_names: tuple[str, ...],
@@ -541,9 +558,10 @@ def main(argv: list[str] | None = None) -> int:
         "--campaign-config",
         type=Path,
         default=None,
-        help="campaign recipe used for quality rules (conflicts with --robot/--task)",
+        help="campaign recipe used for quality rules (conflicts with --robot/--backend/--task)",
     )
     parser.add_argument("--robot")
+    parser.add_argument("--backend")
     parser.add_argument("--task")
     parser.add_argument("--shared-root", type=Path)
     parser.add_argument("--runtime-log", type=Path, action="append", default=[])
@@ -557,28 +575,34 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     from dual_arm_runtime.offline.collection.scenario_selection import campaign_config_path
 
-    if args.robot is not None and args.campaign_config is not None:
+    has_scenario = any(value is not None for value in (args.robot, args.backend, args.task))
+    if has_scenario and args.campaign_config is not None:
         print(
-            json.dumps({"error": "--robot/--task cannot be combined with --campaign-config"}),
+            json.dumps(
+                {"error": "--robot/--backend/--task cannot be combined with --campaign-config"}
+            ),
             file=sys.stderr,
         )
         return 2
-    if args.robot is None and args.campaign_config is None:
+    if not has_scenario and args.campaign_config is None:
         print(
-            json.dumps({"error": "one of --robot/--task or --campaign-config is required"}),
+            json.dumps(
+                {"error": "one of --robot/--backend/--task or --campaign-config is required"}
+            ),
             file=sys.stderr,
         )
         return 2
-    if args.robot is not None and args.task is None:
-        print(json.dumps({"error": "--robot requires --task"}), file=sys.stderr)
-        return 2
-    if args.task is not None and args.robot is None:
-        print(json.dumps({"error": "--task requires --robot"}), file=sys.stderr)
+    if has_scenario and not (args.robot and args.backend and args.task):
+        print(
+            json.dumps({"error": "--robot, --backend, and --task must be passed together"}),
+            file=sys.stderr,
+        )
         return 2
     try:
         args.campaign_config = campaign_config_path(
             campaign_config=args.campaign_config,
             robot=args.robot,
+            backend=args.backend,
             task=args.task,
             shared_root=args.shared_root,
             project_root=_PROJECT,
@@ -599,7 +623,8 @@ def main(argv: list[str] | None = None) -> int:
     manifest, configuration, profile, recipe, root, context = _load_episode(episode)
     metadata = _read_metadata(episode / "recording", root)
     camera_names = metadata["camera_names"]
-    teleop = recipe.get("action_source") == "teleop_gamepad"
+    action_source = str(recipe.get("action_source", ""))
+    teleop = action_source == "teleop_gamepad"
     if teleop:
         from dual_arm_runtime.teleop.export import add_ee_pose_columns, build_teleop_labels
 
@@ -635,6 +660,8 @@ def main(argv: list[str] | None = None) -> int:
         from dual_arm_runtime.teleop.export import teleop_quality
 
         quality = teleop_quality(rows, summary)
+    elif action_source == "policy":
+        quality = policy_quality(rows, summary)
     else:
         quality = _quality(args, episode, context, summary, times, recipe, campaign)
     _trajectory_flags(rows, camera_names, quality)

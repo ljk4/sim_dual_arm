@@ -18,13 +18,13 @@ def main(argv: list[str] | None = None) -> int:
         default=Path(__file__).with_name("fake_policy.yaml"),
     )
     parser.add_argument(
-        "--log-directory", type=Path, default=Path("output/_direct/logs/policy-service")
+        "--output-dir", type=Path, default=Path("output/_direct/logs/policy-service")
     )
     parser.add_argument("--run-id")
     args = parser.parse_args(argv)
     config, settings = load_fake_config(args.config)
     provider = FakeProvider(config, settings)
-    return serve_forever(config, provider, log_directory=args.log_directory, run_id=args.run_id)
+    return serve_forever(config, provider, log_directory=args.output_dir, run_id=args.run_id)
 
 
 if __name__ == "__main__":

@@ -30,7 +30,8 @@ echo "f37072fd47e89c5e827621c5baffa7500819f7896bbacec160b1a16c560e07ec  third_pa
 使用 Docker 运行学习端时，`third_party/` 会只读挂载为 `/third_party/`。构建并进入容器后可确认源码与权重已就绪：
 
 ```bash
-./env.sh build learning && ./env.sh enter learning
+./env.sh build lerobot
+./env.sh lerobot
 ```
 
 容器内执行（第一条应打印 `/third_party/src/lerobot-act-v0.6.1/src/lerobot/__init__.py`）：
@@ -45,6 +46,6 @@ test -r /third_party/weights/resnet18-f37072fd.pth
 
 ## 其他外部资产位置
 
-- **Marvin 仿真模型**：维护于 [`simulation/mujoco/assets/marvin/`](../simulation/mujoco/assets/marvin/README.md)，随仿真目录只读挂载至容器 `/app/assets/`。
+- **Marvin 机器人本体资产**：维护于 [`shared/robots/marvin/`](../shared/robots/marvin/README.md)，随 `shared/` 只读挂载至各容器 `/shared/robots/marvin/`。
 
 目录导航：[上级目录](../README.md)

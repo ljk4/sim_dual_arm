@@ -28,13 +28,17 @@ from dual_arm_runtime.offline.collection.campaign_ledger import (
 from dual_arm_runtime.offline.collection.campaign_ledger import (
     load as load_campaign,
 )
-from dual_arm_runtime.offline.collection.collect_attempt import sdk_check_command
+from dual_arm_runtime.offline.collection.collect_attempt import (
+    policy_sdk_check_command,
+    sdk_check_command,
+)
 from dual_arm_runtime.offline.collection.scenario_selection import (
     _check_runtime_references,
     _check_teacher_templates,
     _load_yaml,
     direct_selection,
     select_collection,
+    select_policy_collection,
 )
 
 ROOT = Path(os.environ.get("PROJECT_ROOT") or Path(__file__).resolve().parents[7])
@@ -47,6 +51,7 @@ def _sdk_check(
     backend: str | None = None,
     task: str | None = None,
     shared_root: Path | None = None,
+    source: str = "teacher",
 ) -> tuple[int, str]:
     result = subprocess.run(
         sdk_check_command(
@@ -60,7 +65,15 @@ def _sdk_check(
         capture_output=True,
         text=True,
     )
-    return result.returncode, (result.stdout + result.stderr).strip()
+    if result.returncode or source != "policy":
+        return result.returncode, (result.stdout + result.stderr).strip()
+    policy_result = subprocess.run(
+        policy_sdk_check_command(project_root, shared_root=shared_root),
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    return policy_result.returncode, (policy_result.stdout + policy_result.stderr).strip()
 
 
 def _campaign_status(project_root: Path, config: dict[str, Any]) -> dict[str, Any]:
@@ -72,52 +85,92 @@ def _campaign_status(project_root: Path, config: dict[str, Any]) -> dict[str, An
 
 def build_plan(args: argparse.Namespace) -> dict[str, Any]:
     project_root = Path(args.project_root).resolve()
+    source = getattr(args, "source", "teacher")
     if any(value is not None for value in (args.robot, args.backend, args.task)):
         if not (args.robot and args.backend and args.task):
             raise CampaignError("--robot, --backend, and --task must be passed together")
-        if args.config is not None or args.runtime_config is not None:
+        if args.campaign_config is not None or args.runtime_config is not None:
             raise CampaignError(
-                "--robot/--backend/--task cannot be combined with --config/--runtime-config"
+                "--robot/--backend/--task cannot be combined with --campaign-config/--runtime-config"
             )
-        if args.backend_template is not None:
+        if args.backend_config is not None:
             raise CampaignError(
-                "--robot/--backend/--task cannot be combined with --backend-template"
+                "--robot/--backend/--task cannot be combined with --backend-config"
             )
-        selection = select_collection(
-            robot=args.robot,
-            backend=args.backend,
-            task=args.task,
-            shared_root=args.shared_root,
-            project_root=project_root,
-            binding_sha256=args.binding_sha256,
-            require_parallel=args.parallel,
-        )
-        campaign_path = Path(selection["recipes"]["campaign"]["path"])
-        runtime_path = Path(selection["recipes"]["runtime_teacher"]["path"])
-        backend_path = Path(selection["recipes"]["simulation_teacher"]["path"])
+        if source == "policy":
+            selection = select_policy_collection(
+                robot=args.robot,
+                backend=args.backend,
+                task=args.task,
+                shared_root=args.shared_root,
+                project_root=project_root,
+                binding_sha256=args.binding_sha256,
+                require_parallel=args.parallel,
+            )
+            campaign_path = Path(selection["recipes"]["campaign"]["path"])
+            runtime_path = Path(selection["recipes"]["runtime_policy"]["path"])
+            backend_path = (
+                Path(selection["recipes"]["simulation_policy"]["path"])
+                if "simulation_policy" in selection["recipes"]
+                else None
+            )
+        else:
+            selection = select_collection(
+                robot=args.robot,
+                backend=args.backend,
+                task=args.task,
+                shared_root=args.shared_root,
+                project_root=project_root,
+                binding_sha256=args.binding_sha256,
+                require_parallel=args.parallel,
+            )
+            campaign_path = Path(selection["recipes"]["campaign"]["path"])
+            runtime_path = Path(selection["recipes"]["runtime_teacher"]["path"])
+            backend_path = Path(selection["recipes"]["simulation_teacher"]["path"])
     elif args.shared_root is not None:
         raise CampaignError("--shared-root requires --robot/--backend/--task")
     else:
-        if args.config is None or args.runtime_config is None:
-            raise CampaignError("direct preflight requires --config and --runtime-config")
-        if args.parallel and args.backend_template is None:
-            raise CampaignError("parallel preflight requires --backend-template")
+        if args.campaign_config is None or args.runtime_config is None:
+            raise CampaignError(
+                "direct preflight requires --campaign-config and --runtime-config"
+            )
+        if args.parallel and args.backend_config is None:
+            raise CampaignError("parallel preflight requires --backend-config")
         selection = direct_selection(
-            campaign=args.config,
-            runtime_teacher=args.runtime_config,
-            simulation_teacher=args.backend_template,
+            campaign=args.campaign_config,
+            runtime_config=args.runtime_config,
+            backend_config=args.backend_config,
             project_root=project_root,
+            source=source,
         )
+        runtime_field = "runtime_policy" if source == "policy" else "runtime_teacher"
+        backend_field = "simulation_policy" if source == "policy" else "simulation_teacher"
         campaign_path = Path(selection["recipes"]["campaign"]["path"])
-        runtime_path = Path(selection["recipes"]["runtime_teacher"]["path"])
+        runtime_path = Path(selection["recipes"][runtime_field]["path"])
         backend_path = (
-            Path(selection["recipes"]["simulation_teacher"]["path"])
-            if "simulation_teacher" in selection["recipes"]
+            Path(selection["recipes"][backend_field]["path"])
+            if backend_field in selection["recipes"]
             else None
         )
-        runtime_document = _load_yaml(runtime_path, "runtime teacher recipe")
+        runtime_document = _load_yaml(runtime_path, f"runtime {source} recipe")
         _check_runtime_references(runtime_path, runtime_document)
-        if backend_path is not None:
+        if source == "policy":
+            if runtime_document.get("action_source") != "policy":
+                raise CampaignError(
+                    f"runtime policy recipe must declare action_source: policy ({runtime_path})"
+                )
+            if backend_path is not None:
+                backend_document = _load_yaml(backend_path, "simulation policy recipe")
+                robot_section = backend_document.get("robot")
+                if not isinstance(robot_section, dict):
+                    raise CampaignError(
+                        f"simulation policy recipe has no robot object: {backend_path}"
+                    )
+                if "task_mode" in robot_section and robot_section.get("task_mode") != "inference":
+                    raise CampaignError(
+                        f"simulation policy recipe must declare robot.task_mode: inference ({backend_path})"
+                    )
+        elif backend_path is not None:
             backend_document = _load_yaml(backend_path, "simulation teacher recipe")
             _check_teacher_templates(
                 runtime_path,
@@ -128,17 +181,23 @@ def build_plan(args: argparse.Namespace) -> dict[str, Any]:
             )
 
     config = load_campaign(campaign_path)
+    if source == "policy":
+        config = {
+            **config,
+            "paths": {**dict(config.get("paths") or {}), "required_paths": []},
+        }
     paths = config["paths"]
     attempts_root = (project_path(str(paths["attempts_root"]), project_root)).resolve()
     check_environment(project_root, config, attempts_root)
     status = _campaign_status(project_root, config)
-    if args.target_total is not None and args.target_total < 1:
-        raise CampaignError("--target-total must be positive")
+    if args.target_episodes is not None and args.target_episodes < 1:
+        raise CampaignError("--target-episodes must be positive")
     plan: dict[str, Any] = {
+        "source": source,
         "selection": selection,
         "campaign_config": str(campaign_path),
         "runtime_config": str(runtime_path),
-        "simulation_template": None if backend_path is None else str(backend_path),
+        "backend_config": None if backend_path is None else str(backend_path),
         "campaign_status": status,
         "stop_grace_s": float(config.get("launch", {}).get("stop_grace_s", 10.0)),
         "sdk": {"checked": not args.skip_sdk_check, "ok": None},
@@ -150,10 +209,11 @@ def build_plan(args: argparse.Namespace) -> dict[str, Any]:
             backend=args.backend,
             task=args.task,
             shared_root=args.shared_root,
+            source=source,
         )
         plan["sdk"] = {"checked": True, "ok": code == 0, "output": output}
         if code:
-            raise CampaignError(f"ROS SDK check failed ({code}): {output}")
+            raise CampaignError(f"SDK check failed ({code}): {output}")
     return plan
 
 
@@ -161,16 +221,17 @@ def parser() -> argparse.ArgumentParser:
     result = argparse.ArgumentParser(description=__doc__)
     result.add_argument("--project-root", type=Path, default=ROOT)
     result.add_argument("--shared-root", type=Path)
+    result.add_argument("--source", choices=("teacher", "policy"), default="teacher")
     result.add_argument("--robot")
     result.add_argument("--backend")
     result.add_argument("--task")
     result.add_argument("--binding-sha256")
-    result.add_argument("--config", type=Path)
+    result.add_argument("--campaign-config", type=Path)
     result.add_argument("--runtime-config", type=Path)
-    result.add_argument("--backend-template", type=Path)
+    result.add_argument("--backend-config", type=Path)
     result.add_argument("--parallel", action="store_true")
     result.add_argument("--purpose", choices=("formal", "pilot"), default="formal")
-    result.add_argument("--target-total", type=int)
+    result.add_argument("--target-episodes", type=int)
     result.add_argument("--skip-sdk-check", action="store_true", help=argparse.SUPPRESS)
     return result
 

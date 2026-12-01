@@ -189,11 +189,11 @@ def test_inference_pool_tty_progress_stays_on_single_line(tmp_path, monkeypatch,
             "recordings": tmp_path / "recordings",
             "runs_root": tmp_path / "runs",
             "console_root": tmp_path / "console",
-            "count": 10,
+            "episodes": 10,
             "seed_start": 100,
             "batch_id": "batch-1",
             "policy_endpoint": None,
-            "max_consecutive_failures": 3,
+            "max_failures": 3,
         },
     )()
     pool = InferencePool(args, [{"id": "worker-01", "domain_id": 100}], GENERIC_CLASSIFICATION)

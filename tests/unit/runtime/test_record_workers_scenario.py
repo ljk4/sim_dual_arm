@@ -200,6 +200,9 @@ def test_record_worker_mode_passes_scenario_selection_to_pool(tmp_path, monkeypa
         [
             "--project-root",
             str(tree.repo),
+            "teacher",
+            "--purpose",
+            "formal",
             "--robot",
             ROBOT,
             "--backend",
@@ -213,7 +216,7 @@ def test_record_worker_mode_passes_scenario_selection_to_pool(tmp_path, monkeypa
         ]
     )
     assert code == 0
-    assert captured["args"]["config"] == str(tree.campaign_recipe.resolve())
+    assert captured["args"]["campaign_config"] == str(tree.campaign_recipe.resolve())
     assert captured["args"]["runtime_config"] == str(tree.runtime_recipe.resolve())
     assert captured["args"]["selection"]["binding"]["sha256"] == sha(tree.scenario.binding_path)
     assert captured["config"]["paths"]["ledger"] == (
@@ -280,6 +283,9 @@ export.mkdir()
         [
             "--project-root",
             str(tree.repo),
+            "teacher",
+            "--purpose",
+            "formal",
             "--robot",
             ROBOT,
             "--backend",
@@ -290,7 +296,7 @@ export.mkdir()
             str(tree.shared),
             "--worker-manifest",
             str(manifest),
-            "--count",
+            "--episodes",
             "2",
         ]
     )
@@ -323,3 +329,52 @@ export.mkdir()
     summary = json.loads((manifest.parent / "summary.json").read_text())
     assert summary["qualified"] == summary["attempted"] == 2
     assert summary["selection"]["binding"]["sha256"] == sha(tree.scenario.binding_path)
+
+
+def test_prepare_workers_policy_source_sets_inference_overrides(tmp_path):
+    from dual_arm_runtime.offline.collection.scenario_selection import select_policy_collection
+
+    tree = build_collection_tree(tmp_path)
+    runtime_policy = tree.scenario.root / "configs/runtime_policy.yaml"
+    runtime_policy_doc = yaml.safe_load(tree.runtime_recipe.read_text(encoding="utf-8"))
+    runtime_policy_doc["action_source"] = "policy"
+    runtime_policy_doc.pop("teacher_api", None)
+    runtime_policy.write_text(yaml.safe_dump(runtime_policy_doc, sort_keys=False), encoding="utf-8")
+
+    sim_policy = tree.scenario.root / "configs/simulation_policy.yaml"
+    sim_policy_doc = yaml.safe_load(tree.backend_recipe.read_text(encoding="utf-8"))
+    sim_policy_doc["robot"]["task_mode"] = "inference"
+    sim_policy_doc["robot"]["render_quality"]["enabled"] = False
+    sim_policy.write_text(yaml.safe_dump(sim_policy_doc, sort_keys=False), encoding="utf-8")
+
+    tree.scenario.document["recipes"]["runtime_policy"] = "configs/runtime_policy.yaml"
+    tree.scenario.document["recipes"]["simulation_policy"] = "configs/simulation_policy.yaml"
+    tree.scenario.write()
+
+    selection = select_policy_collection(
+        robot=ROBOT,
+        backend=BACKEND,
+        task=TASK,
+        shared_root=tree.shared,
+        project_root=tree.repo,
+        require_parallel=True,
+    )
+    manifest = prepare_workers(
+        tree.repo,
+        tree.repo / "output/policy-pool",
+        2,
+        175,
+        Path(selection["recipes"]["runtime_policy"]["path"]),
+        Path(selection["recipes"]["simulation_policy"]["path"]),
+        1.0,
+        selection,
+        source="policy",
+    )
+    document = json.loads(manifest.read_text())
+    assert len(document["workers"]) == 2
+    for worker in document["workers"]:
+        assert worker["source"] == "policy"
+        assert "teacher_api" not in worker
+        assert worker["overrides"]["action_source"] == "policy"
+        assert worker["overrides"]["task_mode"] == "inference"
+        assert worker["overrides"]["render_quality_enabled"] is False

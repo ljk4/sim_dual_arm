@@ -62,16 +62,16 @@ scripts/backend.sh --robot <robot> --backend <backend> --task <task> --role poli
 
 # runtime 容器（工作目录 /app）；一次构建覆盖全部接口包与 Policy SDK（写入 output/build/）
 scripts/build_sdk.sh
-scripts/record.sh --robot <robot> --backend <backend> --task <task> \
-  --purpose pilot --count 1 --max-consecutive-failures 1
-scripts/client_interactive.sh --robot <robot> --backend <backend> --task <task> --seed 0
-scripts/client_policy.sh --robot <robot> --backend <backend> --task <task> \
-  --reset-seed 0 --run-id policy-run
+scripts/record.sh teacher --robot <robot> --backend <backend> --task <task> \
+  --purpose pilot --episodes 1 --max-failures 1
+scripts/run_policy.sh -i --robot <robot> --backend <backend> --task <task> --seed 0
+scripts/run_policy.sh --robot <robot> --backend <backend> --task <task> \
+  --seed 0 --run-id policy-run
 
 # lerobot 容器（工作目录 /app）
 scripts/convert.sh --robot <robot> --backend <backend> --task <task>
 scripts/train.sh --robot <robot> --backend <backend> --task <task> --mode smoke
-scripts/server_policy.sh --robot <robot> --backend <backend> --task <task> \
+scripts/serve_policy.sh --robot <robot> --backend <backend> --task <task> \
   --model /data/<robot>/<backend>/<task>/models/<act_timestamp>
 ```
 

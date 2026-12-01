@@ -75,8 +75,6 @@ def _destroy_ros_resources(
 
 def _parse_arguments(argv: list[str] | None = None) -> tuple[argparse.Namespace, list[str]]:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
-    ros_split = raw_argv.index("--ros-args") if "--ros-args" in raw_argv else len(raw_argv)
-    interactive = "--confirm" in raw_argv[:ros_split]
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--project-root", type=Path, default=Path("/app"))
@@ -94,32 +92,30 @@ def _parse_arguments(argv: list[str] | None = None) -> tuple[argparse.Namespace,
     parser.add_argument(
         "--policy-endpoint", metavar="HOST:PORT", help="Policy Service gRPC address"
     )
-    parser.add_argument("--output", "--output-root", dest="output", type=Path, default=None)
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=None,
+        help="recording output root directory",
+    )
     parser.add_argument(
         "--episode-dir",
         type=Path,
         default=None,
-        help="exact final directory for the recorded episode (default: <output>/<episode-id>)",
+        help="exact final directory for the recorded episode (default: <output-dir>/<episode-id>)",
     )
-    if not interactive:
-        parser.add_argument("--run-id", default=None)
-        parser.add_argument("--episode-id", default=os.environ.get("RUNTIME_EPISODE_ID", ""))
+    parser.add_argument("--run-id", default=None)
+    parser.add_argument("--episode-id", default=os.environ.get("RUNTIME_EPISODE_ID", ""))
     parser.add_argument("--runs-output", type=Path, default=None)
     parser.add_argument("--once", action="store_true")
     parser.add_argument(
-        "--confirm",
+        "-i",
+        "--interactive",
         action="store_true",
-        help="prompt for interactive confirmation before resetting and starting",
+        help="prompt for confirmation before resetting/starting and hold IDLE until Ctrl-C",
     )
     parser.add_argument(
-        "--hold-after-episode",
-        action="store_true",
-        help="with --once, keep the runtime alive after the episode until SIGINT/SIGTERM",
-    )
-    parser.add_argument(
-        "--reset-seed",
         "--seed",
-        dest="reset_seed",
         type=int,
         default=None,
         help="scene/reset seed for this runtime process (default: random)",
@@ -131,9 +127,6 @@ def _parse_arguments(argv: list[str] | None = None) -> tuple[argparse.Namespace,
         help="bounded seconds to wait for episode cleanup after a signal",
     )
     args, ros_args = parser.parse_known_args(raw_argv)
-    if interactive:
-        args.run_id = None
-        args.episode_id = ""
     if ros_args and ros_args[0] != "--ros-args":
         parser.error(f"unrecognized arguments: {' '.join(ros_args)}")
     if args.robot is not None and (args.backend is None or args.task is None):
@@ -142,10 +135,10 @@ def _parse_arguments(argv: list[str] | None = None) -> tuple[argparse.Namespace,
         parser.error("--backend and --task require --robot")
     if args.robot_namespace is not None and args.robot is None:
         parser.error("--robot-namespace requires --robot/--backend/--task")
-    if args.hold_after_episode and not args.once:
-        parser.error("--hold-after-episode requires --once")
-    if args.reset_seed is not None and not 0 <= args.reset_seed <= 2**63 - 1:
-        parser.error("--reset-seed must be within [0, 2^63-1]")
+    if args.interactive and not args.once:
+        parser.error("--interactive requires --once")
+    if args.seed is not None and not 0 <= args.seed <= 2**63 - 1:
+        parser.error("--seed must be within [0, 2^63-1]")
     return args, ros_args
 
 
@@ -164,7 +157,7 @@ def _random_seed() -> int:
 
 def _load_configuration(args: argparse.Namespace):
     try:
-        fallback_seed = _random_seed() if args.reset_seed is None else None
+        fallback_seed = _random_seed() if args.seed is None else None
         if args.robot is not None:
             if args.config is not None:
                 raise ValueError("--robot/--backend/--task and --config are mutually exclusive")
@@ -175,7 +168,7 @@ def _load_configuration(args: argparse.Namespace):
                 role=args.role,
                 shared_root=args.shared_root,
                 project_root=args.project_root,
-                seed=args.reset_seed,
+                seed=args.seed,
             )
             if fallback_seed is not None and isinstance(resolved.document.get("reset"), dict):
                 resolved.document["reset"]["seed"] = fallback_seed
@@ -194,7 +187,7 @@ def _load_configuration(args: argparse.Namespace):
         return load_runtime_configuration(
             args.config,
             args.project_root,
-            seed=args.reset_seed,
+            seed=args.seed,
             default_seed=fallback_seed,
             policy_endpoint=args.policy_endpoint,
         )
@@ -300,7 +293,7 @@ class _RuntimeProcess:
             self.rclpy_initialized = True
             self.node = RuntimeNode(
                 self.configuration,
-                self.args.output,
+                self.args.output_dir,
                 auto_start=self.args.once and self.configuration.recipe.teleop is None,
                 log=self.logger,
                 run_id=self.run_id,
@@ -335,7 +328,7 @@ class _RuntimeProcess:
                     ),
                     "robot": self.args.robot,
                     "task": self.args.task,
-                    "output_path": str(self.args.output),
+                    "output_path": str(self.args.output_dir),
                     "runs_output": str(self.runs_output),
                     "run_directory": str(self.session.run_directory),
                     "shutdown_timeout_s": self.args.shutdown_timeout,
@@ -360,7 +353,7 @@ class _RuntimeProcess:
     def _episode_done(self) -> bool:
         node = self.node
         assert node is not None
-        if not self.args.hold_after_episode:
+        if not self.args.interactive:
             return True
         if not self.hold_announced:
             details = node.shutdown_details()
@@ -613,7 +606,7 @@ def _print_configuration_summary(
         if binding.get("path"):
             print(f"Binding: {binding['path']}", flush=True)
     recipe = configuration.recipe
-    stream = recipe.policy if recipe.action_source == "policy" else recipe.teacher
+    stream = recipe.policy or recipe.teacher or recipe.teleop
     print(f"配置: {configuration.configuration_source}", flush=True)
     print(
         f"动作来源: {recipe.action_source} | 命名空间: {recipe.robot_namespace} | "
@@ -621,7 +614,7 @@ def _print_configuration_summary(
         f"seed: {recipe.reset.seed}",
         flush=True,
     )
-    print(f"输出目录: {args.output}", flush=True)
+    print(f"输出目录: {args.output_dir}", flush=True)
     print(f"详细参数: {run_directory / 'resolved' / 'runtime.json'}", flush=True)
 
 
@@ -655,7 +648,7 @@ def _interactive_run_id_base(
         robot_part = _safe_id_part(args.robot)
         backend_part = _safe_id_part(args.backend)
         task_part = _safe_id_part(args.task)
-        head = f"client_interactive_{robot_part}_{backend_part}_{task_part}"[:80].rstrip("._-")
+        head = f"run_policy_{robot_part}_{backend_part}_{task_part}"[:80].rstrip("._-")
         return f"{head}_{stamp}"
     else:
         robot_part = _safe_id_part(configuration.profile.robot_id)
@@ -668,7 +661,7 @@ def _interactive_run_id_base(
             else ""
         )
         task_part = _safe_id_part(task_name or args.config.stem)
-    head = f"client_interactive_{robot_part}_{task_part}"[:80].rstrip("._-")
+    head = f"run_policy_{robot_part}_{task_part}"[:80].rstrip("._-")
     return f"{head}_{stamp}"
 
 
@@ -717,27 +710,33 @@ def main() -> None:
     args, ros_args = _parse_arguments()
     configuration = _load_configuration(args)
     try:
-        if args.output is None:
-            args.output = recordings_root(args.robot, args.backend, args.task)
+        if args.output_dir is None:
+            args.output_dir = recordings_root(args.robot, args.backend, args.task)
         runs_output = (
             args.runs_output
             if args.runs_output is not None
             else runs_root(args.robot, args.backend, args.task)
         )
-        if args.confirm:
-            run_id = validate_run_id(
-                _unique_run_id(
-                    args.output,
-                    runs_output,
-                    _interactive_run_id_base(args, configuration),
+        if args.interactive:
+            if args.run_id is None:
+                run_id = validate_run_id(
+                    _unique_run_id(
+                        args.output_dir,
+                        runs_output,
+                        _interactive_run_id_base(args, configuration),
+                    )
                 )
-            )
-            args.episode_id = run_id
+            else:
+                run_id = validate_run_id(args.run_id)
+            if args.episode_id:
+                validate_run_id(args.episode_id)
+            else:
+                args.episode_id = run_id
         else:
             if args.run_id is None:
                 prefix = args.role or "policy"
                 run_id = _unique_run_id(
-                    args.output, runs_output, f"{prefix}_{time.strftime('%Y%m%d_%H%M%S')}"
+                    args.output_dir, runs_output, f"{prefix}_{time.strftime('%Y%m%d_%H%M%S')}"
                 )
             else:
                 run_id = validate_run_id(args.run_id)
@@ -747,11 +746,11 @@ def main() -> None:
                 args.episode_id = run_id
     except ValueError as error:
         raise SystemExit(f"invalid run/episode id: {error}") from error
-    if args.confirm:
+    if args.interactive:
         _confirm_start(args, configuration, run_id)
     try:
         session = initialize_run(
-            configuration, run_id=run_id, runs_output=runs_output, output=args.output
+            configuration, run_id=run_id, runs_output=runs_output, output=args.output_dir
         )
     except Exception as error:
         _initialization_error(error)

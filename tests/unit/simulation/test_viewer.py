@@ -73,6 +73,7 @@ def test_resolve_scenario_viewer_falls_back_to_simulation_policy(
     assert resolved.selection["role"] == "policy"
 
     del document["recipes"]["simulation_policy"]
+    document["recipes"].pop("simulation_teleop", None)
     binding_path.write_text(yaml.safe_dump(document, sort_keys=False), encoding="utf-8")
     with pytest.raises(ScenarioError, match="declares no simulation recipe"):
         resolve_scenario_viewer(robot="marvin", backend="mujoco", task="stack")

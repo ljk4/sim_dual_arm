@@ -49,7 +49,7 @@ def test_convert_uses_selected_dataset_recipe(tmp_path, monkeypatch):
     assert captured["selection"]["recipe"]["path"] == str(tree.dataset_recipe.resolve())
     assert captured["selection"]["binding"]["sha256"] == _sha(tree.scenario.binding_path)
     assert captured["overrides"]["select"] == str(tmp_path / "select.json")
-    assert captured["overrides"]["output_root"] == str(tmp_path / "out")
+    assert captured["overrides"]["output_dir"] == str(tmp_path / "out")
     assert captured["overrides"]["synthetic"] is True
 
 
@@ -64,7 +64,7 @@ def test_convert_requires_explicit_config_or_robot_task(tmp_path, monkeypatch):
                 "convert",
                 "--select",
                 str(tmp_path / "select.json"),
-                "--output-root",
+                "--output-dir",
                 str(tmp_path / "out"),
             ]
         )
@@ -88,7 +88,7 @@ def test_convert_requires_explicit_config_or_robot_task(tmp_path, monkeypatch):
                 str(custom),
                 "--select",
                 str(tmp_path / "select.json"),
-                "--output-root",
+                "--output-dir",
                 str(tmp_path / "out2"),
             ]
         )
@@ -312,7 +312,7 @@ def test_scripts_forward_selection_without_implicit_defaults(tmp_path):
 
     arguments = _run_dispatcher(
         tmp_path,
-        "server_policy.sh",
+        "serve_policy.sh",
         "--robot",
         "synthetic_sim",
         "--backend",
@@ -382,7 +382,7 @@ def test_policy_service_uses_recipe_and_explicit_model(
             str(tree.shared),
             "--model",
             str(model),
-            "--log-directory",
+            "--output-dir",
             str(tmp_path / "logs"),
             "--run-id",
             "scenario-serve",
@@ -422,7 +422,7 @@ def test_policy_service_auto_picks_latest_model(
             "stack",
             "--shared-root",
             str(tree.shared),
-            "--log-directory",
+            "--output-dir",
             str(tmp_path / "logs"),
             "--run-id",
             "auto-model",
@@ -450,7 +450,7 @@ def test_policy_service_missing_model_fails_before_serving(tmp_path, monkeypatch
             "stack",
             "--shared-root",
             str(tree.shared),
-            "--log-directory",
+            "--output-dir",
             str(log_dir),
             "--run-id",
             "missing-model",

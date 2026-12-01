@@ -92,7 +92,7 @@ flowchart TD
 | `simulation/mujoco/src/robot_backend_sim/common/rl_env/` | 方案无关的纯 Python `Gymnasium` / `VectorEnv` 包装器，连接物理装配、可选 EGL 渲染与伺服步进。 |
 | `simulation/mujoco/src/robot_backend_sim/<robot>/<task>/reward.py` | 按任务对称组织的多阶段/稀疏奖励函数，直接消费同目录 `evaluator.py` 的 `TaskObservation` 与阶段门控事实。 |
 | `learning/rl/src/dual_arm_rl/` | 独立 RL 学习端：`algorithms/`（`TorchRL` PPO/SAC 与非对称网络）、`post_train/`（ACT 宏步残差）、`teacher_rollout/`（特权采数与扩展版 LeRobot 写出）、`adapters/`（`PolicyModelAdapter` 实现）。 |
-| `learning/rl/scripts/` 与 `learning/rl/docker/` | 单职责脚本（`train.sh`、`post_train.sh`、`collect_sim.sh`、`server_policy.sh`、`test.sh`）及本机容器环境（在 [`env.sh`](../../env.sh) 注册 `rl`）。 |
+| `learning/rl/scripts/` 与 `learning/rl/docker/` | 单职责脚本（`train.sh`、`post_train.sh`、`collect_sim.sh`、`serve_policy.sh`、`test.sh`）及本机容器环境（在 [`env.sh`](../../env.sh) 注册 `rl`）。 |
 | `docs/colab/` | 新增 `setup_colab_rl.sh`（`.venv` 集成 PyTorch、`TorchRL`、`mujoco`、`mink` 与 EGL 环境）及 `train_rl_colab.ipynb`。 |
 
 ---

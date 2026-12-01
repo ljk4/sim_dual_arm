@@ -1,9 +1,8 @@
-"""User-started teleop collection with the existing reservation and quality ledger."""
+"""Gamepad teleoperation driver invoked by the unified ``scripts/record.sh teleop`` CLI."""
 
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import shutil
 import signal
@@ -11,143 +10,110 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
-from robot_contracts.binding import load_binding
-from robot_contracts.project_paths import container_data_root, resolve_shared_root, scenario_root
+from robot_contracts.project_paths import project_path
 
 from dual_arm_runtime.offline.collection.campaign import (
     _finish_attempt,
     _reserve,
     write_formal_selection,
 )
+from dual_arm_runtime.offline.collection.campaign_execution import attempt_log_directory
 from dual_arm_runtime.offline.collection.campaign_ledger import Ledger
-from dual_arm_runtime.offline.collection.campaign_ledger import load as load_campaign
 from dual_arm_runtime.offline.progress import (
     ascii_bar,
     finish_progress_line,
     is_progress_tty,
     write_progress_line,
 )
-from dual_arm_runtime.runtime_config import (
-    load_runtime_configuration,
-    load_runtime_configuration_document,
-)
-from dual_arm_runtime.scenario_runtime import resolve_scenario_runtime
 from dual_arm_runtime.teleop.export import export_teleop_episode
 
 
-def _positive(value: str) -> int:
-    number = int(value)
-    if number <= 0:
-        raise argparse.ArgumentTypeError("must be positive")
-    return number
-
-
-def _collection_configuration(campaign_path: Path, root: Path) -> dict:
-    """Consume the campaign budget while keeping products under this selection."""
-    return {
-        "budget": load_campaign(campaign_path)["budget"],
-        "paths": {
-            "ledger": str(root / "logs/collection/attempts.jsonl"),
-            "formal_select": str(root / "datasets/raw/formal-select.json"),
-        },
-        "quality": {"sidecar": "export/quality.json"},
-    }
-
-
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--project-root", type=Path, default=Path("/app"))
-    selection = parser.add_mutually_exclusive_group(required=True)
-    selection.add_argument("--robot")
-    selection.add_argument("--config", type=Path)
-    parser.add_argument("--backend")
-    parser.add_argument("--task")
-    parser.add_argument("--shared-root", type=Path)
-    parser.add_argument(
-        "--campaign-config", type=Path, help="campaign budget recipe, required with --config"
-    )
-    parser.add_argument("--purpose", choices=("pilot", "formal"), required=True)
-    parser.add_argument("--count", type=_positive, default=1)
-    parser.add_argument("--max-consecutive-failures", type=_positive, default=3)
-    parser.add_argument("--device-name", default="")
-    parser.add_argument("--device-id", type=int, default=0)
-    parser.add_argument(
-        "--external-joy", action="store_true", help="use an already running /teleop/joy publisher"
-    )
-    parser.add_argument(
-        "--hud", action="store_true", help="serve the three cameras and teleop state on localhost"
-    )
-    parser.add_argument("--hud-port", type=int, default=8766)
-    args = parser.parse_args(argv)
-    if args.robot is not None and (args.backend is None or args.task is None):
-        parser.error("--robot, --backend and --task must be passed together")
-    if args.config is not None and (args.backend is not None or args.task is not None):
-        parser.error("--config conflicts with --backend/--task")
-    if args.config is not None and args.campaign_config is None:
-        parser.error("--config requires --campaign-config")
-    if args.robot is not None and args.campaign_config is not None:
-        parser.error("--campaign-config requires --config; scenario selection uses its binding")
-    root = scenario_root(container_data_root(), args.robot, args.backend, args.task)
-    if args.robot:
-        resolved = resolve_scenario_runtime(
-            robot=args.robot,
-            backend=args.backend,
-            task=args.task,
-            role="teleop",
-            shared_root=args.shared_root,
-            project_root=args.project_root,
-        )
-        binding = load_binding(
-            Path(resolved.selection["binding"]["path"]),
-            shared_root=resolve_shared_root(args.shared_root, args.project_root),
-        )
-        campaign = binding.references.get("recipes.campaign")
-        if campaign is None:
-            parser.error("selected binding declares no recipes.campaign budget")
-        campaign_path = campaign.path
-        configuration = load_runtime_configuration_document(
-            resolved.document,
-            source=resolved.source,
-            base_dir=resolved.base_dir,
-            project_root=args.project_root,
-            selection=resolved.selection,
-        )
-        runtime_args = [
-            "--robot",
-            args.robot,
-            "--backend",
-            args.backend,
-            "--task",
-            args.task,
-            "--role",
-            "teleop",
+def _spawn_teleop_helpers(
+    args: argparse.Namespace,
+    configuration: Any,
+    ledger_dir: Path,
+) -> list[subprocess.Popen]:
+    children: list[subprocess.Popen] = []
+    if not args.external_joy:
+        joy_log = ledger_dir / "joy.log"
+        joy_log.parent.mkdir(parents=True, exist_ok=True)
+        with joy_log.open("a", encoding="utf-8") as log:
+            command = [
+                "ros2",
+                "run",
+                "joy",
+                "game_controller_node",
+                "--ros-args",
+                "-r",
+                "joy:=" + configuration.recipe.teleop.joy_topic,
+                "-r",
+                "joy/set_feedback:=" + configuration.recipe.teleop.joy_topic + "/set_feedback",
+                "-p",
+                "autorepeat_rate:=50.0",
+                "-p",
+                "deadzone:=0.0",
+                "-p",
+                "coalesce_interval_ms:=1",
+            ]
+            command += (
+                ["-p", f"device_name:={args.device_name}"]
+                if args.device_name
+                else ["-p", f"device_id:={args.device_id}"]
+            )
+            children.append(
+                subprocess.Popen(
+                    command, stdout=log, stderr=subprocess.STDOUT, start_new_session=True
+                )
+            )
+    if args.hud:
+        command = [
+            sys.executable,
+            "-m",
+            "dual_arm_runtime.teleop.hud",
+            "--port",
+            str(args.hud_port),
+            "--namespace",
+            configuration.recipe.robot_namespace,
+            "--cameras",
+            *configuration.profile.camera_names,
         ]
-        if args.shared_root is not None:
-            runtime_args += ["--shared-root", str(args.shared_root)]
-    else:
-        configuration = load_runtime_configuration(args.config, args.project_root)
-        runtime_args = ["--config", str(args.config.resolve())]
-        campaign_path = args.campaign_config.resolve()
-    if configuration.recipe.teleop is None:
-        parser.error("selected recipe must use action_source: teleop_gamepad")
-    if not args.external_joy and not Path("/dev/input").is_dir():
-        parser.error(
-            "/dev/input is unavailable; connect the controller "
-            "and run ./env.sh up runtime on the host"
-        )
-    config = _collection_configuration(campaign_path, root)
-    root.mkdir(parents=True, exist_ok=True)
+        children.append(subprocess.Popen(command, start_new_session=True))
+        print(f"HUD: http://127.0.0.1:{args.hud_port}", flush=True)
+    return children
+
+
+def _stop_helpers(children: list[subprocess.Popen]) -> None:
+    for child in reversed(children):
+        if child.poll() is None:
+            os.killpg(child.pid, signal.SIGINT)
+            try:
+                child.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                os.killpg(child.pid, signal.SIGKILL)
+                child.wait()
+
+
+def run_teleop_collection(
+    args: argparse.Namespace,
+    config: dict[str, Any],
+    ledger: Ledger,
+    *,
+    configuration: Any,
+    runtime_args: list[str],
+) -> tuple[dict[str, Any], int]:
+    """Run user-started teleop episodes under the shared campaign ledger and lock."""
+    attempts_root = project_path(config["paths"]["attempts_root"], args.project_root).resolve()
+    attempts_root.mkdir(parents=True, exist_ok=True)
+    ledger_dir = ledger.path.parent
+    export_cfg = config.get("export") if isinstance(config.get("export"), dict) else {}
+    max_labels = int(export_cfg.get("max_labels", 4096))
+
     print(
-        f"Binding/recipe: {configuration.configuration_source}\n"
-        f"Teleop: {configuration.recipe.teleop.config}\n"
-        f"Campaign budget: {campaign_path}\nOutput: {root}\n"
-        "Effective: period=50ms, block=2, "
-        f"timeout={configuration.teleop_settings['input_timeout_s']}s, "
-        f"purpose={args.purpose}, count={args.count}, external_joy={args.external_joy}\n"
-        f"Budget: pilot_seed_first={config['budget']['pilot_seed_first']}, "
-        f"formal_seed_first={config['budget']['formal_seed_first']}, "
-        f"min_free_bytes={config['budget']['min_free_bytes']}",
+        f"Teleop 配置: {configuration.recipe.teleop.config} | "
+        f"period=50ms, block=2, timeout={configuration.teleop_settings['input_timeout_s']}s, "
+        f"external_joy={args.external_joy}",
         flush=True,
     )
     print(
@@ -155,70 +121,31 @@ def main(argv: list[str] | None = None) -> int:
         "View 丢弃；X+Y 锁存软停。",
         flush=True,
     )
-    ledger = Ledger(root / "logs/collection/attempts.jsonl", root / "logs/collection/.ledger.lock")
+
     children: list[subprocess.Popen] = []
     active: subprocess.Popen | None = None
-    previous = {}
+    previous: dict[int, Any] = {}
 
     def interrupt(signum: int, _frame: object) -> None:
+        del signum
         if active is not None and active.poll() is None:
             active.send_signal(signal.SIGINT)
         raise KeyboardInterrupt
 
+    qualified = attempted = failures = 0
+    stop_reason, exit_code = "target_reached", 0
+    formal_select_written: Path | None = None
     try:
         for signum in (signal.SIGINT, signal.SIGTERM):
             previous[signum] = signal.signal(signum, interrupt)
-        if not args.external_joy:
-            joy_log = root / "logs/collection/joy.log"
-            joy_log.parent.mkdir(parents=True, exist_ok=True)
-            with joy_log.open("a") as log:
-                command = [
-                    "ros2",
-                    "run",
-                    "joy",
-                    "game_controller_node",
-                    "--ros-args",
-                    "-r",
-                    "joy:=" + configuration.recipe.teleop.joy_topic,
-                    "-r",
-                    "joy/set_feedback:=" + configuration.recipe.teleop.joy_topic + "/set_feedback",
-                    "-p",
-                    "autorepeat_rate:=50.0",
-                    "-p",
-                    "deadzone:=0.0",
-                    "-p",
-                    "coalesce_interval_ms:=1",
-                ]
-                command += (
-                    ["-p", f"device_name:={args.device_name}"]
-                    if args.device_name
-                    else ["-p", f"device_id:={args.device_id}"]
-                )
-                children.append(
-                    subprocess.Popen(
-                        command, stdout=log, stderr=subprocess.STDOUT, start_new_session=True
-                    )
-                )
-        if args.hud:
-            command = [
-                sys.executable,
-                "-m",
-                "dual_arm_runtime.teleop.hud",
-                "--port",
-                str(args.hud_port),
-                "--namespace",
-                configuration.recipe.robot_namespace,
-                "--cameras",
-                *configuration.profile.camera_names,
-            ]
-            children.append(subprocess.Popen(command, start_new_session=True))
-            print(f"HUD: http://127.0.0.1:{args.hud_port}", flush=True)
-        qualified = failures = 0
-        while qualified < args.count and failures < args.max_consecutive_failures:
+        children = _spawn_teleop_helpers(args, configuration, ledger_dir)
+        while qualified < args.episodes and failures < args.max_failures:
             if any(child.poll() is not None for child in children):
                 raise RuntimeError("joy or HUD process exited; see logs/collection/joy.log")
-            if shutil.disk_usage(root).free < config["budget"]["min_free_bytes"]:
-                raise RuntimeError("insufficient free space for recording")
+            disk_probe = attempts_root if attempts_root.exists() else args.project_root
+            if shutil.disk_usage(disk_probe).free < int(config["budget"]["min_free_bytes"]):
+                stop_reason, exit_code = "campaign_stopped", 2
+                break
             reserve_args = argparse.Namespace(
                 purpose=args.purpose,
                 kind="rollout",
@@ -228,10 +155,11 @@ def main(argv: list[str] | None = None) -> int:
                 runtime_config=configuration.configuration_source,
             )
             run_id = f"teleop-{time.time_ns()}"
-            attempt = _reserve(ledger, config, reserve_args, root / "datasets/raw", run_id)
+            attempt = _reserve(ledger, config, reserve_args, attempts_root, run_id)
+            attempted += 1
             started = time.monotonic()
-            logs = root / "logs/collection/attempts" / attempt.directory.name
-            logs.mkdir(parents=True)
+            logs = attempt_log_directory(config, args.project_root, attempt)
+            logs.mkdir(parents=True, exist_ok=True)
             raw = attempt.directory / "raw"
             code, failure = 1, ""
             ledger.append(
@@ -250,7 +178,7 @@ def main(argv: list[str] | None = None) -> int:
                     str(args.project_root),
                     *runtime_args,
                     "--once",
-                    "--reset-seed",
+                    "--seed",
                     str(attempt.seed),
                     "--run-id",
                     run_id,
@@ -258,7 +186,7 @@ def main(argv: list[str] | None = None) -> int:
                     attempt.episode_id,
                     "--episode-dir",
                     str(raw),
-                    "--output",
+                    "--output-dir",
                     str(raw),
                     "--runs-output",
                     str(logs),
@@ -269,7 +197,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 code = active.wait()
                 if (raw / "manifest.json").is_file():
-                    export_teleop_episode(raw, attempt.directory / "export")
+                    export_teleop_episode(raw, attempt.directory / "export", max_labels=max_labels)
             except KeyboardInterrupt:
                 code, failure = 130, "interrupted"
                 if active is not None and active.poll() is None:
@@ -288,40 +216,52 @@ def main(argv: list[str] | None = None) -> int:
                 _event, result, _size = _finish_attempt(
                     ledger, attempt, config, code, time.monotonic() - started, failure
                 )
-            qualified += int(result["qualified"])
-            if args.purpose == "formal" and result["qualified"]:
-                write_formal_selection(
-                    args.project_root, config, ledger.records(), configuration.configuration_source
-                )
-            failures = 0 if result["qualified"] else failures + 1
+            if result["qualified"]:
+                qualified += 1
+                failures = 0
+                if args.purpose == "formal":
+                    formal_select_written = write_formal_selection(
+                        args.project_root,
+                        config,
+                        ledger.records(),
+                        configuration.configuration_source,
+                    )
+            else:
+                failures += 1
             tty = is_progress_tty()
             write_progress_line(
-                f"采集 [{ascii_bar(qualified, args.count)}] {qualified}/{args.count} "
-                f"qualified | 连续失败 {failures} | {failure or result['runtime_reason']}",
+                f"采集 [{ascii_bar(qualified, args.episodes)}] {qualified}/{args.episodes} "
+                f"qualified | 连续失败 {failures}/{args.max_failures} | "
+                f"{failure or result['runtime_reason']}",
                 tty=tty,
             )
             finish_progress_line(tty=tty)
             if code == 130:
-                return code
-        print(
-            json.dumps(
-                {"qualified": qualified, "requested": args.count, "ledger": str(ledger.path)}
-            ),
-            flush=True,
-        )
-        return 0 if qualified == args.count else 1
+                stop_reason, exit_code = "interrupted", 130
+                break
+        else:
+            if qualified >= args.episodes:
+                stop_reason, exit_code = "target_reached", 0
+            elif failures >= args.max_failures:
+                stop_reason, exit_code = "consecutive_failures", 1
+    except KeyboardInterrupt:
+        stop_reason, exit_code = "interrupted", 130
     finally:
-        for child in reversed(children):
-            if child.poll() is None:
-                os.killpg(child.pid, signal.SIGINT)
-                try:
-                    child.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    os.killpg(child.pid, signal.SIGKILL)
-                    child.wait()
+        _stop_helpers(children)
         for signum, handler in previous.items():
             signal.signal(signum, handler)
 
-
-if __name__ == "__main__":
-    raise SystemExit(main())
+    summary: dict[str, Any] = {
+        "event": "recording.finished",
+        "source": "teleop",
+        "mode": "teleop_gamepad",
+        "reason": stop_reason,
+        "requested": args.episodes,
+        "qualified": qualified,
+        "attempted": attempted,
+        "consecutive_failures": failures,
+        "max_failures": args.max_failures,
+    }
+    if formal_select_written is not None:
+        summary["formal_select"] = str(formal_select_written)
+    return summary, exit_code

@@ -7,9 +7,10 @@ from types import SimpleNamespace
 
 import pytest
 import yaml
+from dual_arm_runtime.offline.collection import record
 from dual_arm_runtime.offline.collection.campaign_ledger import CampaignError
 from dual_arm_runtime.scenario_runtime import resolve_scenario_runtime
-from dual_arm_runtime.teleop import record
+from dual_arm_runtime.teleop import record as teleop_record
 
 ROOT = Path(__file__).resolve().parents[3]
 
@@ -20,7 +21,7 @@ class _Reserved(Exception):
 
 def _capture_reservation(monkeypatch, tmp_path):
     observed = {}
-    reserve = record._reserve
+    reserve = teleop_record._reserve
 
     def capture(ledger, config, args, output, run_id):
         observed.update(config=config, output=output, ledger=ledger.path)
@@ -29,8 +30,9 @@ def _capture_reservation(monkeypatch, tmp_path):
 
     (tmp_path / "output").mkdir()
     monkeypatch.setenv("DATA_ROOT", str(tmp_path / "output"))
-    monkeypatch.setattr(record, "_reserve", capture)
-    monkeypatch.setattr(record.shutil, "disk_usage", lambda _path: SimpleNamespace(free=10**12))
+    monkeypatch.setattr(record, "check_ros_sdk", lambda *a, **k: 0)
+    monkeypatch.setattr(teleop_record, "_reserve", capture)
+    monkeypatch.setattr(teleop_record.shutil, "disk_usage", lambda _path: SimpleNamespace(free=10**12))
     return observed
 
 
@@ -48,6 +50,7 @@ def test_scenario_uses_its_campaign_budget_and_selected_backend_paths(
             [
                 "--project-root",
                 str(ROOT),
+                "teleop",
                 "--shared-root",
                 str(ROOT / "shared"),
                 "--robot",
@@ -66,19 +69,65 @@ def test_scenario_uses_its_campaign_budget_and_selected_backend_paths(
     assert budget["formal_seed_first"] == formal_seed
     assert budget["min_free_bytes"] == 5368709120
     assert observed["attempt"].seed == (pilot_seed if purpose == "pilot" else formal_seed)
+    assert observed["attempt"].mode == "teleop_gamepad"
     selected = tmp_path / "output" / "marvin" / backend / task
     assert observed["output"] == selected / "datasets/raw"
     assert observed["ledger"] == selected / "logs/collection/attempts.jsonl"
     assert (
-        Path(observed["config"]["paths"]["formal_select"])
-        == selected / "datasets/raw/formal-select.json"
+        Path(observed["config"]["paths"]["formal_select"]).name == "formal-select.json"
+        and observed["config"]["paths"]["formal_select"]
+        == f"output/marvin/{backend}/{task}/datasets/raw/formal-select.json"
     )
+
+
+def test_hardware_status_works_with_isolated_tianji_ledger(monkeypatch, tmp_path, capsys):
+    observed = _capture_reservation(monkeypatch, tmp_path)
+    with pytest.raises(_Reserved):
+        record.main(
+            [
+                "--project-root",
+                str(ROOT),
+                "teleop",
+                "--shared-root",
+                str(ROOT / "shared"),
+                "--robot",
+                "marvin",
+                "--backend",
+                "tianji",
+                "--task",
+                "stack",
+                "--purpose",
+                "pilot",
+                "--external-joy",
+            ]
+        )
+    assert observed["ledger"].is_file()
+    capsys.readouterr()
+    assert record.main(
+        [
+            "--project-root",
+            str(ROOT),
+            "status",
+            "--shared-root",
+            str(ROOT / "shared"),
+            "--robot",
+            "marvin",
+            "--backend",
+            "tianji",
+            "--task",
+            "stack",
+        ]
+    ) == 0
+    out = capsys.readouterr().out
+    assert "marvin/tianji/stack" in out
+    assert "teleop_gamepad 0/1" in out
 
 
 @pytest.mark.parametrize(
     "arguments,message",
     (
-        (["--config", "runtime.yaml"], "--config requires --campaign-config"),
+        (["--runtime-config", "runtime.yaml"], "--campaign-config is required"),
+        (["--campaign-config", "campaign.yaml"], "--runtime-config is required"),
         (
             [
                 "--robot",
@@ -90,13 +139,13 @@ def test_scenario_uses_its_campaign_budget_and_selected_backend_paths(
                 "--campaign-config",
                 "campaign.yaml",
             ],
-            "--campaign-config requires --config",
+            "cannot be combined",
         ),
     ),
 )
 def test_campaign_selection_errors_precede_runtime_loading(arguments, message, capsys):
     with pytest.raises(SystemExit) as error:
-        record.main([*arguments, "--purpose", "pilot", "--external-joy"])
+        record.main(["teleop", *arguments, "--purpose", "pilot", "--external-joy"])
     assert error.value.code == 2
     assert message in capsys.readouterr().err
 
@@ -133,7 +182,8 @@ def test_direct_config_consumes_only_the_explicit_campaign_budget(monkeypatch, t
             [
                 "--project-root",
                 str(ROOT),
-                "--config",
+                "teleop",
+                "--runtime-config",
                 str(runtime),
                 "--campaign-config",
                 str(campaign),
@@ -151,4 +201,6 @@ def test_direct_config_consumes_only_the_explicit_campaign_budget(monkeypatch, t
 
 def test_missing_campaign_budget_file_has_no_default_fallback(tmp_path):
     with pytest.raises(CampaignError, match="cannot read campaign config"):
-        record._collection_configuration(tmp_path / "missing.yaml", tmp_path / "output")
+        record._scenario_campaign_config(
+            tmp_path / "missing.yaml", robot=None, backend=None, task=None, source="teleop"
+        )

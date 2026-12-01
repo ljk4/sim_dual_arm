@@ -120,7 +120,7 @@ Agent 必须严格区分当前处于**开发阶段**还是**规范阶段**，严
 
 ### 3.1 容器入口 `env.sh`
 - 仓库根目录 [`env.sh`](env.sh) 是管理所有 Docker 环境的唯一宿主机入口，支持子命令：`<env>`、`up`、`build`、`exec`、`stop`、`rm`、`viewer`、`ps`。
-- **容器变更生效方式**：修改 Docker 挂载或环境变量配置后须执行 `./env.sh up <env>` 使配置生效；修改 Dockerfile 或依赖后须执行 `./env.sh build <env>` 显式重建镜像；在已运行的容器内执行脚本或测试使用 `./env.sh exec <env> [cmd...]`。
+- **容器使用与文档范式**：日常操作与全部用户文档统一遵循“宿主机执行 `./env.sh <env>` 进入容器 → 容器内（`/app`）直接运行 `scripts/...`”的范式，文档中不推荐使用 `./env.sh exec` 执行常规业务命令，但不禁用该能力（`tests/README.md` 的宿主机 `tar` 打包测试管道与非交互式自动化场景按需使用）。修改 Docker 挂载或环境变量配置后须执行 `./env.sh up <env>` 使配置生效；修改 Dockerfile 或依赖后须执行 `./env.sh build <env>` 显式重建镜像。
 - **新增容器环境时**：必须同步在 `env.sh` 的 `resolve_env` 与帮助信息中注册环境名、Compose 路径与服务名。
 - **单端启停边界**：所有端共享 Compose 项目名 `sim-dual-arm`。清理单端必须使用 `stop` + `rm`（或 `./env.sh stop <env>` / `./env.sh rm <env>`），**严禁对单端执行 `docker compose down --remove-orphans`**。
 
@@ -129,19 +129,19 @@ Agent 必须严格区分当前处于**开发阶段**还是**规范阶段**，严
 
 | 执行环境 | 只读挂载（禁止容器内写入） | 可写挂载 | 负责执行的脚本与入口 |
 | :--- | :--- | :--- | :--- |
-| **宿主机（仓库根目录）** | — | 全部工作区源码、`output/` | `./env.sh`、`./record_parallel.sh`、`./inference_parallel.sh`、`./env.sh viewer ...` |
-| **`mujoco` 容器** | `/app`（`simulation/mujoco/`）、`/shared`（`shared/`）、`/opt/ros-dev`（`output/build/ros-dev/`）、`/data/build`（`output/build/`） | `/data`（`output/`） | `scripts/teacher_backend.sh`、`scripts/inference_backend.sh`、`scripts/backend.sh`、`scripts/test.sh` |
-| **`runtime` 容器** | `/app`（`runtime/ros2/`）、`/shared`（`shared/`） | `/build`（`output/build/`）、`/data`（`output/`） | `scripts/build_sdk.sh`、`scripts/record.sh`、`scripts/client_interactive.sh`、`scripts/client_policy.sh`、`scripts/test.sh` |
-| **`lerobot` 容器** | `/app`（`learning/lerobot/`）、`/shared`（`shared/`）、`/third_party`（`third_party/`）、`/opt/policy-sdk`（`output/build/generated/policy-sdk/`）、`/data/build`（`output/build/`） | `/data`（`output/`） | `scripts/convert.sh`、`scripts/train.sh`、`scripts/server_policy.sh`、`scripts/test.sh` |
+| **宿主机（仓库根目录）** | — | 全部工作区源码、`output/` | `./env.sh`、`./record_parallel.sh`、`./eval_parallel.sh`、`./export_video.sh`、`./env.sh viewer ...` |
+| **`mujoco` 容器** | `/app`（`simulation/mujoco/`）、`/shared`（`shared/`）、`/opt/ros-dev`（`output/build/ros-dev/`）、`/data/build`（`output/build/`） | `/data`（`output/`） | `scripts/backend.sh`、`scripts/viewer.sh`、`scripts/test.sh` |
+| **`runtime` 容器** | `/app`（`runtime/ros2/`）、`/shared`（`shared/`） | `/build`（`output/build/`）、`/data`（`output/`） | `scripts/build_sdk.sh`、`scripts/record.sh`、`scripts/run_policy.sh`、`scripts/test.sh` |
+| **`lerobot` 容器** | `/app`（`learning/lerobot/`）、`/shared`（`shared/`）、`/third_party`（`third_party/`）、`/opt/policy-sdk`（`output/build/generated/policy-sdk/`）、`/data/build`（`output/build/`） | `/data`（`output/`） | `scripts/convert.sh`、`scripts/train.sh`、`scripts/serve_policy.sh`、`scripts/test.sh` |
 | **`tianji` 容器** | `/app`（`hardware/tianji/`）、`/shared`（`shared/`）、`/opt/ros-dev`（`output/build/ros-dev/`）、`/data/build`（`output/build/`） | `/data`（`output/`） | `scripts/check_config.sh`、`scripts/test.sh` |
 
 > 容器内测试（`tests/`）统一按 [`tests/README.md`](tests/README.md) 方式将工作区源码打包送入容器 `/tmp` 临时目录，并调用对应端的 `/app/scripts/test.sh` 执行。
 
 ### 3.3 用户脚本设计与输出规范
-本节规范同时适用于**宿主机根目录脚本**（`env.sh`、`record_parallel.sh`、`inference_parallel.sh`）以及**三端容器内的 `scripts/*.sh`**：
+本节规范同时适用于**宿主机根目录脚本**（`env.sh`、`record_parallel.sh`、`eval_parallel.sh`、`export_video.sh`）以及**三端容器内的 `scripts/*.sh`**：
 - **单脚本单领域**：每个用户脚本只负责单一明确领域的任务，不把无关子命令混在一起。
 - **运行后展示配置与有效参数**：业务脚本启动时必须清晰打印实际使用的配置文件路径（如 Binding、配方路径、输出目录）与展开后的有效参数。
-- **长时任务用非刷屏进度条**：采集、转换、训练、批量推理等长时任务在 TTY 下必须使用原地刷新的非刷屏进度条；非 TTY 下仅输出关键阶段与最终摘要。
+- **长时任务用非刷屏进度条**：采集、转换、训练、批量评估等长时任务在 TTY 下必须使用原地刷新的非刷屏进度条；非 TTY 下仅输出关键阶段与最终摘要。
 - **高信噪比、易于理解**：屏蔽底层冗余过程事件（明细写入日志文件），终端只输出对操作与结果判断有直接价值、易于人类阅读的信息。
 
 ### 3.4 改动-验证触发清单（阶段二硬门禁）
@@ -149,11 +149,11 @@ Agent 必须严格区分当前处于**开发阶段**还是**规范阶段**，严
 
 | 改动范围 | 必跑验证命令与通过判据 |
 | :--- | :--- |
-| **`shared/common/` 下 Protobuf 或 ROS 2 IDL** | 在 `runtime` 容器重跑 `./env.sh exec runtime scripts/build_sdk.sh`，并通过对应 `pytest` 用例 |
-| **采集、录制或导出链路**（`runtime` 采集 / Teacher / 导出逻辑） | 启动对应 `scripts/teacher_backend.sh`，在 `runtime` 容器跑通一次试采：`scripts/record.sh --robot <robot-id> --backend <backend-id> --task <task-id> --purpose pilot --count 1 --max-consecutive-failures 1`（退出码为 0 且 `qualified` 为 1） |
+| **`shared/common/` 下 Protobuf 或 ROS 2 IDL** | 在 `runtime` 容器重跑 `scripts/build_sdk.sh`，并通过对应 `pytest` 用例 |
+| **采集、录制或导出链路**（`runtime` 采集 / Teacher / 导出逻辑） | 启动对应 `scripts/backend.sh --role teacher`，在 `runtime` 容器跑通一次试采：`scripts/record.sh teacher --robot <robot-id> --backend <backend-id> --task <task-id> --purpose pilot --episodes 1 --max-failures 1`（退出码为 0 且 `qualified` 为 1） |
 | **`simulation/mujoco/`**（仿真后端、场景、运动学或评价器） | 按 [`tests/README.md`](tests/README.md) 在 `mujoco` 容器执行对应 `scripts/test.sh`（如 `tests/integration/test_sim_scene.py`）；涉及闭环语义时补跑一次 `pilot` 试采或单局推理 |
-| **`learning/lerobot/`**（转换、训练或 Policy 服务） | 按 [`tests/README.md`](tests/README.md) 在 `lerobot` 容器执行对应 `scripts/test.sh`；涉及推理服务或协议时，启动 `scripts/server_policy.sh` 与 `scripts/inference_backend.sh`，并在 `runtime` 容器跑通 `scripts/client_policy.sh`（或宿主机 `./inference_parallel.sh --robot <robot-id> --backend <backend-id> --task <task-id> --count 1 --workers 1`，可按需传 `--seed-start`）至少一局 |
-| **`runtime/ros2/`**（控制、轨迹或流式客户端） | 按 [`tests/README.md`](tests/README.md) 在 `runtime` 容器执行对应 `scripts/test.sh`，并按影响面补跑一次 `pilot` 试采或单局 `scripts/client_policy.sh` |
+| **`learning/lerobot/`**（转换、训练或 Policy 服务） | 按 [`tests/README.md`](tests/README.md) 在 `lerobot` 容器执行对应 `scripts/test.sh`；涉及推理服务或协议时，启动 `scripts/serve_policy.sh` 与 `scripts/backend.sh --role policy`，并在 `runtime` 容器跑通 `scripts/run_policy.sh`（或宿主机 `./eval_parallel.sh --robot <robot-id> --backend <backend-id> --task <task-id> --episodes 1 --workers 1`，可按需传 `--seed-start`）至少一局 |
+| **`runtime/ros2/`**（控制、轨迹或流式客户端） | 按 [`tests/README.md`](tests/README.md) 在 `runtime` 容器执行对应 `scripts/test.sh`，并按影响面补跑一次 `pilot` 试采或单局 `scripts/run_policy.sh` |
 | **Docker Compose 挂载/环境或 Dockerfile 依赖** | 执行 `./env.sh up <env>` 或 `./env.sh build <env>`，并确认对应容器内入口脚本可正常运行 |
 
 > **验收防污染与进程回收**：Agent 自测严禁使用 `--purpose formal` 污染正式台账；验收期间启动的临时后端或 Policy 服务在测试结束后必须立即停止清理，避免残留进程占用 `50051` 端口、ROS 2 话题或显存。
@@ -161,11 +161,11 @@ Agent 必须严格区分当前处于**开发阶段**还是**规范阶段**，严
 ### 3.5 合并主分支前全任务闭环审查门禁（`norm/*` → `main` 必检）
 除符合 `§1` 轻量改动豁免（纯文档、单文件参数微调等低风险小改）外，任何改动从 `norm/*` 合并回 `main` 前，**必须确保项目中全部现有任务**（当前为 `marvin/mujoco/stack` 与 `marvin/mujoco/handover`；后续新增任务同步纳入）均已跑通以下 4 步全链路实测审查，并将结果汇报用户。**增量复验规则**：若阶段一（开发阶段）已对对应任务跑通完整四步审查且阶段二（规范阶段）无大改动（仅做文档、静态检查、未用导入/死代码清理等局部整理），不必重测重验开发阶段已通过的步骤，仅对阶段二实际修改涉及的环节或任务执行增量重测重验即可；若阶段二进行了较大重构或触及核心采集/训练/推理/仿真链路，则须重跑受影响环节直至覆盖完整四步审查：
 
-- **执行原则（优先模拟真实用户入口）**：每一步尽量直接调用各端 `README.md` 与 [`tests/README.md`](tests/README.md) 文档化的标准脚本入口（如 `simulation/mujoco/scripts/teacher_backend.sh`、`simulation/mujoco/scripts/inference_backend.sh`、`./env.sh exec runtime scripts/*.sh`、`./env.sh exec lerobot scripts/*.sh`）；若个别步骤因小样本转换/回放需求不易直接复用生产默认配方，允许在 `output/<robot-id>/<backend-id>/<task-id>/debug/` 下生成临时 `--config` 配方或使用 [`tests/fakes/policy/run_fake.py`](tests/fakes/policy/run_fake.py)，不必为了凑参数而强行修改生产脚本或正式配方。
-1. **试采（Pilot 采集）**：启动对应任务的 `teacher_backend.sh --robot <robot-id> --backend <backend-id> --task <task-id>`（等待 `ready.json` 就绪），在 `runtime` 容器执行 `scripts/record.sh --robot <robot-id> --backend <backend-id> --task <task-id> --purpose pilot --count 2 --max-consecutive-failures 2`（至少 2 局以满足 train/validation 划分），确认退出码为 `0` 且 `qualified` 为 `2`，并记录合格录制目录、对应 `seed` 与 `export/labels.json` 路径。
+- **执行原则（优先模拟真实用户入口）**：每一步尽量直接调用各端 `README.md` 与 [`tests/README.md`](tests/README.md) 文档化的标准脚本入口（如在 `mujoco` 容器运行 `scripts/backend.sh --role teacher|policy`，在 `runtime` 容器运行 `scripts/*.sh`，在 `lerobot` 容器运行 `scripts/*.sh`）；若个别步骤因小样本转换/回放需求不易直接复用生产默认配方，允许在 `output/<robot-id>/<backend-id>/<task-id>/debug/` 下生成临时 `--config` 配方或使用 [`tests/fakes/policy/run_fake.py`](tests/fakes/policy/run_fake.py)，不必为了凑参数而强行修改生产脚本或正式配方。
+1. **试采（Pilot 采集）**：启动对应任务的 `scripts/backend.sh --robot <robot-id> --backend <backend-id> --task <task-id> --role teacher`（等待 `ready.json` 就绪），在 `runtime` 容器执行 `scripts/record.sh teacher --robot <robot-id> --backend <backend-id> --task <task-id> --purpose pilot --episodes 2 --max-failures 2`（至少 2 局以满足 train/validation 划分），确认退出码为 `0` 且 `qualified` 为 `2`，并记录合格录制目录、对应 `seed` 与 `export/labels.json` 路径。
 2. **试训（数据转换 + Smoke 训练）**：基于第 1 步生成的 pilot 录制，在 `lerobot` 容器依次执行 `scripts/convert.sh` 与 `scripts/train.sh --mode smoke`（小样本试采可使用 `output/<robot-id>/<backend-id>/<task-id>/debug/` 下的临时 `--config` 配方并配合 `--max-steps`），确认退出码为 `0` 且输出可用于推理加载的模型产物（含 `model.safetensors`）。
-3. **试推（真实模型闭环推理，不要求任务成功）**：基于第 2 步产出的 smoke 模型，启动 `lerobot` 端 `scripts/server_policy.sh`（指向 smoke 模型目录）与 `mujoco` 端 `scripts/inference_backend.sh --robot <robot-id> --backend <backend-id> --task <task-id>`，在 `runtime` 容器运行 `scripts/client_policy.sh` 执行单局闭环推理，确认三端 gRPC / ROS 2 控制与观测流转无报错、正常退出并完成录制（**不要求**少步数 smoke 模型完成任务成功）。
-4. **采集数据推理源成功判定与完整推理链路验证**：使用第 1 步真实 pilot 录制导出的 `export/labels.json` 作为推理源（通过 [`tests/fakes/policy/run_fake.py`](tests/fakes/policy/run_fake.py) 启动真实 gRPC `PolicyService` 回放录制标签），以与该 pilot 录制一致的 `--seed` 启动 `scripts/inference_backend.sh`，在 `runtime` 容器通过 `scripts/client_policy.sh --config <debug_replay_yaml> --reset-seed <pilot_seed>` 运行单局闭环测试（临时配置允许测试策略并对齐首帧时序），确认最终评价返回 `TASK_SUCCEEDED`（`action_source` 为 `policy`、`evaluated` 为 `true`、`conditions_passed` 为 `true` 且 `recording.complete` 为 `true`）。
+3. **试推（真实模型闭环推理，不要求任务成功）**：基于第 2 步产出的 smoke 模型，启动 `lerobot` 端 `scripts/serve_policy.sh`（指向 smoke 模型目录）与 `mujoco` 端 `scripts/backend.sh --robot <robot-id> --backend <backend-id> --task <task-id> --role policy`，在 `runtime` 容器运行 `scripts/run_policy.sh` 执行单局闭环推理，确认三端 gRPC / ROS 2 控制与观测流转无报错、正常退出并完成录制（**不要求**少步数 smoke 模型完成任务成功）。
+4. **采集数据推理源成功判定与完整推理链路验证**：使用第 1 步真实 pilot 录制导出的 `export/labels.json` 作为推理源（通过 [`tests/fakes/policy/run_fake.py`](tests/fakes/policy/run_fake.py) 启动真实 gRPC `PolicyService` 回放录制标签），以与该 pilot 录制一致的 `--seed` 启动 `scripts/backend.sh --role policy`，在 `runtime` 容器通过 `scripts/run_policy.sh --config <debug_replay_yaml> --seed <pilot_seed>` 运行单局闭环测试（临时配置允许测试策略并对齐首帧时序），确认最终评价返回 `TASK_SUCCEEDED`（`action_source` 为 `policy`、`evaluated` 为 `true`、`conditions_passed` 为 `true` 且 `recording.complete` 为 `true`）。
 - **审查后清理边界**：四步全流程严禁使用 `--purpose formal` 污染正式台账；完成后必须立即停止全部临时后台进程并清理本次审查产生的临时 pilot 录制、debug 配方、smoke 模型、日志与试采台账，待确认工作区与 `output/` 洁净后再请示用户合并 `main`。
 
 ---

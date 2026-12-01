@@ -154,7 +154,7 @@ def convert_args(tree: Tree, tmp_path: Path) -> list[str]:
         "convert",
         "--select",
         str(tmp_path / "select.json"),
-        "--output-root",
+        "--output-dir",
         str(tmp_path / "out"),
         "--synthetic",
     )

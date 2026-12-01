@@ -9,7 +9,7 @@
 | `src/robot_backend_sim/` | 物理引擎封装、运动控制、渲染线程、`common/` 通用机制与 `<robot>/<task>` 任务插件 |
 | `configs/` | 仿真端环境变量 `container.env` |
 | `docker/` | `Dockerfile` 与 `docker-compose.yml` |
-| `scripts/` | 容器内单职责脚本：`backend.sh`（及薄封装 `teacher_backend.sh`、`inference_backend.sh`）、`viewer.sh`、`test.sh` |
+| `scripts/` | 容器内单职责脚本：`backend.sh`（通过 `--role teacher\|policy\|teleop` 切换角色）、`viewer.sh`、`test.sh` |
 
 ## 快速使用
 

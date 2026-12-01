@@ -38,7 +38,7 @@ service:
   processor_digest: 1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f809
   observation_schema_hash: 89b860c4dcd2d7afa610493d0d4edd78cc5dc15810f5cd9d404dfc2acf15d830
   action_schema_hash: d2509712bf248f859b8298d622bb1a9e7e9e28f42180ae22425f120faf41fe54
-  robot_profile_hash: 47dbeff7971899ecadcc83fdb87ed98156261cc7e57eb3636eb5e50cee0dcb59
+  robot_profile_hash: 6a8e6e6d3817c3e72f41f47219d89bfb490a9a5adb23c07f41792ae26605dee0
   joint_names: [left_joint1, left_joint2, left_joint3, left_joint4, left_joint5, left_joint6, left_joint7, left_gripper_width, right_joint1, right_joint2, right_joint3, right_joint4, right_joint5, right_joint6, right_joint7, right_gripper_width]
   joint_lower_bounds: [-3.1067, -2.0944, -3.1067, -2.5307, -3.1067, -1.0472, -1.5708, 0.0, -3.1067, -2.0944, -3.1067, -2.5307, -3.1067, -1.0472, -1.5708, 0.0]
   joint_upper_bounds: [3.1067, 2.0944, 3.1067, 1.0472, 3.1067, 1.0472, 1.5708, 0.090, 3.1067, 2.0944, 3.1067, 1.0472, 3.1067, 1.0472, 1.5708, 0.090]

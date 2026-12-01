@@ -28,7 +28,7 @@ def test_teacher_startup_prints_real_loaded_configuration(robot, backend, task, 
     )
     _print_configuration_summary(
         configuration,
-        argparse.Namespace(output="/tmp/recording"),
+        argparse.Namespace(output_dir="/tmp/recording"),
         Path("/tmp/runs/run-1"),
     )
     output = capsys.readouterr().out
@@ -54,7 +54,7 @@ def test_direct_runtime_config_uses_declared_shared_mount(monkeypatch):
     assert config.recipe.action_source == "teacher"
 
 
-def test_interactive_cli_removes_run_id_and_generates_robot_backend_task_timestamp(
+def test_interactive_cli_supports_flag_and_generates_run_policy_id(
     tmp_path, capsys
 ):
     from dual_arm_runtime.runtime_cli import (
@@ -72,21 +72,14 @@ def test_interactive_cli_removes_run_id_and_generates_robot_backend_task_timesta
                 "mujoco",
                 "--task",
                 "stack",
-                "--once",
-                "--confirm",
-                "--run-id",
-                "manual-id",
+                "--interactive",
             ]
         )
 
-    with pytest.raises(SystemExit):
-        _parse_arguments(["--confirm", "--help"])
-    help_output = capsys.readouterr().out
-    assert "--run-id" not in help_output
-
     args, _ = _parse_arguments(
-        ["--robot", "marvin", "--backend", "mujoco", "--task", "stack", "--once", "--confirm"]
+        ["--robot", "marvin", "--backend", "mujoco", "--task", "stack", "--once", "-i"]
     )
+    assert args.interactive is True
     assert args.run_id is None
     assert args.episode_id == ""
 
@@ -103,6 +96,7 @@ def test_interactive_cli_removes_run_id_and_generates_robot_backend_task_timesta
             "custom-run",
         ]
     )
+    assert policy_args.interactive is False
     assert policy_args.run_id == "custom-run"
 
     root = Path(os.environ.get("PROJECT_ROOT", Path(__file__).resolve().parents[3]))
@@ -117,26 +111,27 @@ def test_interactive_cli_removes_run_id_and_generates_robot_backend_task_timesta
         selection=resolved.selection,
     )
     base = _interactive_run_id_base(args, configuration, stamp="20261125_120000")
-    assert base == "client_interactive_marvin_mujoco_stack_20261125_120000"
+    assert base == "run_policy_marvin_mujoco_stack_20261125_120000"
 
     direct_args, _ = _parse_arguments(
         [
             "--config",
             "shared/scenarios/marvin/mujoco/stack/configs/runtime/policy_rollout.yaml",
             "--once",
-            "--confirm",
+            "--interactive",
         ]
     )
     direct_base = _interactive_run_id_base(
         direct_args, configuration, stamp="20261125_120000"
     )
-    assert direct_base == "client_interactive_marvin_marvin-stack_20261125_120000"
+    assert direct_base == "run_policy_marvin_marvin-stack_20261125_120000"
 
     out_dir = tmp_path / "recordings"
     runs_dir = tmp_path / "runs"
     (out_dir / f".partial-{base}").mkdir(parents=True)
     (runs_dir / f"{base}_2").mkdir(parents=True)
     assert _unique_run_id(out_dir, runs_dir, base) == f"{base}_3"
+    capsys.readouterr()
 
 
 def test_runtime_cli_random_default_seed_and_explicit_override(monkeypatch, capsys):
@@ -172,7 +167,7 @@ def test_runtime_cli_random_default_seed_and_explicit_override(monkeypatch, caps
             "--task",
             "stack",
             "--once",
-            "--reset-seed",
+            "--seed",
             "77",
         ]
     )
@@ -181,7 +176,7 @@ def test_runtime_cli_random_default_seed_and_explicit_override(monkeypatch, caps
 
     _print_configuration_summary(
         config_default,
-        argparse.Namespace(output="/tmp/recording"),
+        argparse.Namespace(output_dir="/tmp/recording"),
         Path("/tmp/runs/run-1"),
     )
     output = capsys.readouterr().out

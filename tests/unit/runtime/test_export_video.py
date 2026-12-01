@@ -1,4 +1,4 @@
-"""Unit tests for MCAP recording-to-video layout, discovery, and host CLI."""
+"""Unit tests for MCAP video export layout, discovery, and host CLI."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from host import recording_to_video
+from host import export_video
 
 ROOT = Path(__file__).resolve().parents[3]
 
@@ -21,19 +21,19 @@ def _touch_bag(bag_dir: Path) -> None:
 def test_discover_episodes_handles_single_raw_direct_and_batch(tmp_path: Path):
     single = tmp_path / "policy_run"
     _touch_bag(single / "recording")
-    assert recording_to_video.discover_episodes(single) == [
+    assert export_video.discover_episodes(single) == [
         (single, single / "policy_run.mp4")
     ]
 
     attempt = tmp_path / "formal-00001-worker"
     _touch_bag(attempt / "raw" / "recording")
-    assert recording_to_video.discover_episodes(attempt) == [
+    assert export_video.discover_episodes(attempt) == [
         (attempt / "raw", attempt / "formal-00001-worker.mp4")
     ]
 
     direct_bag = tmp_path / "direct_bag"
     _touch_bag(direct_bag)
-    assert recording_to_video.discover_episodes(direct_bag) == [
+    assert export_video.discover_episodes(direct_bag) == [
         (direct_bag, direct_bag / "direct_bag.mp4")
     ]
 
@@ -41,7 +41,7 @@ def test_discover_episodes_handles_single_raw_direct_and_batch(tmp_path: Path):
     _touch_bag(batch / "ep0001" / "recording")
     _touch_bag(batch / "ep0002" / "recording")
     _touch_bag(batch / ".partial-ep0003" / "recording")
-    discovered = recording_to_video.discover_episodes(batch)
+    discovered = export_video.discover_episodes(batch)
     assert discovered == [
         (batch / "ep0001", batch / "ep0001" / "ep0001.mp4"),
         (batch / "ep0002", batch / "ep0002" / "ep0002.mp4"),
@@ -53,13 +53,13 @@ def test_resolve_outputs_preserves_default_and_handles_overrides(tmp_path: Path)
     ep2 = tmp_path / "ep2"
     pairs = [(ep1, ep1 / "ep1.mp4"), (ep2, ep2 / "ep2.mp4")]
 
-    assert recording_to_video.resolve_outputs([pairs[0]], None) == [pairs[0]]
-    assert recording_to_video.resolve_outputs([pairs[0]], tmp_path / "custom.mp4") == [
+    assert export_video.resolve_outputs([pairs[0]], None) == [pairs[0]]
+    assert export_video.resolve_outputs([pairs[0]], tmp_path / "custom.mp4") == [
         (ep1, (tmp_path / "custom.mp4").resolve())
     ]
 
     out_dir = tmp_path / "videos"
-    assert recording_to_video.resolve_outputs(pairs, out_dir) == [
+    assert export_video.resolve_outputs(pairs, out_dir) == [
         (ep1, (out_dir / "ep1.mp4").resolve()),
         (ep2, (out_dir / "ep2.mp4").resolve()),
     ]
@@ -67,7 +67,7 @@ def test_resolve_outputs_preserves_default_and_handles_overrides(tmp_path: Path)
     existing_file = tmp_path / "file.mp4"
     existing_file.write_bytes(b"x")
     with pytest.raises(ValueError, match="必须是目录"):
-        recording_to_video.resolve_outputs(pairs, existing_file)
+        export_video.resolve_outputs(pairs, existing_file)
 
 
 def test_video_layout_and_frame_composition_handles_even_dimensions_and_missing_cam():
@@ -101,9 +101,9 @@ def test_video_layout_and_frame_composition_handles_even_dimensions_and_missing_
     assert len(frame_bytes) == layout.width * layout.height * 3
 
 
-def test_recording_to_video_shell_rejects_container_execution():
+def test_export_video_shell_rejects_container_execution():
     result = subprocess.run(
-        ["bash", str(ROOT / "recording_to_video.sh"), "--help"],
+        ["bash", str(ROOT / "export_video.sh"), "--help"],
         env={**os.environ, "PROJECT_CONTAINER": "1"},
         capture_output=True,
         text=True,

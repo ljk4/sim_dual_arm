@@ -119,7 +119,7 @@ class Stack:
                 "robot_backend_sim.common.ros.node",
                 "--config",
                 str(self.config),
-                "--run-root",
+                "--output-dir",
                 str(self.run_root),
                 "--run-id",
                 self.run_id,

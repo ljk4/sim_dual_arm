@@ -27,7 +27,7 @@ from host.docker_pool import (
 
 def parser() -> argparse.ArgumentParser:
     cli = argparse.ArgumentParser(
-        prog="./recording_to_video.sh",
+        prog="./export_video.sh",
         description="将录制的推理/采集文件夹（MCAP 多路相机）合成为可视化 MP4 视频。",
     )
     cli.add_argument(

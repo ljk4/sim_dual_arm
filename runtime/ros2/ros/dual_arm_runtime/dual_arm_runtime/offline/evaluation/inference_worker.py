@@ -225,17 +225,17 @@ class InferencePool:
             succeeded = self.succeeded
             failures = self.max_failures
         bar_width = 8 if (is_tty and terminal_columns() < 86) else 10
-        bar = ascii_bar(done, self.args.count, width=bar_width)
+        bar = ascii_bar(done, self.args.episodes, width=bar_width)
         elapsed_s = time.monotonic() - self.started
-        if done >= self.args.count:
+        if done >= self.args.episodes:
             eta_s: float | None = 0.0
         elif done > 0:
-            eta_s = elapsed_s * (self.args.count - done) / done
+            eta_s = elapsed_s * (self.args.episodes - done) / done
         else:
             eta_s = None
-        limit = self.args.max_consecutive_failures or "-"
+        limit = self.args.max_failures or "-"
         line = (
-            f"并行推理 [{bar}] {done}/{self.args.count} | 在途{active} "
+            f"并行评估 [{bar}] {done}/{self.args.episodes} | 在途{active} "
             f"成功{succeeded} 连败{failures}/{limit} "
             f"| 用时 {format_duration(elapsed_s)} | 剩余 {format_duration(eta_s)}"
         )
@@ -244,7 +244,7 @@ class InferencePool:
 
     def _take_index(self) -> int | None:
         with self.lock:
-            if self.stopped.is_set() or self.next_index >= self.args.count:
+            if self.stopped.is_set() or self.next_index >= self.args.episodes:
                 return None
             index = self.next_index
             self.next_index += 1
@@ -266,14 +266,14 @@ class InferencePool:
             run_id,
             "--episode-id",
             run_id,
-            "--reset-seed",
+            "--seed",
             str(seed),
             *(
                 ["--policy-endpoint", self.args.policy_endpoint]
                 if self.args.policy_endpoint is not None
                 else []
             ),
-            "--output",
+            "--output-dir",
             str(self.recordings),
             "--runs-output",
             str(self.runs_root),
@@ -325,9 +325,9 @@ class InferencePool:
             else:
                 self.worker_failures[worker["id"]] += 1
             if (
-                self.args.max_consecutive_failures is not None
+                self.args.max_failures is not None
                 and self.worker_failures[worker["id"]]
-                >= self.args.max_consecutive_failures
+                >= self.args.max_failures
             ):
                 self.stopped.set()
             completed = len(self.episodes)
@@ -340,7 +340,7 @@ class InferencePool:
                 else f"失败 · {record['failure_stage']} · {record['failure_reason']}"
             )
             line = (
-                f"[{completed}/{self.args.count}] {worker['id']} seed {seed} "
+                f"[{completed}/{self.args.episodes}] {worker['id']} seed {seed} "
                 f"{verdict} | {_format_duration(wall_s)} | {run_id}"
             )
             with self._io_lock:
@@ -370,9 +370,9 @@ class InferencePool:
                         }
                     )
                     if (
-                        self.args.max_consecutive_failures is not None
+                        self.args.max_failures is not None
                         and self.worker_failures[worker["id"]]
-                        >= self.args.max_consecutive_failures
+                        >= self.args.max_failures
                     ):
                         self.stopped.set()
                 if not self._is_tty():
@@ -437,7 +437,7 @@ class InferencePool:
             bucket["seeds"].append(item["seed"])
         return {
             "batch_id": self.args.batch_id,
-            "requested": self.args.count,
+            "requested": self.args.episodes,
             "attempted": attempted,
             "succeeded": succeeded,
             "failed": self.failed,
@@ -462,10 +462,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--console-root", type=Path, required=True)
     parser.add_argument("--report", type=Path, required=True)
     parser.add_argument("--batch-id", required=True)
-    parser.add_argument("--count", type=int, required=True)
+    parser.add_argument("--episodes", type=int, required=True)
     parser.add_argument("--seed-start", type=int, required=True)
     parser.add_argument("--policy-endpoint", metavar="HOST:PORT")
-    parser.add_argument("--max-consecutive-failures", type=int, default=None)
+    parser.add_argument("--max-failures", type=int, default=None)
     args = parser.parse_args(argv)
     document = json.loads(args.manifest.read_text(encoding="utf-8"))
     workers = document.get("workers")
@@ -485,7 +485,7 @@ def main(argv: list[str] | None = None) -> int:
     pool = InferencePool(args, workers, classification)
     if os.environ.get("INFERENCE_HOST_MANAGED") != "1":
         print(
-            f"并行推理开始：{len(workers)} 个 worker | 共 {args.count} 局 | "
+            f"并行评估开始：{len(workers)} 个 worker | 共 {args.episodes} 局 | "
             f"起始 seed {args.seed_start}",
             flush=True,
         )

@@ -106,16 +106,19 @@ def test_validate_export_accepts_capture_labels_and_checks_png_pixels(config, tm
     assert rows[0]["label_backend_time_ns"] - rows[0]["observation_backend_time_ns"] == 50_000_000
 
 
+@pytest.mark.parametrize("source", ("teleop_gamepad", "policy"))
 @pytest.mark.parametrize("test_only", (False, True))
-def test_teleop_source_is_accepted_only_with_real_backend_provenance(config, tmp_path, test_only):
-    attempt = tmp_path / "teleop-attempt"
-    make_export(attempt_dir=attempt, config=config, episode_id="teleop-example", seed=1,
+def test_non_teacher_source_is_accepted_only_with_real_backend_provenance(
+    config, tmp_path, source, test_only
+):
+    attempt = tmp_path / f"{source}-attempt"
+    make_export(attempt_dir=attempt, config=config, episode_id=f"{source}-example", seed=1,
                 frames=2, value=0.01, start_ns=1_000_000_000)
     path = attempt / "export/labels.json"
     labels = json.loads(path.read_text())
-    labels.update(action_source="teleop_gamepad", test_only=test_only)
+    labels.update(action_source=source, test_only=test_only)
     path.write_text(json.dumps(labels))
-    entry = {"attempt_id": "teleop-example", "seed": 1, "attempt_dir": attempt, "global_index": 0}
+    entry = {"attempt_id": f"{source}-example", "seed": 1, "attempt_dir": attempt, "global_index": 0}
     if test_only:
         with pytest.raises(ExportError, match="test_only=false"):
             dataset_mod._predict_episode(entry, config, profile_hash(config))

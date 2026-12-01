@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Confirm interactively, run one policy episode, and hold until Ctrl-C.
+# Run one policy episode inside the runtime container (add -i/--interactive to confirm and hold).
 set -euo pipefail
 
 APP_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -21,6 +21,4 @@ fi
 exec python3 -m dual_arm_runtime.runtime_node \
   --project-root "$ROOT" \
   --once \
-  --hold-after-episode \
-  --confirm \
   "$@"

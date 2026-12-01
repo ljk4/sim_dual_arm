@@ -331,6 +331,7 @@ def _formal_selection(
             ordered.append(
                 {
                     "attempt_id": record["attempt_id"],
+                    "mode": record.get("mode"),
                     "seed": record["seed"],
                     "attempt_dir": record["attempt_dir"],
                     "raw_bytes": terminal_record.get("raw_bytes", 0),

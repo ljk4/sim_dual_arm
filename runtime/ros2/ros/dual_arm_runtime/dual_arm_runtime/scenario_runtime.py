@@ -146,7 +146,7 @@ def resolve_scenario_runtime(
     if seed is not None:
         reset = document.get("reset")
         if not isinstance(reset, dict):
-            raise ScenarioRuntimeError("--reset-seed requires a reset block")
+            raise ScenarioRuntimeError("--seed requires a reset block")
         reset["seed"] = seed
     return ScenarioRuntime(
         document=document,

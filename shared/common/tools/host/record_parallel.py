@@ -29,20 +29,34 @@ from host.docker_pool import (
 
 
 def parser() -> argparse.ArgumentParser:
-    result = argparse.ArgumentParser(description=__doc__)
+    result = argparse.ArgumentParser(
+        prog="./record_parallel.sh",
+        description=__doc__,
+    )
+    result.add_argument(
+        "--source",
+        choices=("teacher", "policy"),
+        default="teacher",
+        help="headless collection source: teacher (default) or policy (teleop/drag are single-stream)",
+    )
     quantity = result.add_mutually_exclusive_group()
     quantity.add_argument(
-        "--count",
+        "--episodes",
         type=positive_int,
         help="number of NEW qualified episodes (default: 1)",
     )
     quantity.add_argument(
-        "--target-total",
+        "--target-episodes",
         type=positive_int,
         help="resume until the campaign has this many qualified episodes in total",
     )
     result.add_argument("--workers", default="auto", help="1..16 or auto (default: auto)")
-    result.add_argument("--max-consecutive-failures", type=positive_int, default=3)
+    result.add_argument(
+        "--max-failures",
+        type=positive_int,
+        default=3,
+        help="stop after this many consecutive unqualified attempts per worker (default: 3)",
+    )
     result.add_argument("--purpose", choices=("formal", "pilot"), default="formal")
     result.add_argument("--project-root", type=Path, default=ROOT)
     result.add_argument("--robot")
@@ -54,19 +68,25 @@ def parser() -> argparse.ArgumentParser:
         help="host path of the scenario shared tree (default: <project>/shared)",
     )
     result.add_argument(
-        "--config",
+        "--campaign-config",
         default=None,
         help="direct campaign recipe (conflicts with --robot/--backend/--task)",
     )
     result.add_argument(
         "--runtime-config",
         default=None,
-        help="direct runtime teacher recipe (conflicts with --robot/--backend/--task)",
+        help="direct runtime recipe (conflicts with --robot/--backend/--task)",
     )
     result.add_argument(
-        "--backend-template",
+        "--backend-config",
         default=None,
-        help="direct simulation teacher recipe (conflicts with --robot/--backend/--task)",
+        help="direct simulation backend recipe (conflicts with --robot/--backend/--task)",
+    )
+    result.add_argument(
+        "--policy-endpoint",
+        metavar="HOST:PORT",
+        default=None,
+        help="PolicyService gRPC address (only valid with --source policy)",
     )
     result.add_argument("--realtime-speed", type=float, default=1.0)
     result.add_argument("--domain-base", type=int)
@@ -78,12 +98,15 @@ class DockerWorkers(BaseDockerWorkers):
         super().__init__(args, directory, batch_name=directory.name)
 
     def preflight_command(self) -> list[str]:
+        source = getattr(self.args, "source", "teacher")
         command = [
             "python3",
             "-m",
             "dual_arm_runtime.offline.collection.record_preflight",
             "--project-root",
             "/app",
+            "--source",
+            source,
             "--purpose",
             self.args.purpose,
             "--parallel",
@@ -103,15 +126,15 @@ class DockerWorkers(BaseDockerWorkers):
             ]
         else:
             command += [
-                "--config",
-                host_path_to_container(self.args.config, self.args.project_root),
+                "--campaign-config",
+                host_path_to_container(self.args.campaign_config, self.args.project_root),
                 "--runtime-config",
                 host_path_to_container(self.args.runtime_config, self.args.project_root),
-                "--backend-template",
-                host_path_to_container(self.args.backend_template, self.args.project_root),
+                "--backend-config",
+                host_path_to_container(self.args.backend_config, self.args.project_root),
             ]
-        if self.args.target_total is not None:
-            command += ["--target-total", str(self.args.target_total)]
+        if self.args.target_episodes is not None:
+            command += ["--target-episodes", str(self.args.target_episodes)]
         return command
 
     def preflight(self) -> dict:
@@ -138,16 +161,17 @@ class DockerWorkers(BaseDockerWorkers):
         """Read campaign progress before creating any simulation workers."""
         status = plan["campaign_status"]
         current = int(status["purposes"][self.args.purpose]["qualified"])
-        self.args.count = max(0, self.args.target_total - current)
+        self.args.episodes = max(0, self.args.target_episodes - current)
         print(
-            f"{self.args.purpose} 合格总数 {current}/{self.args.target_total}，"
-            f"本次需补采 {self.args.count} 条",
+            f"{self.args.purpose} 合格总数 {current}/{self.args.target_episodes}，"
+            f"本次需补采 {self.args.episodes} 条",
             flush=True,
         )
-        return self.args.count == 0
+        return self.args.episodes == 0
 
     def prepare(self, plan: dict | None = None) -> list[dict]:
         self.ensure_runtime()
+        source = getattr(self.args, "source", "teacher")
         result = subprocess.run(
             self.runtime_command(
                 [
@@ -162,6 +186,8 @@ class DockerWorkers(BaseDockerWorkers):
                     str(self.args.domain_base),
                     "--realtime-speed",
                     str(self.args.realtime_speed),
+                    "--source",
+                    source,
                     *self._worker_selection_arguments(plan),
                 ]
             ),
@@ -175,11 +201,12 @@ class DockerWorkers(BaseDockerWorkers):
 
     def run(self, plan: dict | None = None) -> int:
         relative = Path(host_path_to_container(self.directory, self.args.project_root))
+        source = getattr(self.args, "source", "teacher")
         selection_arguments = self._scenario_selection_arguments(plan)
         if selection_arguments is None:
             selection_arguments = [
-                "--config",
-                host_path_to_container(self.args.config, self.args.project_root),
+                "--campaign-config",
+                host_path_to_container(self.args.campaign_config, self.args.project_root),
                 "--runtime-config",
                 host_path_to_container(self.args.runtime_config, self.args.project_root),
             ]
@@ -188,18 +215,24 @@ class DockerWorkers(BaseDockerWorkers):
                 "python3",
                 "-m",
                 "dual_arm_runtime.offline.collection.record",
-                "--count",
-                str(self.args.count),
-                "--max-consecutive-failures",
-                str(self.args.max_consecutive_failures),
+                source,
+                "--episodes",
+                str(self.args.episodes),
+                "--max-failures",
+                str(self.args.max_failures),
                 "--purpose",
                 self.args.purpose,
                 *selection_arguments,
+                *(
+                    ["--policy-endpoint", self.args.policy_endpoint]
+                    if source == "policy" and getattr(self.args, "policy_endpoint", None) is not None
+                    else []
+                ),
                 "--worker-manifest",
                 str(relative / "workers.json"),
                 *(
-                    ["--target-total", str(self.args.target_total)]
-                    if self.args.target_total is not None
+                    ["--target-episodes", str(self.args.target_episodes)]
+                    if self.args.target_episodes is not None
                     else []
                 ),
             ],
@@ -221,7 +254,7 @@ class DockerWorkers(BaseDockerWorkers):
 def _print_startup_info(
     args: argparse.Namespace, plan: dict, directory: Path
 ) -> None:
-    print("=== 并行采集启动 ===", flush=True)
+    print(f"=== 并行采集启动 ({args.source}) ===", flush=True)
     selection = plan.get("selection") or {}
     if selection.get("mode") == "scenario":
         print(
@@ -230,19 +263,22 @@ def _print_startup_info(
             flush=True,
         )
     else:
-        print(f"Campaign 配置: {args.config}", flush=True)
+        print(f"Campaign 配置: {args.campaign_config}", flush=True)
         print(f"Runtime 配置: {args.runtime_config}", flush=True)
-        print(f"Backend 模板: {args.backend_template}", flush=True)
+        print(f"Backend 配置: {args.backend_config}", flush=True)
     target = (
-        f"目标总数 {args.target_total}"
-        if args.target_total is not None
-        else f"本次 {args.count} 条"
+        f"目标总数 {args.target_episodes}"
+        if args.target_episodes is not None
+        else f"本次 {args.episodes} 条"
     )
     print(
-        f"用途: {args.purpose} | {target} | 并行 worker: {args.workers}（无可视化） | "
-        f"最大连败: {args.max_consecutive_failures} | 实时倍速: {args.realtime_speed}",
+        f"来源: {args.source} | 用途: {args.purpose} | {target} | "
+        f"并行 worker: {args.workers}（无可视化） | "
+        f"最大连败: {args.max_failures} | 实时倍速: {args.realtime_speed}",
         flush=True,
     )
+    if args.policy_endpoint is not None:
+        print(f"策略服务: {args.policy_endpoint}", flush=True)
     print(f"批次目录: {directory}", flush=True)
     status = plan.get("campaign_status")
     if isinstance(status, dict):
@@ -256,15 +292,17 @@ def _print_startup_info(
 def main(argv: list[str] | None = None) -> int:
     cli = parser()
     args = cli.parse_args(argv)
-    if args.count is None and args.target_total is None:
-        args.count = 1
+    if args.episodes is None and args.target_episodes is None:
+        args.episodes = 1
+    if args.policy_endpoint is not None and args.source != "policy":
+        cli.error("--policy-endpoint requires --source policy")
     try:
         if any(value is not None for value in (args.robot, args.backend, args.task)):
             if not (args.robot and args.backend and args.task):
                 cli.error("--robot, --backend, and --task must be passed together")
             explicit = [
                 name
-                for name in ("config", "runtime_config", "backend_template")
+                for name in ("campaign_config", "runtime_config", "backend_config")
                 if getattr(args, name) is not None
             ]
             if explicit:
@@ -277,13 +315,13 @@ def main(argv: list[str] | None = None) -> int:
                 cli.error("--shared-root requires --robot/--backend/--task")
             missing = [
                 name
-                for name in ("config", "runtime_config", "backend_template")
+                for name in ("campaign_config", "runtime_config", "backend_config")
                 if getattr(args, name) is None
             ]
             if missing:
                 cli.error(
-                    "one of --robot/--backend/--task or all of --config/--runtime-config/"
-                    "--backend-template is required"
+                    "one of --robot/--backend/--task or all of --campaign-config/"
+                    "--runtime-config/--backend-config is required"
                 )
         args.workers = automatic_workers() if args.workers == "auto" else int(args.workers)
         if not 1 <= args.workers <= 16:
@@ -318,17 +356,17 @@ def main(argv: list[str] | None = None) -> int:
     previous = signal.signal(signal.SIGTERM, interrupted)
     try:
         plan = docker.preflight()
-        if args.target_total is not None:
+        if args.target_episodes is not None:
             reached = docker.resolve_target(plan)
             if reached:
-                if args.count is None:
-                    args.count = 0
+                if args.episodes is None:
+                    args.episodes = 0
                 _print_startup_info(args, plan, directory)
                 return 0
-            args.workers = min(args.workers, args.count)
+            args.workers = min(args.workers, args.episodes)
             _print_startup_info(args, plan, directory)
         else:
-            args.workers = min(args.workers, args.count)
+            args.workers = min(args.workers, args.episodes)
             _print_startup_info(args, plan, directory)
         directory.parent.mkdir(parents=True, exist_ok=True)
         workers = docker.prepare(plan)

@@ -530,10 +530,10 @@ def test_act_entry_loads_warms_logs_and_shuts_down_cleanly(bundle, tmp_path):
     process = subprocess.Popen(
         [
             "bash",
-            str(ROOT / "learning/lerobot/scripts/server_policy.sh"),
+            str(ROOT / "learning/lerobot/scripts/serve_policy.sh"),
             "--config",
             str(config_path),
-            "--log-directory",
+            "--output-dir",
             str(log_dir),
             "--run-id",
             "act-entry-test",
@@ -594,7 +594,7 @@ def test_startup_failure_leaves_structured_artifact(tmp_path):
             str(CONFIG),
             "--model",
             str(tmp_path / "missing-model"),
-            "--log-directory",
+            "--output-dir",
             str(log_dir),
             "--run-id",
             "bad-startup",

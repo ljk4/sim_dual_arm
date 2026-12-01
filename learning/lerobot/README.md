@@ -9,7 +9,7 @@
 | `src/dual_arm_learning/` | 核心 Python 包，按 `dataset/`（数据转换）、`training/`（ACT 训练）、`serving/`（gRPC 策略服务）与 `adapters/`（模型适配器）组织 |
 | `configs/` | 容器环境配置 `container.env` |
 | `docker/` | `Dockerfile`、[`docker-compose.yml`](docker/docker-compose.yml)（`network_mode: host`）与 [`learning-source.json`](docker/learning-source.json)（固定 LeRobot 版本、Python 版本与基础镜像声明） |
-| `scripts/` | 容器内单职责入口脚本：`convert.sh`、`train.sh`、`server_policy.sh`、`test.sh` |
+| `scripts/` | 容器内单职责入口脚本：`convert.sh`、`train.sh`、`serve_policy.sh`、`test.sh` |
 
 ---
 
@@ -26,13 +26,13 @@
 
 - `scripts/convert.sh`：将合格采集数据转换为训练/验证 LeRobot 数据集（输出到 `output/<robot>/<backend>/<task>/datasets/lerobot/`）。
 - `scripts/train.sh`：训练 ACT 模型，直接写出 `output/<robot>/<backend>/<task>/models/act_<时间戳>/model.safetensors` 与 `training_args.yaml`；训练日志、指标和终态摘要输出到 `output/<robot>/<backend>/<task>/logs/training/act_<时间戳>/`。
-- `scripts/server_policy.sh`：启动 gRPC Policy 推理服务（默认监听 `127.0.0.1:50051`），默认读取 `output/<robot>/<backend>/<task>/models/` 下最新的 `act_*` 模型，也可用 `--model` 显式指定模型目录或 `model.safetensors`。
+- `scripts/serve_policy.sh`：启动 gRPC Policy 推理服务（默认监听 `127.0.0.1:50051`），默认读取 `output/<robot>/<backend>/<task>/models/` 下最新的 `act_*` 模型，也可用 `--model` 显式指定模型目录或 `model.safetensors`。
 - `scripts/test.sh`：运行容器内 `pytest` 测试。
 
 ```bash
 scripts/convert.sh --robot marvin --backend mujoco --task stack
 scripts/train.sh --robot marvin --backend mujoco --task stack --mode full
-scripts/server_policy.sh --robot marvin --backend mujoco --task stack
+scripts/serve_policy.sh --robot marvin --backend mujoco --task stack
 ```
 
 > `convert.sh` 和 `train.sh` 启动时会打印配置文件与有效参数，终端使用原地刷新的单行进度条，详细日志写入启动时提示的日志文件。完整参数说明见 [脚本入口与使用指南](../../docs/features/脚本入口与使用指南.md)。
@@ -73,7 +73,7 @@ bash docs/colab/scripts/setup_colab_learning.sh
 source .env.learning
 bash learning/lerobot/scripts/convert.sh --robot marvin --backend mujoco --task stack
 bash learning/lerobot/scripts/train.sh --robot marvin --backend mujoco --task stack --mode full
-bash learning/lerobot/scripts/server_policy.sh --robot marvin --backend mujoco --task stack
+bash learning/lerobot/scripts/serve_policy.sh --robot marvin --backend mujoco --task stack
 ```
 
 #### 方式 B：GPU 工作站（有 Docker，使用项目容器）
@@ -81,7 +81,7 @@ bash learning/lerobot/scripts/server_policy.sh --robot marvin --backend mujoco -
 适用于已安装 NVIDIA 驱动、Docker Compose 插件和 NVIDIA Container Toolkit 的工作站。所有命令在**远端仓库根目录**执行：
 
 1. **准备第三方源码与权重**（详见 [`third_party/README.md`](../../third_party/README.md)）。
-2. **创建宿主机输出目录、构建镜像、生成 Policy SDK 并启动容器**：
+2. **创建宿主机输出目录、构建镜像、生成 Policy SDK 并进入容器**：
    `lerobot` 容器以只读方式将宿主机 `output/build/generated/policy-sdk/` 挂载至 `/opt/policy-sdk`：
 
    ```bash
@@ -90,15 +90,15 @@ bash learning/lerobot/scripts/server_policy.sh --robot marvin --backend mujoco -
    docker compose -f learning/lerobot/docker/docker-compose.yml run --rm --no-deps \
      -v "$PWD/output/build:/build" lerobot \
      python3 /shared/common/tools/scripts/generate_policy_sdk.py --output /build/generated/policy-sdk
-   ./env.sh up lerobot
+   ./env.sh lerobot
    ```
 
-3. **在容器内运行转换、训练与策略服务**：
+3. **在 `lerobot` 容器内（工作目录 `/app`）运行转换、训练与策略服务**：
 
    ```bash
-   ./env.sh exec lerobot scripts/convert.sh --robot marvin --backend mujoco --task stack
-   ./env.sh exec lerobot scripts/train.sh --robot marvin --backend mujoco --task stack --mode full
-   ./env.sh exec lerobot scripts/server_policy.sh --robot marvin --backend mujoco --task stack
+   scripts/convert.sh --robot marvin --backend mujoco --task stack
+   scripts/train.sh --robot marvin --backend mujoco --task stack --mode full
+   scripts/serve_policy.sh --robot marvin --backend mujoco --task stack
    ```
 
 ### 第二步：本机通过 SSH 隧道联调（通用）
@@ -116,7 +116,7 @@ bash learning/lerobot/scripts/server_policy.sh --robot marvin --backend mujoco -
    rsync -aR user@remote:/path/to/sim_dual_arm/./output/marvin/mujoco/stack/models/act_YYYYMMDD_HHMMSS/ .
    ```
 
-2. **远端启动策略服务并保持运行**：按方式 A 或方式 B 启动 `server_policy.sh`（默认监听 `127.0.0.1:50051`）。
+2. **远端启动策略服务并保持运行**：按方式 A 或方式 B 启动 `serve_policy.sh`（默认监听 `127.0.0.1:50051`）。
 3. **本机建立 SSH 本地转发（在本机宿主机新终端保持运行）**：
 
    ```bash
@@ -128,15 +128,15 @@ bash learning/lerobot/scripts/server_policy.sh --robot marvin --backend mujoco -
 4. **本机启动后端与推理**：
 
    ```bash
-   # 单局或交互推理（在 runtime 容器内执行）
-   ./env.sh exec runtime scripts/client_policy.sh --robot marvin --backend mujoco --task stack \
-     --reset-seed 20000
-   ./env.sh exec runtime scripts/client_interactive.sh --robot marvin --backend mujoco --task stack \
+   # 单局或交互推理（先在宿主机执行 ./env.sh runtime 进入容器后执行）
+   scripts/run_policy.sh --robot marvin --backend mujoco --task stack \
+     --seed 20000
+   scripts/run_policy.sh -i --robot marvin --backend mujoco --task stack \
      --seed 20000
 
-   # 批量并行推理（在本机宿主机仓库根目录执行）
-   ./inference_parallel.sh --robot marvin --backend mujoco --task stack \
-     --count 10 --workers auto
+   # 批量并行评估（在本机宿主机仓库根目录执行）
+   ./eval_parallel.sh --robot marvin --backend mujoco --task stack \
+     --episodes 10 --workers auto
    ```
 
 ---

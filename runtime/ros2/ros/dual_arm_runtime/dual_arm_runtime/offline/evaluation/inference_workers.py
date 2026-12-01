@@ -30,8 +30,8 @@ def prepare_workers(
     directory: Path,
     workers: int,
     domain_base: int,
-    runtime_template: Path,
-    backend_template: Path,
+    runtime_config: Path,
+    backend_config: Path,
     speed: float | None,
     selection: dict[str, Any] | None = None,
 ) -> Path:
@@ -41,32 +41,32 @@ def prepare_workers(
         raise CampaignError(
             "worker directory must be below the mounted project output directory"
         )
-    runtime_template, backend_template = (runtime_template.resolve(), backend_template.resolve())
-    runtime = yaml.safe_load(runtime_template.read_text())
-    backend = yaml.safe_load(backend_template.read_text())
+    runtime_config, backend_config = (runtime_config.resolve(), backend_config.resolve())
+    runtime = yaml.safe_load(runtime_config.read_text())
+    backend = yaml.safe_load(backend_config.read_text())
     if speed is None:
         speed = float(backend.get("run", {}).get("realtime_speed", 1.0))
         if not math.isfinite(speed) or not 0.1 < speed <= 100:
-            raise CampaignError("backend template realtime speed is not within (0.1, 100]")
+            raise CampaignError("backend config realtime speed is not within (0.1, 100]")
     if selection is None and (
         runtime.get("action_source") != "policy"
         or backend["robot"].get("task_mode") != "inference"
     ):
-        raise CampaignError("parallel inference requires policy runtime and inference backend templates")
+        raise CampaignError("parallel inference requires policy runtime and inference backend configs")
     for name in REFERENCES:
         if name in runtime:
-            runtime[name] = str((runtime_template.parent / runtime[name]).resolve())
+            runtime[name] = str((runtime_config.parent / runtime[name]).resolve())
     backend_impl = (
         str(selection["backend"])
         if selection is not None and selection.get("backend")
         else None
     )
-    validate_backend_references(backend, backend_template, project, backend_impl)
-    backend_config = backend_config_for_simulation(
-        backend_template, project, backend_impl
+    validate_backend_references(backend, backend_config, project, backend_impl)
+    backend_config_sim = backend_config_for_simulation(
+        backend_config, project, backend_impl
     )
     recipes = recipe_records(
-        ("runtime_policy", "simulation_policy"), runtime_template, backend_template, selection
+        ("runtime_policy", "simulation_policy"), runtime_config, backend_config, selection
     )
     return write_worker_manifest(
         directory=directory,
@@ -75,7 +75,7 @@ def prepare_workers(
         domain_base=domain_base,
         namespace_prefix="infer",
         runtime_document=runtime,
-        backend_config=backend_config,
+        backend_config=backend_config_sim,
         recipes=recipes,
         selection=selection,
         overrides=lambda domain_id, namespace: {
@@ -112,17 +112,17 @@ def main() -> int:
                 binding_sha256=args.binding_sha256,
             )
             runtime_config = Path(selection["recipes"]["runtime_policy"]["path"])
-            backend_template = Path(selection["recipes"]["simulation_policy"]["path"])
+            backend_config = Path(selection["recipes"]["simulation_policy"]["path"])
         else:
             runtime_config = project_path(args.runtime_config, ROOT)
-            backend_template = project_path(args.backend_template, ROOT)
+            backend_config = project_path(args.backend_config, ROOT)
         manifest = prepare_workers(
             ROOT,
             args.directory,
             args.workers,
             args.domain_base,
             runtime_config,
-            backend_template,
+            backend_config,
             args.realtime_speed,
             selection,
         )

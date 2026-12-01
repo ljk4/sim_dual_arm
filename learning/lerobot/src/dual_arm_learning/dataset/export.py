@@ -407,7 +407,11 @@ def _validate_export(
 
 
 def _predict_episode(
-    entry: dict[str, Any], config: DatasetConfig, profile_hash: str
+    entry: dict[str, Any],
+    config: DatasetConfig,
+    profile_hash: str,
+    *,
+    synthetic: bool = False,
 ) -> SourceEpisode:
     export_dir = resolve_export_dir(entry["attempt_dir"], config.attempt_export_glob)
     rows, raw_by_chunk, labels, quality, facts = _validate_export(
@@ -420,12 +424,16 @@ def _predict_episode(
     if config.require_quality and quality.get("qualified") is not True:
         raise ExportError(f"{export_dir}: export is not quality qualified")
     action_source = str(labels.get("action_source", ""))
-    if action_source not in {"teacher", "teleop_gamepad"}:
+    if action_source not in {"teacher", "teleop_gamepad", "policy"}:
         raise ExportError(
             f"{export_dir}: unsupported demonstration source {action_source!r}"
         )
-    if action_source == "teleop_gamepad" and labels.get("test_only") is not False:
-        raise ExportError(f"{export_dir}: teleop training data requires test_only=false")
+    if (
+        action_source in {"teleop_gamepad", "policy"}
+        and labels.get("test_only") is not False
+        and not synthetic
+    ):
+        raise ExportError(f"{export_dir}: {action_source} training data requires test_only=false")
     return SourceEpisode(
         attempt_id=entry["attempt_id"],
         seed=entry["seed"],

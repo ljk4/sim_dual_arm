@@ -24,10 +24,15 @@ def test_auto_workers_respects_cpu_memory_and_gpu_headroom(
 
 
 @pytest.mark.parametrize("arguments", [
-    ["--count", "0"], ["--workers", "0"], ["--workers", "17"], ["--workers", "invalid"],
-    ["--workers", "2", "--count", "2", "--domain-base", "232"],
-    ["--realtime-speed", "nan"], ["--max-consecutive-failures", "0"],
-    ["--target-total", "0"], ["--count", "1", "--target-total", "50"],
+    ["--episodes", "0"], ["--workers", "0"], ["--workers", "17"], ["--workers", "invalid"],
+    ["--workers", "2", "--episodes", "2", "--domain-base", "232"],
+    ["--realtime-speed", "nan"], ["--max-failures", "0"],
+    ["--target-episodes", "0"], ["--episodes", "1", "--target-episodes", "50"],
+    ["--source", "teleop", "--robot", "test_sim", "--backend", "mujoco", "--task", "stack"],
+    [
+        "--source", "teacher", "--policy-endpoint", "127.0.0.1:50051",
+        "--robot", "test_sim", "--backend", "mujoco", "--task", "stack",
+    ],
     ["--robot", "test_sim", "--task", "stack", "--set", "reset.enabled=false"],
 ])
 def test_invalid_options_fail_before_starting_containers(monkeypatch, arguments):
@@ -83,18 +88,18 @@ def test_cleanup_honors_controller_stop_grace_before_stopping_backend(
 
 
 @pytest.mark.parametrize("current,target,remaining", [(0, 50, 50), (17, 50, 33), (50, 50, 0), (50, 60, 10)])
-def test_target_total_counts_existing_formal_data(tmp_path, current, target, remaining):
+def test_target_episodes_counts_existing_formal_data(tmp_path, current, target, remaining):
     args = SimpleNamespace(
-        target_total=target,
+        target_episodes=target,
         purpose="formal",
-        config="campaign.yaml",
-        count=None,
+        campaign_config="campaign.yaml",
+        episodes=None,
     )
     docker = record_parallel.DockerWorkers(args, tmp_path)
     status = {"purposes": {"formal": {"qualified": current}}}
 
     assert docker.resolve_target({"campaign_status": status}) is (remaining == 0)
-    assert args.count == remaining
+    assert args.episodes == remaining
 
 
 def test_already_reached_target_does_not_start_simulation_workers(tmp_path, monkeypatch):
@@ -109,10 +114,10 @@ def test_already_reached_target_does_not_start_simulation_workers(tmp_path, monk
     assert record_parallel.main(
         [
             "--project-root", str(tmp_path),
-            "--config", "campaign.yaml",
+            "--campaign-config", "campaign.yaml",
             "--runtime-config", "runtime.yaml",
-            "--backend-template", "backend.yaml",
-            "--target-total", "50",
+            "--backend-config", "backend.yaml",
+            "--target-episodes", "50",
             "--workers", "4",
         ]
     ) == 0
@@ -158,7 +163,7 @@ def test_scenario_conflicts_with_explicit_recipes_before_docker(tmp_path, monkey
                 "--robot", "synthetic_sim",
                 "--backend", "mujoco",
                 "--task", "stack",
-                "--config", "campaign.yaml",
+                "--campaign-config", "campaign.yaml",
             ]
         )
     assert error.value.code == 2
@@ -242,13 +247,14 @@ def test_worker_preparation_receives_binding_identity(tmp_path, monkeypatch):
     (directory / "workers.json").write_text('{"workers": []}\n')
     args = SimpleNamespace(
         project_root=tmp_path,
+        source="teacher",
         robot="synthetic_sim",
         backend="mujoco",
         task="stack",
         shared_root=tmp_path / "shared",
-        config=None,
+        campaign_config=None,
         runtime_config=None,
-        backend_template=None,
+        backend_config=None,
         workers=2,
         domain_base=170,
         realtime_speed=1.0,
@@ -279,24 +285,27 @@ def test_worker_preparation_receives_binding_identity(tmp_path, monkeypatch):
     assert "--task" in command and "stack" in command
     assert "--shared-root" in command and "/shared" in command
     assert "--binding-sha256" in command and "a" * 64 in command
+    assert "--source" in command and "teacher" in command
     assert "--runtime-config" not in command
-    assert "--backend-template" not in command
+    assert "--backend-config" not in command
 
 
 def test_preflight_command_converts_host_paths(tmp_path):
     args = SimpleNamespace(
         project_root=tmp_path,
+        source="policy",
         robot=None,
         backend=None,
         task=None,
         shared_root=None,
-        config="shared/scenarios/x/campaign.yaml",
+        campaign_config="shared/scenarios/x/campaign.yaml",
         runtime_config="shared/scenarios/x/runtime.yaml",
-        backend_template="shared/scenarios/x/backend.yaml",
+        backend_config="shared/scenarios/x/backend.yaml",
         purpose="formal",
-        target_total=None,
+        target_episodes=None,
     )
     command = record_parallel.DockerWorkers(args, tmp_path / "pool").preflight_command()
+    assert "--source" in command and "policy" in command
     assert "/shared/scenarios/x/campaign.yaml" in command
     assert "/shared/scenarios/x/runtime.yaml" in command
     assert "/shared/scenarios/x/backend.yaml" in command
@@ -311,7 +320,7 @@ def test_preflight_command_converts_host_paths(tmp_path):
     assert "--backend" in command and "mujoco" in command
     assert "--task" in command and "stack" in command
     assert "/shared" in command
-    assert "--config" not in command
+    assert "--campaign-config" not in command
 
 
 def test_pool_and_inference_progress_include_eta_and_timestamp(tmp_path, capsys):
@@ -319,8 +328,8 @@ def test_pool_and_inference_progress_include_eta_and_timestamp(tmp_path, capsys)
 
     args = SimpleNamespace(
         project_root=tmp_path,
-        count=10,
-        max_consecutive_failures=3,
+        episodes=10,
+        max_failures=3,
     )
     pool = record_pool.RecordingPool(
         args,
@@ -355,8 +364,8 @@ def test_record_pool_tty_progress_is_single_line_and_fits_terminal_width(
     monkeypatch.setattr(offline_progress.os, "get_terminal_size", lambda *_a: (_ for _ in ()).throw(OSError()))
     args = SimpleNamespace(
         project_root=tmp_path,
-        count=10,
-        max_consecutive_failures=3,
+        episodes=10,
+        max_failures=3,
     )
     pool = record_pool.RecordingPool(
         args,
@@ -391,18 +400,18 @@ def test_runtime_command_forwards_tty_and_columns(tmp_path, monkeypatch):
     assert "COLUMNS=92" in cmd
 
 
-def test_inference_parallel_defaults_to_random_seed_start(tmp_path, monkeypatch):
-    from host import inference_parallel
+def test_eval_parallel_defaults_to_random_seed_start(tmp_path, monkeypatch):
+    from host import eval_parallel
 
-    parsed = inference_parallel.parser().parse_args(
+    parsed = eval_parallel.parser().parse_args(
         ["--robot", "marvin", "--backend", "mujoco", "--task", "stack"]
     )
     assert parsed.seed_start is None
 
     seen_seed_starts: list[int] = []
-    monkeypatch.setattr(inference_parallel.secrets, "randbelow", lambda upper: 987654)
+    monkeypatch.setattr(eval_parallel.secrets, "randbelow", lambda upper: 987654)
 
-    class _FakeInferenceDocker:
+    class _FakeEvalDocker:
         def __init__(self, args, directory, batch_id):
             seen_seed_starts.append(args.seed_start)
 
@@ -431,9 +440,9 @@ def test_inference_parallel_defaults_to_random_seed_start(tmp_path, monkeypatch)
         def cleanup(self):
             pass
 
-    monkeypatch.setattr(inference_parallel, "DockerWorkers", _FakeInferenceDocker)
+    monkeypatch.setattr(eval_parallel, "DockerWorkers", _FakeEvalDocker)
     assert (
-        inference_parallel.main(
+        eval_parallel.main(
             [
                 "--project-root",
                 str(tmp_path),
@@ -452,7 +461,7 @@ def test_inference_parallel_defaults_to_random_seed_start(tmp_path, monkeypatch)
     assert seen_seed_starts == [987654]
 
     with pytest.raises(SystemExit) as error:
-        inference_parallel.main(
+        eval_parallel.main(
             [
                 "--project-root",
                 str(tmp_path),

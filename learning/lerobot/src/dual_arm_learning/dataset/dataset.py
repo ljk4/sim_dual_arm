@@ -38,6 +38,8 @@ def _resolve_episodes(
     config: DatasetConfig,
     profile_hash: str,
     progress: ConsoleProgress | None = None,
+    *,
+    synthetic: bool = False,
 ) -> tuple[list[SourceEpisode], list[SourceEpisode]]:
     entries = _select_entries(select, config)
     _train_count, validation_count = config.split_counts(len(entries))
@@ -49,7 +51,11 @@ def _resolve_episodes(
     if progress is not None:
         progress.phase("校验源数据", len(entries), unit="条")
     for entry in entries:
-        episode = _predict_episode(entry, config, profile_hash)
+        episode = (
+            _predict_episode(entry, config, profile_hash, synthetic=True)
+            if synthetic
+            else _predict_episode(entry, config, profile_hash)
+        )
         if episode.global_index in validation_slots:
             validation_eps.append(episode)
         else:
@@ -167,7 +173,9 @@ def convert(
     profile_id = profile_doc.get("profile_id")
     if not isinstance(profile_id, str) or not profile_id:
         raise ExportError(f"{config.profile_path}: profile has no profile_id")
-    train_eps, validation_eps = _resolve_episodes(select, config, profile_hash, progress)
+    train_eps, validation_eps = _resolve_episodes(
+        select, config, profile_hash, progress, synthetic=synthetic
+    )
     output = _prepare_output(config, replace, synthetic)
     configure_local_caches(config.cache_root, data_root=config.output_root)
     free = shutil.disk_usage(output.parent).free

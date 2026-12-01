@@ -84,10 +84,10 @@ def test_business_scripts_still_refuse_host_execution():
     scripts.extend(
         [
             ROOT / "simulation/mujoco/scripts/backend.sh",
-            ROOT / "simulation/mujoco/scripts/inference_backend.sh",
-            ROOT / "simulation/mujoco/scripts/teacher_backend.sh",
             ROOT / "simulation/mujoco/scripts/viewer.sh",
             ROOT / "runtime/ros2/scripts/record.sh",
+            ROOT / "runtime/ros2/scripts/run_policy.sh",
+            ROOT / "learning/lerobot/scripts/serve_policy.sh",
         ]
     )
     for script in scripts:
@@ -110,14 +110,23 @@ def test_parallel_entry_shows_help_on_host_without_starting_docker():
         capture_output=True, text=True, timeout=10,
     )
     assert result.returncode == 0
-    assert "--workers" in result.stdout and "--count" in result.stdout
+    assert "--workers" in result.stdout and "--episodes" in result.stdout and "--source" in result.stdout
+
+    eval_result = subprocess.run(
+        ["bash", str(ROOT / "eval_parallel.sh"), "--help"],
+        env={**os.environ, "PROJECT_CONTAINER": "0"},
+        capture_output=True, text=True, timeout=10,
+    )
+    assert eval_result.returncode == 0
+    assert "--workers" in eval_result.stdout and "--episodes" in eval_result.stdout
 
 
 def test_parallel_entry_explains_host_requirement_inside_container():
-    result = subprocess.run(
-        ["bash", str(ROOT / "record_parallel.sh"), "--help"],
-        env={**os.environ, "PROJECT_CONTAINER": "1"},
-        capture_output=True, text=True, timeout=10,
-    )
-    assert result.returncode == 2
-    assert "宿主机" in result.stderr
+    for script in ("record_parallel.sh", "eval_parallel.sh", "export_video.sh"):
+        result = subprocess.run(
+            ["bash", str(ROOT / script), "--help"],
+            env={**os.environ, "PROJECT_CONTAINER": "1"},
+            capture_output=True, text=True, timeout=10,
+        )
+        assert result.returncode == 2, script
+        assert "宿主机" in result.stderr

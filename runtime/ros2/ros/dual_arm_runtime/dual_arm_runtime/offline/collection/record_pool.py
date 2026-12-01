@@ -34,7 +34,10 @@ from dual_arm_runtime.offline.collection.campaign_ledger import (
     check_environment,
     finished,
 )
-from dual_arm_runtime.offline.collection.collect_attempt import check_ros_sdk
+from dual_arm_runtime.offline.collection.collect_attempt import (
+    check_policy_sdk,
+    check_ros_sdk,
+)
 from dual_arm_runtime.offline.progress import (
     ascii_bar,
     finish_progress_line,
@@ -54,7 +57,9 @@ class ActiveRecording:
     started: float
 
 
-def load_worker_plan(path: Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+def load_worker_plan(
+    path: Path, *, source: str = "teacher"
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     document = json.loads(path.read_text(encoding="utf-8"))
     workers = document.get("workers", [])
     if not 1 <= len(workers) <= 16:
@@ -63,23 +68,28 @@ def load_worker_plan(path: Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         if len({item[field] for item in workers}) != len(workers):
             raise CampaignError(f"workers must have distinct {field}")
     selection = document.get("selection")
+    recipe_fields = (
+        ("runtime_policy", "simulation_policy")
+        if source == "policy"
+        else ("runtime_teacher", "simulation_teacher")
+    )
     if selection is not None and selection.get("mode") == "scenario":
         binding = selection.get("binding") or {}
         if not binding.get("sha256") or not selection.get("scenario_id"):
             raise CampaignError("scenario worker manifest lacks binding identity")
         recipes = selection.get("recipes") or {}
         capability = (selection.get("capabilities") or {}).get("teacher")
-        if not capability:
+        if source == "teacher" and not capability:
             raise CampaignError("scenario worker manifest lacks a Teacher capability")
         for worker in workers:
-            if worker.get("teacher_api") != capability:
+            if source == "teacher" and worker.get("teacher_api") != capability:
                 raise CampaignError("workers must share the selected Teacher capability")
             worker_binding = worker.get("binding") or {}
             if worker_binding.get("sha256") != binding["sha256"] or worker_binding.get(
                 "path"
             ) != binding.get("path"):
                 raise CampaignError("workers must share the selected binding identity")
-            for field in ("runtime_teacher", "simulation_teacher"):
+            for field in recipe_fields:
                 worker_recipe = (worker.get("recipes") or {}).get(field) or {}
                 selected_recipe = recipes.get(field) or {}
                 if worker_recipe.get("path") != selected_recipe.get("path") or worker_recipe.get(
@@ -142,18 +152,19 @@ class RecordingPool:
         )
 
     def available_slots(self) -> int:
-        return max(0, self.args.count - self.qualified - len(self.active))
+        return max(0, self.args.episodes - self.qualified - len(self.active))
 
     def launch(self, worker: dict[str, Any]) -> None:
         from dual_arm_runtime.offline.collection.record import _collector_command
 
+        source = getattr(self.args, "command", "teacher")
         run_args = argparse.Namespace(
             purpose=self.args.purpose,
             kind="rollout",
-            mode="teacher",
+            mode=source,
             seed=None,
             episode_id=None,
-            config=self.args.config,
+            campaign_config=self.args.campaign_config,
             runtime_config=worker["runtime_config"],
         )
         check_environment(self.args.project_root, self.config, self.output)
@@ -246,24 +257,24 @@ class RecordingPool:
         return format_duration(seconds)
 
     def _estimated_remaining(self, elapsed: float) -> float | None:
-        if self.qualified >= self.args.count:
+        if self.qualified >= self.args.episodes:
             return 0.0
         if self.qualified <= 0:
             return None
-        return elapsed * (self.args.count - self.qualified) / self.qualified
+        return elapsed * (self.args.episodes - self.qualified) / self.qualified
 
     def _render_progress(self, *, force: bool = False) -> None:
         is_tty = self._is_tty()
         if not is_tty and not force:
             return
         bar_width = 10 if (not is_tty or terminal_columns() >= 78) else 6
-        bar = ascii_bar(self.qualified, self.args.count, width=bar_width)
+        bar = ascii_bar(self.qualified, self.args.episodes, width=bar_width)
         elapsed = time.monotonic() - self.started
         eta = self._estimated_remaining(elapsed)
         line = (
-            f"并行采集 [{bar}] {self.qualified}/{self.args.count} "
+            f"并行采集 [{bar}] {self.qualified}/{self.args.episodes} "
             f"| 在途 {len(self.active)} "
-            f"| 连败 {self.consecutive_failures}/{self.args.max_consecutive_failures} "
+            f"| 连败 {self.consecutive_failures}/{self.args.max_failures} "
             f"| 用时 {self._format_duration(elapsed)} "
             f"| 剩余 {self._format_duration(eta)}"
         )
@@ -277,7 +288,7 @@ class RecordingPool:
         else:
             self.worker_failures[worker_id] = self.worker_failures.get(worker_id, 0) + 1
         self._render_progress()
-        if self.consecutive_failures >= self.args.max_consecutive_failures:
+        if self.consecutive_failures >= self.args.max_failures:
             self.reason, self.exit_code = "consecutive_failures", 1
 
     def finish(self, active: ActiveRecording, code: int, failure: str = "") -> None:
@@ -313,7 +324,7 @@ class RecordingPool:
 
     def run(self) -> int:
         try:
-            while self.qualified < self.args.count and self.exit_code == 0:
+            while self.qualified < self.args.episodes and self.exit_code == 0:
                 for active in tuple(self.active):
                     code = active.process.poll()
                     if code is None and time.monotonic() - active.started >= float(
@@ -345,7 +356,7 @@ class RecordingPool:
                         self.allocation_error = str(error)
                     if self.exit_code:
                         break
-                if not self.active and self.qualified < self.args.count and self.exit_code == 0:
+                if not self.active and self.qualified < self.args.episodes and self.exit_code == 0:
                     if self.allocation_error or self.attempted == before_launch:
                         self.reason, self.exit_code = "campaign_stopped", 2
                 if self.active and self.exit_code == 0:
@@ -361,18 +372,19 @@ class RecordingPool:
         elapsed = time.monotonic() - self.started
         summary = {
             "event": "recording.finished",
+            "source": getattr(self.args, "command", "teacher"),
             "reason": self.reason,
-            "requested": self.args.count,
+            "requested": self.args.episodes,
             "qualified": self.qualified,
             "attempted": self.attempted,
             "cancelled": self.cancelled,
             "consecutive_failures": self.consecutive_failures,
-            "max_consecutive_failures": self.args.max_consecutive_failures,
+            "max_failures": self.args.max_failures,
             "workers": len(self.workers),
             "elapsed_s": round(elapsed, 3),
             "qualified_per_hour": round(self.qualified * 3600 / max(elapsed, 0.001), 1),
             "error": self.allocation_error or None,
-            "target_total": self.args.target_total,
+            "target_episodes": self.args.target_episodes,
             "campaign_qualified": self.campaign_qualified(),
             "selection": self.selection,
         }
@@ -380,7 +392,7 @@ class RecordingPool:
             with self.ledger.locked():
                 records = self.ledger.records()
             destination = campaign.write_formal_selection(
-                self.args.project_root, self.config, records, self.args.config
+                self.args.project_root, self.config, records, self.args.campaign_config
             )
             if destination is not None:
                 summary["formal_select"] = str(destination)
@@ -395,7 +407,7 @@ class RecordingPool:
             "campaign_stopped": "采集停止",
         }.get(self.reason, self.reason)
         print(
-            f"并行采集结束：{reason_text} | 合格 {self.qualified}/{self.args.count} | "
+            f"并行采集结束：{reason_text} | 合格 {self.qualified}/{self.args.episodes} | "
             f"已尝试 {self.attempted} | 取消 {self.cancelled} | "
             f"用时 {self._format_duration(elapsed)} | "
             f"合格速率 {summary['qualified_per_hour']}/小时",
@@ -415,7 +427,8 @@ class RecordingPool:
 
 
 def record_parallel(args: argparse.Namespace, config: dict[str, Any]) -> int:
-    document, workers = load_worker_plan(args.worker_manifest)
+    source = getattr(args, "command", "teacher")
+    document, workers = load_worker_plan(args.worker_manifest, source=source)
     selection = document.get("selection")
     expected = args.selection
     if expected is not None:
@@ -432,6 +445,10 @@ def record_parallel(args: argparse.Namespace, config: dict[str, Any]) -> int:
     )
     if code:
         return code
+    if source == "policy":
+        code = check_policy_sdk(args.project_root, shared_root=args.shared_root)
+        if code:
+            return code
     paths = config["paths"]
     ledger = Ledger(
         project_path(paths["ledger"], args.project_root),
@@ -442,8 +459,8 @@ def record_parallel(args: argparse.Namespace, config: dict[str, Any]) -> int:
     previous = signal.signal(signal.SIGTERM, handle_sigterm)
     try:
         pool = RecordingPool(args, config, ledger, workers, selection)
-        if args.target_total is not None:
-            args.count = max(0, args.target_total - pool.campaign_qualified())
+        if args.target_episodes is not None:
+            args.episodes = max(0, args.target_episodes - pool.campaign_qualified())
         return pool.run()
     finally:
         signal.signal(signal.SIGTERM, previous)

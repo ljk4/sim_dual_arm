@@ -11,7 +11,9 @@ from dual_arm_runtime.offline.collection import campaign, record, record_preflig
 from dual_arm_runtime.offline.collection.campaign_ledger import CampaignError
 from dual_arm_runtime.offline.collection.scenario_selection import (
     campaign_config_path,
+    select_campaign_status,
     select_collection,
+    select_policy_collection,
 )
 from dual_arm_runtime.offline.export import export_episode
 from scenario_fixtures import ROOT
@@ -187,7 +189,7 @@ def test_preflight_plan_is_read_only(tmp_path):
     assert plan["selection"]["binding"]["sha256"] == sha(tree.scenario.binding_path)
     assert plan["campaign_config"] == str(tree.campaign_recipe.resolve())
     assert plan["runtime_config"] == str(tree.runtime_recipe.resolve())
-    assert plan["simulation_template"] == str(tree.backend_recipe.resolve())
+    assert plan["backend_config"] == str(tree.backend_recipe.resolve())
     assert "formal_target_qualified" not in plan["campaign_status"]
     assert plan["stop_grace_s"] == 45.0
     assert not (tree.repo / "output/synthetic_sim/mujoco/stack").exists()
@@ -197,7 +199,7 @@ def test_preflight_plan_is_read_only(tmp_path):
 def test_preflight_rejects_unmounted_or_conflicting_selection(tmp_path):
     tree = build_collection_tree(tmp_path)
     args = _preflight_args(tree)
-    args.config = tree.campaign_recipe
+    args.campaign_config = tree.campaign_recipe
     with pytest.raises(CampaignError, match="cannot be combined"):
         record_preflight.build_plan(args)
 
@@ -210,12 +212,12 @@ def test_preflight_rejects_unmounted_or_conflicting_selection(tmp_path):
     assert not (tree.repo / "output/synthetic_sim/mujoco/stack").exists()
 
 
-def test_preflight_allows_arbitrary_positive_target_total(tmp_path):
+def test_preflight_allows_arbitrary_positive_target_episodes(tmp_path):
     tree = build_collection_tree(tmp_path)
-    plan = record_preflight.build_plan(_preflight_args(tree, "--target-total", "60"))
+    plan = record_preflight.build_plan(_preflight_args(tree, "--target-episodes", "60"))
     assert plan["selection"]["binding"]["sha256"] == sha(tree.scenario.binding_path)
     with pytest.raises(CampaignError, match="positive"):
-        record_preflight.build_plan(_preflight_args(tree, "--target-total", "0"))
+        record_preflight.build_plan(_preflight_args(tree, "--target-episodes", "0"))
 
 
 def test_record_selection_uses_binding_recipes_for_runner_and_exporter(tmp_path):
@@ -225,6 +227,7 @@ def test_record_selection_uses_binding_recipes_for_runner_and_exporter(tmp_path)
         [
             "--project-root",
             str(tree.repo),
+            "teacher",
             "--robot",
             ROBOT,
             "--backend",
@@ -237,7 +240,7 @@ def test_record_selection_uses_binding_recipes_for_runner_and_exporter(tmp_path)
     )
     args.project_root = args.project_root.resolve()
     record._resolve_selection(args, parser)
-    assert args.config == str(tree.campaign_recipe.resolve())
+    assert args.campaign_config == str(tree.campaign_recipe.resolve())
     assert args.runtime_config == str(tree.runtime_recipe.resolve())
     assert args.selection["binding"]["sha256"] == sha(tree.scenario.binding_path)
     command = record._collector_command(args)
@@ -249,7 +252,7 @@ def test_record_direct_mode_requires_explicit_recipes(tmp_path):
     tree = build_collection_tree(tmp_path)
     parser = record.parser()
     with pytest.raises(SystemExit) as error:
-        args = parser.parse_args(["--project-root", str(tree.repo)])
+        args = parser.parse_args(["--project-root", str(tree.repo), "teacher"])
         args.project_root = args.project_root.resolve()
         record._resolve_selection(args, parser)
     assert error.value.code == 2
@@ -258,7 +261,8 @@ def test_record_direct_mode_requires_explicit_recipes(tmp_path):
         [
             "--project-root",
             str(tree.repo),
-            "--config",
+            "teacher",
+            "--campaign-config",
             str(tree.campaign_recipe),
             "--runtime-config",
             str(tree.runtime_recipe),
@@ -266,7 +270,7 @@ def test_record_direct_mode_requires_explicit_recipes(tmp_path):
     )
     args.project_root = args.project_root.resolve()
     record._resolve_selection(args, parser)
-    assert args.config == str(tree.campaign_recipe)
+    assert args.campaign_config == str(tree.campaign_recipe)
     assert args.runtime_config == str(tree.runtime_recipe)
     assert args.selection is None
 
@@ -276,6 +280,7 @@ def test_record_scenario_conflicts_fail_before_any_ledger(tmp_path):
     base = [
         "--project-root",
         str(tree.repo),
+        "teacher",
         "--robot",
         ROBOT,
         "--backend",
@@ -286,14 +291,14 @@ def test_record_scenario_conflicts_fail_before_any_ledger(tmp_path):
         str(tree.shared),
     ]
     for extra in (
-        ["--config", str(tree.campaign_recipe)],
+        ["--campaign-config", str(tree.campaign_recipe)],
         ["--runtime-config", str(tree.runtime_recipe)],
     ):
         with pytest.raises(SystemExit) as error:
             record.main([*base, *extra])
         assert error.value.code == 2
     with pytest.raises(SystemExit) as error:
-        record.main(["--project-root", str(tree.repo), "--shared-root", str(tree.shared)])
+        record.main(["--project-root", str(tree.repo), "teacher", "--shared-root", str(tree.shared)])
     assert error.value.code == 2
     assert not (tree.repo / "output/synthetic_sim/mujoco/stack").exists()
 
@@ -425,12 +430,14 @@ def test_direct_relative_recipes_reach_collector_as_mounted_paths(tmp_path, monk
         [
             "--project-root",
             str(tree.repo),
-            "--config",
+            "teacher",
+            "--campaign-config",
             str(tree.campaign_recipe.relative_to(tree.repo)),
             "--runtime-config",
             str(tree.runtime_recipe.relative_to(tree.repo)),
         ]
     )
+    args.project_root = args.project_root.resolve()
     record._resolve_selection(args, parser)
     command = record._collector_command(args)
     for flag, expected in [
@@ -440,3 +447,27 @@ def test_direct_relative_recipes_reach_collector_as_mounted_paths(tmp_path, monk
         actual = command[command.index(flag) + 1]
         assert actual == str(expected.resolve())
         assert Path(actual).read_text() == expected.read_text()
+
+
+def test_real_policy_and_hardware_status_selection():
+    policy_sel = select_policy_collection(
+        robot="marvin",
+        backend="mujoco",
+        task="stack",
+        shared_root=ROOT / "shared",
+        project_root=ROOT,
+        require_parallel=True,
+    )
+    assert policy_sel["recipes"]["runtime_policy"]["path"].endswith("policy_rollout.yaml")
+    assert policy_sel["recipes"]["simulation_policy"]["path"].endswith("backend_stack_policy.yaml")
+    assert policy_sel["recipes"]["campaign"]["path"].endswith("stack_campaign.yaml")
+
+    hw_status = select_campaign_status(
+        robot="marvin",
+        backend="tianji",
+        task="stack",
+        shared_root=ROOT / "shared",
+        project_root=ROOT,
+    )
+    assert hw_status["scenario_id"] == "marvin/tianji/stack"
+    assert hw_status["recipes"]["campaign"]["path"].endswith("stack_campaign.yaml")

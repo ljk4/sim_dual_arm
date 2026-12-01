@@ -97,13 +97,18 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--observation-schema", type=Path)
     parser.add_argument("--action-schema", type=Path)
     parser.add_argument("--device", choices=("cpu", "cuda", "cuda:0"))
-    parser.add_argument("--log-directory", type=Path, default=None)
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=None,
+        help="service log and prediction output directory",
+    )
     parser.add_argument("--run-id", default=None)
     parser.add_argument("--snapshot-name", default="resolved_contract.json")
     parser.add_argument(
         "--save-predictions",
         action="store_true",
-        help="persist per-prediction .npz artifacts under <log-directory>/predictions",
+        help="persist per-prediction .npz artifacts under <output-dir>/predictions",
     )
     parser.add_argument("--debug", action="store_true")
     return parser
@@ -165,9 +170,9 @@ def _serve(
     code = serve_forever(
         config,
         adapter,
-        log_directory=args.log_directory,
+        log_directory=args.output_dir,
         prediction_directory=(
-            args.log_directory / "predictions" if getattr(args, "save_predictions", False) else None
+            args.output_dir / "predictions" if getattr(args, "save_predictions", False) else None
         ),
         prediction_max_bytes=config.logging.max_total_bytes,
         run_id=run_id,
@@ -177,7 +182,7 @@ def _serve(
     )
     if code != 0:
         _write_startup_failure(
-            args.log_directory,
+            args.output_dir,
             stage="serve",
             error=RuntimeError(f"policy service exited {code}"),
             config_path=config_path,
@@ -194,7 +199,7 @@ def _fail(
     config: PolicyServiceConfig | None,
 ) -> int:
     _write_startup_failure(
-        args.log_directory,
+        args.output_dir,
         stage=stage,
         error=error,
         config_path=config_path,
@@ -207,7 +212,7 @@ def _fail(
         f"错误: 策略推理服务启动失败 ({stage}, {type(error).__name__}): {error}",
         file=sys.stderr,
     )
-    print(f"故障记录: {args.log_directory / 'startup_failure.json'}", file=sys.stderr)
+    print(f"故障记录: {args.output_dir / 'startup_failure.json'}", file=sys.stderr)
     return 1
 
 
@@ -250,12 +255,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.shared_root is not None and target is None:
         parser.error("--shared-root requires --robot/--backend/--task")
     args.run_id = args.run_id or os.environ.get("ACT_RUN_ID") or _default_run_id()
-    if args.log_directory is None:
-        env_log_dir = os.environ.get("ACT_LOG_DIRECTORY")
-        if env_log_dir:
-            args.log_directory = Path(env_log_dir)
+    if args.output_dir is None:
+        env_output_dir = os.environ.get("ACT_OUTPUT_DIR")
+        if env_output_dir:
+            args.output_dir = Path(env_output_dir)
         else:
-            args.run_id, args.log_directory = _default_log_directory(
+            args.run_id, args.output_dir = _default_log_directory(
                 *(target or (None, None, None)), args.run_id
             )
     if target is not None and any(
@@ -346,10 +351,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"模型: {config.model_path}", flush=True)
         print(
             f"服务: {config.bind_address}:{config.port} | "
-            f"设备: {config.device} | 日志: {args.log_directory}",
+            f"设备: {config.device} | 日志: {args.output_dir}",
             flush=True,
         )
-        print(f"详细参数: {args.log_directory / args.snapshot_name}", flush=True)
+        print(f"详细参数: {args.output_dir / args.snapshot_name}", flush=True)
         adapter = load_act_adapter(config)
         summary = deployment_summary(config)
         startup = _scalar_fields(

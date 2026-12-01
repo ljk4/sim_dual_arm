@@ -10,8 +10,15 @@ import yaml
 from robot_contracts.project_paths import project_path
 
 from dual_arm_runtime.offline.collection.campaign_ledger import CampaignError
-from dual_arm_runtime.offline.collection.collect_attempt import REFERENCES, check_ros_sdk
-from dual_arm_runtime.offline.collection.scenario_selection import select_collection
+from dual_arm_runtime.offline.collection.collect_attempt import (
+    REFERENCES,
+    check_policy_sdk,
+    check_ros_sdk,
+)
+from dual_arm_runtime.offline.collection.scenario_selection import (
+    select_collection,
+    select_policy_collection,
+)
 from dual_arm_runtime.offline.parallel_common import (
     backend_config_for_simulation,
     parse_worker_prep_args,
@@ -26,12 +33,16 @@ ROOT = Path(os.environ.get("PROJECT_ROOT") or Path(__file__).resolve().parents[7
 
 def _check_selection_paths(
     selection: dict[str, Any],
-    runtime_template: Path,
-    backend_template: Path,
+    runtime_config: Path,
+    backend_config: Path,
+    *,
+    source: str = "teacher",
 ) -> None:
+    runtime_field = "runtime_policy" if source == "policy" else "runtime_teacher"
+    backend_field = "simulation_policy" if source == "policy" else "simulation_teacher"
     for field, path in (
-        ("runtime_teacher", runtime_template),
-        ("simulation_teacher", backend_template),
+        (runtime_field, runtime_config),
+        (backend_field, backend_config),
     ):
         expected = Path(selection["recipes"][field]["path"]).resolve()
         actual = path.resolve()
@@ -44,10 +55,12 @@ def prepare_workers(
     directory: Path,
     workers: int,
     domain_base: int,
-    runtime_template: Path,
-    backend_template: Path,
+    runtime_config: Path,
+    backend_config: Path,
     speed: float,
     selection: dict[str, Any] | None = None,
+    *,
+    source: str = "teacher",
 ) -> Path:
     validate_worker_bounds(workers, domain_base, speed)
     project, directory = project.resolve(), directory.resolve()
@@ -55,37 +68,52 @@ def prepare_workers(
         raise CampaignError(
             "worker directory must be below the mounted project output directory"
         )
-    runtime_template, backend_template = (runtime_template.resolve(), backend_template.resolve())
+    runtime_config, backend_config = (runtime_config.resolve(), backend_config.resolve())
     if selection is not None:
-        _check_selection_paths(selection, runtime_template, backend_template)
-    runtime = yaml.safe_load(runtime_template.read_text(encoding="utf-8"))
-    backend = yaml.safe_load(backend_template.read_text(encoding="utf-8"))
+        _check_selection_paths(selection, runtime_config, backend_config, source=source)
+    runtime = yaml.safe_load(runtime_config.read_text(encoding="utf-8"))
+    backend = yaml.safe_load(backend_config.read_text(encoding="utf-8"))
     if selection is None:
-        if (
-            runtime.get("action_source") != "teacher"
-            or backend["robot"].get("task_mode") != "teacher"
-        ):
-            raise CampaignError("parallel recording requires teacher runtime and backend templates")
-        if not isinstance(runtime.get("teacher_api"), str) or not runtime["teacher_api"]:
-            raise CampaignError("parallel recording runtime template must declare teacher_api")
-        if backend["robot"].get("render_quality", {}).get("enabled") is not True:
-            raise CampaignError("parallel recording requires backend render_quality.enabled")
+        if source == "policy":
+            if (
+                runtime.get("action_source") != "policy"
+                or backend["robot"].get("task_mode") != "inference"
+            ):
+                raise CampaignError(
+                    "parallel policy recording requires policy runtime and inference backend configs"
+                )
+        else:
+            if (
+                runtime.get("action_source") != "teacher"
+                or backend["robot"].get("task_mode") != "teacher"
+            ):
+                raise CampaignError("parallel recording requires teacher runtime and backend configs")
+            if not isinstance(runtime.get("teacher_api"), str) or not runtime["teacher_api"]:
+                raise CampaignError("parallel recording runtime config must declare teacher_api")
+            if backend["robot"].get("render_quality", {}).get("enabled") is not True:
+                raise CampaignError("parallel recording requires backend render_quality.enabled")
     for name in REFERENCES:
         if name in runtime:
-            runtime[name] = str((runtime_template.parent / runtime[name]).resolve())
+            runtime[name] = str((runtime_config.parent / runtime[name]).resolve())
     backend_impl = (
         str(selection["backend"])
         if selection is not None and selection.get("backend")
         else None
     )
-    validate_backend_references(backend, backend_template, project, backend_impl)
+    validate_backend_references(backend, backend_config, project, backend_impl)
     backend_config_sim = backend_config_for_simulation(
-        backend_template, project, backend_impl
+        backend_config, project, backend_impl
     )
+    runtime_field = "runtime_policy" if source == "policy" else "runtime_teacher"
+    backend_field = "simulation_policy" if source == "policy" else "simulation_teacher"
     recipes = recipe_records(
-        ("runtime_teacher", "simulation_teacher"), runtime_template, backend_template, selection
+        (runtime_field, backend_field), runtime_config, backend_config, selection
     )
-    teacher_api = None if selection is None else selection["capabilities"]["teacher"]
+    teacher_api = (
+        None
+        if selection is None or source != "teacher"
+        else (selection.get("capabilities") or {}).get("teacher")
+    )
     return write_worker_manifest(
         directory=directory,
         project=project,
@@ -96,21 +124,21 @@ def prepare_workers(
         backend_config=backend_config_sim,
         recipes=recipes,
         selection=selection,
-        extra_entry=lambda: {"teacher_api": teacher_api},
+        extra_entry=lambda: {"source": source, **({"teacher_api": teacher_api} if source == "teacher" else {})},
         overrides=lambda domain_id, namespace: {
             "domain_id": domain_id,
             "namespace": namespace,
             "realtime_speed": speed,
             "visualization_enabled": False,
-            "render_quality_enabled": True,
-            "task_mode": "teacher",
-            "action_source": "teacher",
+            "render_quality_enabled": source == "teacher",
+            "task_mode": "inference" if source == "policy" else "teacher",
+            "action_source": source,
         },
     )
 
 
 def main() -> int:
-    parser, args = parse_worker_prep_args(__doc__ or "", default_speed=1.0)
+    parser, args = parse_worker_prep_args(__doc__ or "", default_speed=1.0, with_source=True)
     code = check_ros_sdk(
         ROOT,
         robot=args.robot,
@@ -120,32 +148,50 @@ def main() -> int:
     )
     if code:
         return code
+    if args.source == "policy":
+        code = check_policy_sdk(ROOT, shared_root=args.shared_root)
+        if code:
+            return code
     try:
         selection = None
         if args.robot is not None:
-            selection = select_collection(
-                robot=args.robot,
-                backend=args.backend,
-                task=args.task,
-                shared_root=args.shared_root,
-                project_root=ROOT,
-                binding_sha256=args.binding_sha256,
-                require_parallel=True,
-            )
-            runtime_config = Path(selection["recipes"]["runtime_teacher"]["path"])
-            backend_template = Path(selection["recipes"]["simulation_teacher"]["path"])
+            if args.source == "policy":
+                selection = select_policy_collection(
+                    robot=args.robot,
+                    backend=args.backend,
+                    task=args.task,
+                    shared_root=args.shared_root,
+                    project_root=ROOT,
+                    binding_sha256=args.binding_sha256,
+                    require_parallel=True,
+                )
+                runtime_config = Path(selection["recipes"]["runtime_policy"]["path"])
+                backend_config = Path(selection["recipes"]["simulation_policy"]["path"])
+            else:
+                selection = select_collection(
+                    robot=args.robot,
+                    backend=args.backend,
+                    task=args.task,
+                    shared_root=args.shared_root,
+                    project_root=ROOT,
+                    binding_sha256=args.binding_sha256,
+                    require_parallel=True,
+                )
+                runtime_config = Path(selection["recipes"]["runtime_teacher"]["path"])
+                backend_config = Path(selection["recipes"]["simulation_teacher"]["path"])
         else:
             runtime_config = project_path(args.runtime_config, ROOT)
-            backend_template = project_path(args.backend_template, ROOT)
+            backend_config = project_path(args.backend_config, ROOT)
         manifest = prepare_workers(
             ROOT,
             args.directory,
             args.workers,
             args.domain_base,
             runtime_config,
-            backend_template,
+            backend_config,
             args.realtime_speed,
             selection,
+            source=args.source,
         )
     except (CampaignError, OSError, ValueError, KeyError, TypeError) as error:
         parser.error(str(error))
