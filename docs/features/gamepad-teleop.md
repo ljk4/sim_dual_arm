@@ -2,6 +2,8 @@
 
 手柄遥操作为 Runtime 的 `teleop_gamepad` 控制源，通过公共 ROS 2 Robot API 获取观测、申请控制租约、提交轨迹并录制 MCAP。`marvin/mujoco/{stack,handover}` 与 `marvin/tianji/{stack,handover}` 共用输入、微分 IK、虚拟目标和采集入口；任务成功由操作者按键验收。
 
+> 仅需无录制纯手柄操控（支持默认空桌与本电脑直连真机）或 Real2Sim 实时对照（Mirror 镜像 / Lockstep 双端同控 / Compare HUD），请见 [纯手柄遥操与 Real2Sim 实时对照](纯手柄遥操与Real2Sim实时对照.md)。
+
 ## 宿主机输入与容器准备
 
 在宿主机连接手柄后，先构建并进入 `runtime` 容器：

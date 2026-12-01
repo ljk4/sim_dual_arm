@@ -1,0 +1,12 @@
+# Robot-level (task-free) defaults for Marvin pure teleoperation and Real2Sim comparison.
+robot_id: marvin
+profiles:
+  robot: profiles/robot/profile.json
+  observation: profiles/observations/marvin_rgb_joint.json
+  action: profiles/actions/marvin_joint_position.json
+recipes:
+  simulation_teleop: configs/simulation_backend_teleop.yaml
+  hardware_backend: configs/hardware_backend.yaml
+  runtime_teleop: configs/runtime_teleop.yaml
+teleop:
+  config: teleop.yaml

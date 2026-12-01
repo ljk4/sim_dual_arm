@@ -1,0 +1,70 @@
+# Robot-level calibrated Marvin + empty table scene (no task props).
+physics:
+  timestep: 0.002
+  gravity: [0.0, 0.0, -9.81]
+  integrator: implicitfast
+  cone: elliptic
+  impratio: 10.0
+  noslip_iterations: 3
+  object_contact_dim: 4
+  object_friction: [1.0, 0.02, 0.0001]
+
+robot:
+  assembly: marvin
+  base_position: [0.0, 0.0, 0.0]
+  base_yaw_deg: 0.0
+  home_joint_positions:
+    left: [0.5, -0.8, -0.6, -1.45, 0.45, 0.25, -0.15]
+    right: [-0.5, -0.8, 0.6, -1.45, -0.45, 0.25, 0.15]
+  gravity_compensation: true
+  gripper_open_total: 0.090
+  gripper_closed_total: 0.0
+  pad_inward_offset_m: 0.0058
+  servo_dynamics:
+    arm_delay_steps: 17
+    max_joint_step_rad: 0.0175
+    gripper_delay_steps: 50
+    gripper_deadband_m: 0.0003
+  arm_kp: [2500.0, 2500.0, 1500.0, 1500.0, 400.0, 400.0, 400.0]
+  arm_kv: [150.0, 150.0, 90.0, 90.0, 30.0, 30.0, 30.0]
+  joint_damping: 1.0
+  joint_armature: 0.01
+  gripper_kp: 2000.0
+  gripper_kv: 50.0
+  gripper_force: 200.0
+  finger_damping: 200.0
+
+task:
+  environment: table
+  frame: robot_base
+  table:
+    center_xy: [0.70, 0.0]
+    size_xy: [0.60, 1.00]
+    top_z: 0.725
+    thickness: 0.05
+    rgba: [0.55, 0.45, 0.32, 1.0]
+  camera_mount:
+    position: [0.106239, 0.042154, 1.211288]
+
+cameras:
+  cam_high:
+    parent: camera_mount
+    position: [0.0, 0.0, 0.0]
+    quaternion_wxyz: [0.623173, 0.326587, -0.350394, -0.61824]
+    fovy: 42.0
+    width: 320
+    height: 240
+  cam_left_wrist:
+    parent: Arm_L_gripper_base
+    position: [0.022592, -0.124541, 0.08071]
+    quaternion_wxyz: [0.001718, 0.015836, 0.503093, 0.864085]
+    fovy: 60.0
+    width: 320
+    height: 240
+  cam_right_wrist:
+    parent: Arm_R_gripper_base
+    position: [-0.007821, -0.114612, -0.087427]
+    quaternion_wxyz: [0.493511, -0.868816, -0.023273, -0.032611]
+    fovy: 60.0
+    width: 320
+    height: 240

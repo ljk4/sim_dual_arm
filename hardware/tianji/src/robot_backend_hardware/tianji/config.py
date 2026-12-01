@@ -89,7 +89,26 @@ def main() -> None:
         "HARDWARE_CONFIG", str(Path(__file__).resolve().parents[3] / "configs/devices.yaml")
     )
     parser.add_argument("--config", type=Path, default=Path(default_config), help="device YAML")
+    parser.add_argument(
+        "--list-serial",
+        action="store_true",
+        help="enumerate connected /dev/ttyUSB* ports with USB topology and FTDI serial numbers",
+    )
     args = parser.parse_args()
+    if args.list_serial:
+        from robot_backend_hardware.tianji.grippers.serial_ports import list_serial_ports
+
+        ports = list_serial_ports()
+        if not ports:
+            print("未检测到 /dev/ttyUSB* 串口设备")
+            return
+        print("已连接的串口设备:")
+        for item in ports:
+            print(
+                f"  {item['device']} | usb_port={item['usb_port'] or '-'} | "
+                f"serial_number={item['serial_number'] or '-'}"
+            )
+        return
     try:
         config = load_config(args.config)
     except (OSError, yaml.YAMLError, ValidationError) as error:

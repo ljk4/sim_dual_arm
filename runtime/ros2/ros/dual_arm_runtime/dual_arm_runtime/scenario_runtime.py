@@ -15,6 +15,7 @@ from robot_contracts.binding import (
 from robot_contracts.io import read_yaml_unique_mapping
 from robot_contracts.models import ContractError
 from robot_contracts.project_paths import resolve_shared_root as _contracts_shared_root
+from robot_contracts.robot_manifest import load_robot_manifest
 
 from dual_arm_runtime.simulation.scenario import configure_simulation_scenario
 
@@ -151,5 +152,54 @@ def resolve_scenario_runtime(
     return ScenarioRuntime(
         document=document,
         base_dir=reference.path.parent,
+        selection=selection,
+    )
+
+
+def resolve_robot_teleop(
+    *,
+    robot: str,
+    backend: str = "",
+    shared_root: Path | None = None,
+    project_root: Path,
+    seed: int | None = None,
+) -> ScenarioRuntime:
+    """Resolve robot-level (task-free) teleop runtime config from ``shared/robots/<robot>/robot.yaml``."""
+    root = resolve_shared_root(shared_root, project_root)
+    try:
+        resolved = load_robot_manifest(robot, root)
+    except (BindingError, ContractError, OSError) as error:
+        raise ScenarioRuntimeError(str(error)) from error
+    recipe_path = resolved.recipes.get("runtime_teleop")
+    if recipe_path is None:
+        raise ScenarioRuntimeError(f"robot {robot!r} declares no recipes.runtime_teleop in robot.yaml")
+    document = _load_recipe(recipe_path)
+    document["robot_profile"] = str(resolved.profiles["robot"])
+    document["observation_schema"] = str(resolved.profiles["observation"])
+    document["action_schema"] = str(resolved.profiles["action"])
+    teleop = dict(document.get("teleop") or {})
+    teleop["config"] = str(resolved.teleop_config)
+    teleop["task_id"] = "teleop"
+    teleop["overrides"] = dict(resolved.manifest.teleop.overrides)
+    document["teleop"] = teleop
+    document["reset"] = {
+        "enabled": False,
+        "seed": seed or 0,
+    }
+    scenario_id = f"{robot}/{backend}" if backend else robot
+    selection: dict[str, Any] = {
+        "mode": "robot",
+        "robot": robot,
+        "backend": backend or None,
+        "task": None,
+        "scenario_id": scenario_id,
+        "role": "teleop",
+        "stage": "teleop",
+        "binding": {"path": str(resolved.path), "sha256": resolved.sha256},
+        "recipe": {"path": str(recipe_path)},
+    }
+    return ScenarioRuntime(
+        document=document,
+        base_dir=recipe_path.parent,
         selection=selection,
     )

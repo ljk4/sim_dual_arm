@@ -115,10 +115,10 @@ def validate_controller_inputs(
         )
     if not isinstance(io.profile.digest, str) or not io.profile.digest:
         raise invalid("PROFILE_MISMATCH", "robot profile digest is missing")
-    if not scene.contact_object_names or any(
+    if not isinstance(scene.contact_object_names, tuple) or any(
         not isinstance(name, str) or not name for name in scene.contact_object_names
     ):
-        raise invalid("MODEL_MISMATCH", "scene must declare non-empty contact object names")
+        raise invalid("MODEL_MISMATCH", "scene contact object names must be non-empty strings")
     timestep = float(scene.model.opt.timestep)
     if not math.isfinite(timestep) or timestep <= 0.0:
         raise invalid("MODEL_MISMATCH", "scene timestep must be finite and positive")

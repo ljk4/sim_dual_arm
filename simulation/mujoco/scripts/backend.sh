@@ -15,16 +15,18 @@ usage: scripts/backend.sh [options]
 Start the MuJoCo Robot API backend inside the mujoco container.
 
 options:
-  --robot <id>          robot id under shared/scenarios/<robot>/<backend>/<task>/
-  --backend <id>        backend id under shared/scenarios/<robot>/<backend>/<task>/
-  --task <id>           task id under shared/scenarios/<robot>/<backend>/<task>/
-  --role <role>         teacher | policy | teleop (scenario mode default: teacher)
+  --robot <id>          robot id (omitting --task loads robot-level empty-table teleop scene)
+  --backend <id>        backend id (default: mujoco when --task is omitted)
+  --task <id>           optional task id under shared/scenarios/<robot>/<backend>/<task>/
+  --role <role>         teacher | policy | teleop (default: teleop without --task, teacher with --task)
   --seed <int>          initial simulation seed (default: random)
   --run-id <id>         backend run id prefix
   --output-dir <path>   override backend log output directory
   --shared-root <path>  override shared scenarios root
   --realtime-speed <n>  simulation seconds per wall-clock second
   --namespace <ns>      override robot.namespace
+  --sync-state-from <ns> align initial pose from <ns>/state and expose <namespace>/sync_to_source
+  --sync-timeout <sec>  seconds to wait for initial --sync-state-from state (default: 30)
   --no-visualization    disable MuJoCo state visualization topic
   --config <path>       direct backend YAML recipe (mutually exclusive with --robot/--backend/--task)
   -h, --help            show this help message
@@ -41,6 +43,8 @@ output_dir=""
 shared_root=""
 realtime_speed=""
 namespace=""
+sync_state_from=""
+sync_timeout=""
 no_visualization=false
 direct_config=""
 
@@ -66,6 +70,10 @@ while [[ $# -gt 0 ]]; do
     --realtime-speed=*) realtime_speed="${1#*=}"; shift ;;
     --namespace) namespace="${2:?missing value for --namespace}"; shift 2 ;;
     --namespace=*) namespace="${1#*=}"; shift ;;
+    --sync-state-from) sync_state_from="${2:?missing value for --sync-state-from}"; shift 2 ;;
+    --sync-state-from=*) sync_state_from="${1#*=}"; shift ;;
+    --sync-timeout) sync_timeout="${2:?missing value for --sync-timeout}"; shift 2 ;;
+    --sync-timeout=*) sync_timeout="${1#*=}"; shift ;;
     --no-visualization) no_visualization=true; shift ;;
     --config) direct_config="${2:?missing value for --config}"; shift 2 ;;
     --config=*) direct_config="${1#*=}"; shift ;;
@@ -91,7 +99,7 @@ if [[ -n "$direct_config" ]]; then
     exit 2
   fi
   if [[ -n "$role" || -n "$shared_root" ]]; then
-    printf 'scripts/backend.sh: --role and --shared-root require --robot/--backend/--task\n' >&2
+    printf 'scripts/backend.sh: --role and --shared-root require --robot\n' >&2
     exit 2
   fi
   target_dir="${output_dir:-$DATA_ROOT/_direct/logs/backend}"
@@ -100,17 +108,29 @@ if [[ -n "$direct_config" ]]; then
   [[ -n "$run_id" ]] && cmd+=(--run-id "$run_id")
   [[ -n "$realtime_speed" ]] && cmd+=(--realtime-speed "$realtime_speed")
   [[ -n "$namespace" ]] && cmd+=(--namespace "$namespace")
+  [[ -n "$sync_state_from" ]] && cmd+=(--sync-state-from "$sync_state_from")
+  [[ -n "$sync_timeout" ]] && cmd+=(--sync-timeout "$sync_timeout")
   [[ "$no_visualization" == "true" ]] && cmd+=(--no-visualization)
   exec "${cmd[@]}"
 fi
 
-if [[ -z "$robot" || -z "$backend" || -z "$task" ]]; then
-  printf 'scripts/backend.sh: --robot, --backend, and --task are required (unless using --config)\n' >&2
+if [[ -z "$robot" ]]; then
+  printf 'scripts/backend.sh: --robot is required (unless using --config)\n' >&2
   exit 2
 fi
 
-role="${role:-teacher}"
-output_dir="${output_dir:-$DATA_ROOT/$robot/$backend/$task/logs/backend}"
+if [[ -n "$task" ]]; then
+  if [[ -z "$backend" ]]; then
+    printf 'scripts/backend.sh: --task requires --backend\n' >&2
+    exit 2
+  fi
+  role="${role:-teacher}"
+  output_dir="${output_dir:-$DATA_ROOT/$robot/$backend/$task/logs/backend}"
+else
+  backend="${backend:-mujoco}"
+  role="${role:-teleop}"
+  output_dir="${output_dir:-$DATA_ROOT/_direct/logs/backend}"
+fi
 
 ts="$(date +%Y%m%d_%H%M%S)"
 base="${run_id:-${role}-backend}"
@@ -131,15 +151,17 @@ cmd=(
   python3 -m robot_backend_sim.common.ros.node
   --robot "$robot"
   --backend "$backend"
-  --task "$task"
   --role "$role"
   --run-id "$run_id"
   --output-dir "$output_dir"
 )
+[[ -n "$task" ]] && cmd+=(--task "$task")
 [[ -n "$seed" ]] && cmd+=(--seed "$seed")
 [[ -n "$shared_root" ]] && cmd+=(--shared-root "$shared_root")
 [[ -n "$realtime_speed" ]] && cmd+=(--realtime-speed "$realtime_speed")
 [[ -n "$namespace" ]] && cmd+=(--namespace "$namespace")
+[[ -n "$sync_state_from" ]] && cmd+=(--sync-state-from "$sync_state_from")
+[[ -n "$sync_timeout" ]] && cmd+=(--sync-timeout "$sync_timeout")
 [[ "$no_visualization" == "true" ]] && cmd+=(--no-visualization)
 
 exec "${cmd[@]}"

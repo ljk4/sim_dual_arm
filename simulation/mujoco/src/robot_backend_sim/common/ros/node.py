@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import math
 import threading
+import time
 from concurrent.futures import Future
 from dataclasses import replace
 from typing import Any
@@ -53,6 +54,7 @@ from sim_api_msgs.srv import (
     StartTask,
 )
 from std_msgs.msg import Float64MultiArray, Header
+from std_srvs.srv import Trigger
 
 from robot_backend_sim.common.config.backend_config import BackendConfig
 from robot_backend_sim.common.config.scene_loader import SceneConfigLike
@@ -109,11 +111,19 @@ class BackendNode(Node):
         *,
         log: EventLogger | None = None,
         renderer_factory: RendererFactory | None = None,
+        initial_positions: tuple[float, ...] | None = None,
+        sync_source_namespace: str | None = None,
     ) -> None:
         super().__init__("backend")
         self.config = config
         self._log = log
         self._root = config.namespace.rstrip("/")
+        self._sync_source_ns = (
+            None if not sync_source_namespace else sync_source_namespace.rstrip("/")
+        )
+        self._sync_lock = threading.Lock()
+        self._sync_latest_q: tuple[float, ...] | None = initial_positions
+        self._sync_latest_wall_s: float = time.monotonic() if initial_positions is not None else 0.0
         self._group = ReentrantCallbackGroup()
         self._bridges: set[RosFutureBridge] = set()
         self._bridges_lock = threading.Lock()
@@ -126,6 +136,7 @@ class BackendNode(Node):
             config,
             log=log,
             renderer_factory=renderer_factory,
+            initial_positions=initial_positions,
         )
         try:
             self._worker.start()
@@ -208,9 +219,68 @@ class BackendNode(Node):
                     f"teacher mode requires the built {plugin.teacher_capability} "
                     f"extension: {error}",
                 ) from error
+        if self._sync_source_ns is not None:
+            self.create_subscription(
+                RobotState,
+                f"{self._sync_source_ns}/state",
+                self._on_sync_source_state,
+                SENSOR_QOS,
+                callback_group=self._group,
+            )
+            self.create_service(
+                Trigger,
+                f"{self._root}/sync_to_source",
+                self._handle_sync_to_source,
+                callback_group=self._group,
+            )
         self.create_timer(0.02, self._publish_pending, callback_group=self._group)
         self.create_timer(0.5, self._publish_info, callback_group=self._group)
         self._publish_info()
+
+    def _on_sync_source_state(self, message: RobotState) -> None:
+        names = tuple(message.joints.name)
+        positions = tuple(float(v) for v in message.joints.position)
+        if len(names) != len(positions):
+            return
+        by_name = dict(zip(names, positions, strict=True))
+        try:
+            ordered = tuple(by_name[name] for name in self.profile.joint_names)
+        except KeyError:
+            return
+        if not all(math.isfinite(value) for value in ordered):
+            return
+        with self._sync_lock:
+            self._sync_latest_q = ordered
+            self._sync_latest_wall_s = time.monotonic()
+
+    async def _handle_sync_to_source(
+        self, _request: Trigger.Request, response: Trigger.Response
+    ) -> Trigger.Response:
+        with self._sync_lock:
+            latest = self._sync_latest_q
+            age_s = time.monotonic() - self._sync_latest_wall_s
+        if latest is None:
+            response.success = False
+            response.message = f"NO_SOURCE_STATE:{self._sync_source_ns}/state"
+            return response
+        if age_s > 2.0:
+            response.success = False
+            response.message = f"STALE_SOURCE_STATE:{age_s:.2f}s"
+            return response
+        try:
+            new_context = await self._await(self._worker.sync_positions(latest))
+        except BaseException as error:  # noqa: BLE001 - ROS service boundary
+            response.success = False
+            response.message = (
+                error.reason
+                if isinstance(error, ContractError) and error.reason
+                else f"{type(error).__name__}: {error}"
+            )
+            return response
+        self._publish_info()
+        response.success = True
+        response.message = f"clock_epoch={new_context.clock_epoch}"
+        return response
 
     def _close_after_start_failure(self) -> None:
         """Bounded cleanup after worker.start succeeded but ROS setup failed."""

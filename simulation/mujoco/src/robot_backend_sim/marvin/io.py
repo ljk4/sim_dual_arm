@@ -19,6 +19,7 @@ import math
 import threading
 from collections.abc import Mapping, Sequence
 
+import mujoco
 from robot_contracts.models import ContractError, JointSpec, RobotProfile
 
 from robot_backend_sim.common.physics.robot_io import (
@@ -37,7 +38,11 @@ from robot_backend_sim.common.physics.servo_stepping import (
     ServoDynamicsFilter,
     ServoDynamicsParams,
 )
-from robot_backend_sim.marvin.assembly import MarvinBinding, gripper_opening
+from robot_backend_sim.marvin.assembly import (
+    MarvinBinding,
+    fourbar_axial_extension_m,
+    gripper_opening,
+)
 from robot_backend_sim.marvin.robot_config import (
     MARVIN_CONTROL_JOINT_NAMES,
     public_dual_arm_positions,
@@ -158,16 +163,71 @@ class MarvinIO(RobotIO):
     def _sync_servo_filter(self) -> None:
         epoch = int(getattr(self._scene, "reset_epoch", 0))
         if epoch != self._seen_reset_epoch:
-            robot_cfg = self._scene.config.robot
+            model = self._scene.model
+            data = self._scene.data
             initial = public_dual_arm_positions(
-                self._scene.data.qpos,
+                data.qpos,
                 self._binding.arm_joint_qpos["left"],
                 self._binding.arm_joint_qpos["right"],
-                robot_cfg.gripper_open_total,
-                robot_cfg.gripper_open_total,
+                float(gripper_opening(model, data, self._binding, "left")),
+                float(gripper_opening(model, data, self._binding, "right")),
             )
             self._servo_filter.reset(initial)
             self._seen_reset_epoch = epoch
+
+    def sync_positions(self, positions: Sequence[float]) -> tuple[float, ...]:
+        """Set joint & 4-bar gripper positions directly, zero joint velocities, and forward."""
+        self._check_thread()
+        if len(positions) != len(self._joint_specs):
+            raise ContractError(
+                "INVALID_TARGET",
+                f"expected {len(self._joint_specs)} joint values, got {len(positions)}",
+            )
+        clipped_list: list[float] = []
+        for raw, spec in zip(positions, self._joint_specs, strict=True):
+            value = float(raw)
+            require_finite(spec.name, "position", value)
+            clipped_list.append(max(spec.minimum, min(spec.maximum, value)))
+        clipped = tuple(clipped_list)
+        model = self._scene.model
+        data = self._scene.data
+        binding = self._binding
+        for side in SIDES:
+            offset = 8 if side == "right" else 0
+            arm_vals = clipped[offset : offset + _ARM_COUNT]
+            opening = clipped[offset + _ARM_COUNT]
+            for qpos_addr, dof_addr, act_id, value in zip(
+                binding.arm_joint_qpos[side],
+                binding.arm_joint_dof[side],
+                binding.arm_actuator_ids[side],
+                arm_vals,
+                strict=True,
+            ):
+                data.qpos[qpos_addr] = value
+                data.qvel[dof_addr] = 0.0
+                data.ctrl[act_id] = value
+            closure = self._scene.gripper_ctrl(opening)
+            finger_u = closure / 2.0
+            axial = fourbar_axial_extension_m(finger_u)
+            for qpos_addr, dof_addr in zip(
+                binding.finger_joint_qpos[side],
+                binding.finger_joint_dof[side],
+                strict=True,
+            ):
+                data.qpos[qpos_addr] = finger_u
+                data.qvel[dof_addr] = 0.0
+            for qpos_addr, dof_addr in zip(
+                binding.axial_joint_qpos[side],
+                binding.axial_joint_dof[side],
+                strict=True,
+            ):
+                data.qpos[qpos_addr] = axial
+                data.qvel[dof_addr] = 0.0
+            data.ctrl[binding.gripper_actuator_ids[side]] = closure
+        mujoco.mj_forward(model, data)
+        self._servo_filter.reset(clipped)
+        self._seen_reset_epoch = int(getattr(self._scene, "reset_epoch", 0))
+        return clipped
 
     def apply_targets(self, positions: Sequence[float]) -> None:
         """Validate all sixteen SI targets, then write the named ctrl entries.

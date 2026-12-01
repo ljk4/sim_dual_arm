@@ -32,6 +32,7 @@ from robot_backend_sim.common.config.backend_config import (
 from robot_backend_sim.common.config.scenario_config import (
     ROBOT_REFERENCE_FIELDS,
     ScenarioError,
+    resolve_robot_backend,
     resolve_scenario_backend,
 )
 from robot_backend_sim.common.config.scene_loader import load_scene_config_for
@@ -115,6 +116,17 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--namespace", default=None, help="override robot.namespace")
     parser.add_argument(
+        "--sync-state-from",
+        default=None,
+        help="wait for one <ns>/state message on startup to align initial joints and expose <namespace>/sync_to_source",
+    )
+    parser.add_argument(
+        "--sync-timeout",
+        type=float,
+        default=30.0,
+        help="seconds to wait for the initial --sync-state-from state message (default: 30.0)",
+    )
+    parser.add_argument(
         "--no-visualization",
         action="store_true",
         help="disable MuJoCo state visualization topic",
@@ -130,19 +142,25 @@ def _parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
     parsed = _parser().parse_args(argv)
     if parsed.seed is not None and not 0 <= parsed.seed <= 2**63 - 1:
         raise SystemExit("--seed must be within [0, 2^63-1]")
+    if parsed.sync_timeout <= 0:
+        raise SystemExit("--sync-timeout must be positive")
     return parsed
 
 
-def _target(parsed: argparse.Namespace) -> tuple[str, str, str] | None:
+def _target(parsed: argparse.Namespace) -> tuple[str, str, str | None] | None:
     if any(value is not None for value in (parsed.robot, parsed.backend, parsed.task)):
-        if not (parsed.robot and parsed.backend and parsed.task):
-            raise SystemExit("--robot, --backend, and --task must be passed together")
-        return parsed.robot, parsed.backend, parsed.task
+        if not parsed.robot:
+            raise SystemExit("--backend and --task require --robot")
+        if parsed.task is not None and not parsed.backend:
+            raise SystemExit("--task requires --backend")
+        return parsed.robot, parsed.backend or "mujoco", parsed.task
     return None
 
 
 def _default_run_root(robot: str | None, backend: str | None, task: str | None) -> Path:
     try:
+        if task is None:
+            return logs_root(container_data_root(), None, None, None) / "backend"
         return logs_root(container_data_root(), robot, backend, task) / "backend"
     except ValueError as error:
         raise SystemExit(
@@ -164,26 +182,33 @@ def _unique_run_id(run_root: Path, base: str) -> str:
 
 
 def _validate_selection_arguments(
-    parsed: argparse.Namespace, target: tuple[str, str, str] | None
+    parsed: argparse.Namespace, target: tuple[str, str, str | None] | None
 ) -> None:
     if parsed.config is not None and target is not None:
         raise SystemExit("--config cannot be combined with --robot/--backend/--task")
     if target is not None:
+        _robot, backend, task = target
+        if task is None:
+            if backend != "mujoco":
+                raise SystemExit(f"task-free simulation backend requires --backend mujoco (got {backend!r})")
+            if parsed.role is not None and parsed.role != "teleop":
+                raise SystemExit("omitting --task is only supported with --role teleop")
         return
     if parsed.role is not None:
-        raise SystemExit("--role requires --robot/--backend/--task")
+        raise SystemExit("--role requires --robot")
     if parsed.shared_root is not None:
-        raise SystemExit("--shared-root requires --robot/--backend/--task")
+        raise SystemExit("--shared-root requires --robot")
     if parsed.config is None:
-        raise SystemExit("either --robot/--backend/--task or --config is required")
+        raise SystemExit("either --robot (with optional --task) or --config is required")
 
 
 def _validate_arguments(
-    parsed: argparse.Namespace, target: tuple[str, str, str] | None
+    parsed: argparse.Namespace, target: tuple[str, str, str | None] | None
 ) -> str:
     _validate_selection_arguments(parsed, target)
     if target is not None:
-        parsed.role = parsed.role or "teacher"
+        _robot, _backend, task = target
+        parsed.role = parsed.role or ("teleop" if task is None else "teacher")
         return parsed.run_id or f"{parsed.role}-backend_{_default_run_suffix()}"
     stem = re.sub(r"[^A-Za-z0-9._-]", "-", parsed.config.stem)
     return parsed.run_id or f"backend-{stem or 'run'}_{_default_run_suffix()}"
@@ -243,15 +268,24 @@ def _prepare_run(parsed: argparse.Namespace):
     selection: dict[str, Any]
     try:
         if target is not None:
-            resolved = resolve_scenario_backend(
-                robot=robot,
-                backend=backend,
-                task=task,
-                role=parsed.role or "teacher",
-                shared_root=parsed.shared_root,
-                seed=effective_seed,
-                realtime_speed=parsed.realtime_speed,
-            )
+            if task is None:
+                resolved = resolve_robot_backend(
+                    robot=robot,
+                    role=parsed.role or "teleop",
+                    shared_root=parsed.shared_root,
+                    seed=effective_seed,
+                    realtime_speed=parsed.realtime_speed,
+                )
+            else:
+                resolved = resolve_scenario_backend(
+                    robot=robot,
+                    backend=backend,
+                    task=task,
+                    role=parsed.role or "teacher",
+                    shared_root=parsed.shared_root,
+                    seed=effective_seed,
+                    realtime_speed=parsed.realtime_speed,
+                )
             document, selection = resolved.document, resolved.selection
         else:
             document = _direct_document(parsed, effective_seed)
@@ -286,12 +320,17 @@ def _prepare_run(parsed: argparse.Namespace):
     snapshot = _write_snapshot(run_dir, document)
     config = config.model_copy(update={"source": snapshot})
     if target is not None:
+        label = f"{robot}/{backend}/{task}" if task is not None else f"{robot}/{backend} (空桌默认)"
+        sync_line = (
+            f"初始对齐源: {parsed.sync_state_from}/state\n" if parsed.sync_state_from else ""
+        )
         print(
             "=== 仿真后端启动 ===\n"
-            f"方案: {robot}/{backend}/{task} | 角色: {parsed.role} | "
+            f"方案: {label} | 角色: {parsed.role} | "
             f"run_id: {run_id} | seed: {config.seed}\n"
-            f"Binding: {selection['binding']['path']}\n"
+            f"Binding/Manifest: {selection['binding']['path']}\n"
             f"后端配方: {selection['recipe']['path']}\n"
+            f"{sync_line}"
             f"命名空间: {config.namespace} | 倍速: {config.realtime_speed}x | "
             f"可视化: {'开启' if config.visualization_enabled else '关闭'}\n"
             f"运行日志: {run_dir / 'log'}\n"
@@ -358,15 +397,94 @@ def _emit_backend_start(logger, config, run_id: str) -> None:
     )
 
 
+def _wait_initial_source_state(
+    source_ns: str,
+    profile_path: Path,
+    schemas_path: Path,
+    timeout_s: float,
+    signals: _Signals,
+) -> tuple[float, ...]:
+    import math
+
+    from rclpy.node import Node
+    from robot_api_msgs.msg import RobotState
+    from robot_contracts.profiles import load_profile
+    from robot_ros_support.qos import SENSOR_QOS
+
+    profile = load_profile(profile_path, schemas_path)
+    topic = f"{source_ns.rstrip('/')}/state"
+    print(f"等待源状态 {topic} 以对齐仿真初始位姿 (超时 {timeout_s:.1f}s)...", flush=True)
+    probe = Node("backend_initial_sync_probe")
+    received: list[tuple[float, ...]] = []
+
+    def on_state(message: RobotState) -> None:
+        if received:
+            return
+        names = tuple(message.joints.name)
+        positions = tuple(float(v) for v in message.joints.position)
+        if len(names) != len(positions):
+            return
+        by_name = dict(zip(names, positions, strict=True))
+        try:
+            ordered = tuple(by_name[name] for name in profile.joint_names)
+        except KeyError:
+            return
+        if all(math.isfinite(value) for value in ordered):
+            received.append(ordered)
+
+    probe.create_subscription(RobotState, topic, on_state, SENSOR_QOS)
+    probe_exec = SingleThreadedExecutor()
+    probe_exec.add_node(probe)
+    deadline = time.monotonic() + timeout_s
+    try:
+        while rclpy.ok() and not signals.requested and not received:
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"timed out waiting for initial state on {topic}")
+            probe_exec.spin_once(timeout_sec=0.05)
+    finally:
+        probe_exec.shutdown(timeout_sec=0.5)
+        probe.destroy_node()
+    if signals.requested:
+        raise KeyboardInterrupt
+    if not received:
+        raise RuntimeError(f"did not receive initial state on {topic}")
+    print(f"已从 {topic} 读取初始关节位姿，正在启动对齐后的仿真后端...", flush=True)
+    return received[0]
+
+
 def _serve_node(
-    config, logger, run_id: str, run_dir: Path, signals, executor
+    config,
+    logger,
+    run_id: str,
+    run_dir: Path,
+    signals,
+    executor,
+    *,
+    sync_state_from: str | None = None,
+    sync_timeout_s: float = 30.0,
 ) -> tuple[object, str | None, int]:
     node: BackendNode | None = None
     summary: WorkerSummary | None = None
     failure: str | None = None
     exit_code = _EXIT_OK
     try:
-        node = BackendNode(config, log=logger)
+        initial_positions = (
+            None
+            if not sync_state_from
+            else _wait_initial_source_state(
+                sync_state_from,
+                config.profile_path,
+                config.schemas_path,
+                sync_timeout_s,
+                signals,
+            )
+        )
+        node = BackendNode(
+            config,
+            log=logger,
+            initial_positions=initial_positions,
+            sync_source_namespace=sync_state_from,
+        )
         executor.add_node(node)
         _emit_backend_start(logger, config, run_id)
         write_json_atomic(
@@ -487,7 +605,14 @@ def run(argv: list[str] | None = None) -> int:
     executor = SingleThreadedExecutor()
     started = time.monotonic()
     (node, summary), failure, exit_code = _serve_node(
-        config, logger, run_id, run_dir, signals, executor
+        config,
+        logger,
+        run_id,
+        run_dir,
+        signals,
+        executor,
+        sync_state_from=parsed.sync_state_from,
+        sync_timeout_s=parsed.sync_timeout,
     )
     failure, exit_code = _teardown(executor, node, logger, previous, failure, exit_code)
     status = {

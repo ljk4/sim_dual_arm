@@ -127,10 +127,10 @@ def prepare_backend_main(
         read=lambda: ((0.0,), (0.0,)),
         close=action(calls, "port-close", RuntimeError("close after startup failure")),
     )
-    monkeypatch.setattr(backend, "TianJiRobotIO", lambda *args: port)
+    monkeypatch.setattr(backend, "TianJiRobotIO", lambda *args, **kwargs: port)
     monkeypatch.setattr(backend, "HardwareExecution", lambda *args, **kwargs: SimpleNamespace())
     node = SimpleNamespace(destroy_node=action(calls, "node-destroy", RuntimeError("node cleanup")))
-    monkeypatch.setattr(backend, "HardwareBackendNode", lambda *args: node)
+    monkeypatch.setattr(backend, "HardwareBackendNode", lambda *args, **kwargs: node)
     executor = SimpleNamespace(
         add_node=action(calls, "add-node"),
         spin=action(calls, "spin", spin_error),

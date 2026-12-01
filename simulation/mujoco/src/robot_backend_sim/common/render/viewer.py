@@ -12,6 +12,7 @@ import argparse
 import os
 import sys
 import time
+from pathlib import Path
 
 import mujoco
 import mujoco.viewer
@@ -42,23 +43,38 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--robot",
         required=True,
-        help="robot id under shared/scenarios/<robot>/<backend>/<task>/",
+        help="robot id (omitting --task loads the robot-level empty-table scene)",
     )
     parser.add_argument(
         "--backend",
-        required=True,
-        help="backend id under shared/scenarios/<robot>/<backend>/<task>/",
+        default="mujoco",
+        help="backend id (default: mujoco)",
     )
     parser.add_argument(
         "--task",
-        required=True,
-        help="task id under shared/scenarios/<robot>/<backend>/<task>/",
+        default=None,
+        help="optional task id under shared/scenarios/<robot>/<backend>/<task>/",
+    )
+    parser.add_argument(
+        "--namespace",
+        default=None,
+        help="override ROS namespace for visualization topic (default from recipe, e.g. /robot or /sim)",
+    )
+    parser.add_argument(
+        "--shared-root",
+        type=Path,
+        default=None,
+        help="override shared directory root",
     )
     return parser
 
 
-def _load_backend(robot: str, backend: str, task: str):
-    resolved = resolve_scenario_viewer(robot=robot, backend=backend, task=task)
+def _load_backend(
+    robot: str, backend: str, task: str | None, shared_root: Path | None = None
+):
+    resolved = resolve_scenario_viewer(
+        robot=robot, backend=backend, task=task, shared_root=shared_root
+    )
     return load_backend_document(resolved.document, resolved.source)
 
 
@@ -93,7 +109,7 @@ def main() -> int:
     args = _parser().parse_args()
 
     try:
-        backend = _load_backend(args.robot, args.backend, args.task)
+        backend = _load_backend(args.robot, args.backend, args.task, args.shared_root)
     except (ScenarioError, OSError, ValueError) as error:
         print(f"错误: 无法加载可视化配置: {error}", file=sys.stderr)
         return 2
@@ -104,7 +120,8 @@ def main() -> int:
     scene = build_scene_for(scene_config)
     model = scene.model
     data = scene.data
-    topic = f"{backend.namespace.rstrip('/')}/visualization/mujoco_state"
+    effective_ns = (args.namespace or backend.namespace).rstrip("/")
+    topic = f"{effective_ns}/visualization/mujoco_state"
 
     rclpy.init(args=[])
     node = Node("mujoco_live_viewer")
@@ -120,9 +137,14 @@ def main() -> int:
 
     subscription = node.create_subscription(Float64MultiArray, topic, on_state, _VIEWER_QOS)
     del subscription
+    target_label = (
+        f"{args.robot}/{args.backend}/{args.task}"
+        if args.task is not None
+        else f"{args.robot}/{args.backend} (空桌默认)"
+    )
     print(
         "=== MuJoCo 实时可视化 ===\n"
-        f"方案: {args.robot}/{args.backend}/{args.task} | 场景: {backend.scene_path}\n"
+        f"方案: {target_label} | 场景: {backend.scene_path}\n"
         f"订阅话题: {topic} | 刷新率: {int(_POLL_HZ)} Hz\n"
         "正在等待后端物理快照（关闭窗口或按 Ctrl-C 退出）...",
         flush=True,

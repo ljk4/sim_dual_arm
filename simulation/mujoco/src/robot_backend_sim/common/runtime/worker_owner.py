@@ -113,10 +113,13 @@ class _Owner:
         task_plugin: SimTaskPlugin | None,
         task_kinematics: object | None,
         log: _LoggerSink | None,
+        *,
+        initial_positions: tuple[float, ...] | None = None,
     ) -> None:
         self._config, self._scene_config, self._profile = config, scene_config, profile
         self._control_config, self._stream_config = control_config, stream_config
         self._task_plugin, self._task_kinematics = task_plugin, task_kinematics
+        self._initial_positions = initial_positions
         self._last_task_observation = None
         self._reset_seed, self._log = config.seed, log
         self._queue: queue.Queue[_Operation] = queue.Queue(maxsize=config.owner_queue_capacity)
@@ -240,8 +243,12 @@ class _Owner:
                 velocity_feedforward=self._config.velocity_feedforward,
             )
             self._io = io
+            synced_initial = (
+                None if self._initial_positions is None else io.sync_positions(self._initial_positions)
+            )
             controller = ControlSession(
                 scene, io, self._control_config, stream_config=self._stream_config,
+                initial_positions=synced_initial,
                 max_history=self._config.command_history_capacity,
                 max_chunk_history=self._config.chunk_history_capacity,
             )
@@ -379,6 +386,24 @@ class _Owner:
             if self._task_plugin is not None:
                 self._task_plugin.reset("EPISODE_RESET")
             self._reset_seed = int(seed)
+            self._last_task_observation = None
+            self._owner_context = new_context
+            self._capture_seq = 0
+            self._capture_times.clear()
+            self._next_capture_sim_ns = self._sim_ns() + round(
+                1_000_000_000 / self._config.capture_hz
+            )
+            self._clear_queues()
+            return new_context
+        if name == "sync_positions":
+            positions, seed = payload
+            effective_seed = self._reset_seed if seed is None else int(seed)
+            new_context = controller.sync_positions(
+                tuple(float(v) for v in positions), effective_seed, now  # type: ignore[arg-type]
+            )
+            if self._task_plugin is not None:
+                self._task_plugin.reset("SYNC_POSITIONS")
+            self._reset_seed = effective_seed
             self._last_task_observation = None
             self._owner_context = new_context
             self._capture_seq = 0

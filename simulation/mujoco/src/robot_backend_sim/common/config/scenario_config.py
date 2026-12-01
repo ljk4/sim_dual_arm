@@ -22,6 +22,7 @@ from robot_contracts.binding import (
 from robot_contracts.io import read_yaml_unique_mapping
 from robot_contracts.models import ContractError
 from robot_contracts.project_paths import resolve_shared_root as _contracts_shared_root
+from robot_contracts.robot_manifest import load_robot_manifest
 
 ROLE_RECIPES = {
     "teacher": ("simulation_teacher", "collection"),
@@ -117,13 +118,80 @@ def _select(
     return _load_recipe(reference.path), reference.path.parent, selection, resolved
 
 
-def resolve_scenario_viewer(*, robot: str, backend: str, task: str) -> ScenarioBackend:
-    """Resolve the first declared simulation recipe for the live viewer."""
-    _root, resolved = _load_scenario_binding(robot, backend, task, None)
+def resolve_robot_backend(
+    *,
+    robot: str,
+    role: str = "teleop",
+    shared_root: Path | None = None,
+    seed: int | None = None,
+    realtime_speed: float | None = None,
+) -> ScenarioBackend:
+    """Resolve robot-level (task-free) simulation backend recipe from ``shared/robots/<robot>/robot.yaml``."""
+    if role != "teleop":
+        raise ScenarioError("task-free simulation backend only supports --role teleop")
+    if seed is not None and (not isinstance(seed, int) or isinstance(seed, bool)):
+        raise ScenarioError("seed must be an integer")
+    root = resolve_shared_root(shared_root)
+    try:
+        resolved = load_robot_manifest(robot, root)
+    except (BindingError, ContractError, OSError) as error:
+        raise ScenarioError(str(error)) from error
+    recipe_path = resolved.recipes.get("simulation_teleop")
+    if recipe_path is None:
+        raise ScenarioError(f"robot {robot!r} declares no recipes.simulation_teleop in robot.yaml")
+    document = _load_recipe(recipe_path)
+    base_dir = recipe_path.parent
+    expected_profile = resolved.profiles["robot"]
+    _check_binding_profile(document, base_dir, expected_profile)
+    robot_config = document.get("robot")
+    if not isinstance(robot_config, dict):
+        raise ScenarioError("backend recipe has no robot object")
+    for field in ROBOT_REFERENCE_FIELDS:
+        value = robot_config.get(field)
+        if value is None:
+            continue
+        if not isinstance(value, str):
+            raise ScenarioError(f"robot.{field} must be a path string")
+        source = (base_dir / value).resolve()
+        if not source.exists():
+            raise ScenarioError(f"robot.{field} is missing: {source}")
+        robot_config[field] = str(source)
+    run = document.get("run")
+    if not isinstance(run, dict):
+        run = {}
+        document["run"] = run
+    if seed is not None:
+        run["seed"] = seed
+    if realtime_speed is not None:
+        run["realtime_speed"] = realtime_speed
+    selection: dict[str, Any] = {
+        "mode": "robot",
+        "robot": robot,
+        "backend": "mujoco",
+        "task": None,
+        "role": role,
+        "stage": "teleop",
+        "binding": {"path": str(resolved.path), "sha256": resolved.sha256},
+        "recipe": {"path": str(recipe_path)},
+    }
+    return ScenarioBackend(document=document, base_dir=base_dir, selection=selection)
+
+
+def resolve_scenario_viewer(
+    *,
+    robot: str,
+    backend: str = "mujoco",
+    task: str | None = None,
+    shared_root: Path | None = None,
+) -> ScenarioBackend:
+    """Resolve the simulation recipe for the live viewer (robot-level empty table if task omitted)."""
+    if task is None:
+        return resolve_robot_backend(robot=robot, role="teleop", shared_root=shared_root)
+    _root, resolved = _load_scenario_binding(robot, backend, task, shared_root)
     for role, (recipe_field, _) in ROLE_RECIPES.items():
         if getattr(resolved.binding.recipes, recipe_field) is not None:
             return resolve_scenario_backend(
-                robot=robot, backend=backend, task=task, role=role
+                robot=robot, backend=backend, task=task, role=role, shared_root=shared_root
             )
     raise ScenarioError(f"scenario {robot}/{backend}/{task} declares no simulation recipe")
 

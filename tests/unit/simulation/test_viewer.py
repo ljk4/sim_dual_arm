@@ -21,23 +21,34 @@ from robot_backend_sim.common.config.scenario_config import (  # noqa: E402
 from robot_backend_sim.common.render import viewer  # noqa: E402
 
 
-def test_parser_accepts_only_robot_backend_and_task():
+def test_parser_accepts_robot_and_optional_task_and_namespace():
     args = viewer._parser().parse_args(
         ["--robot", "marvin", "--backend", "mujoco", "--task", "stack"]
     )
-    assert vars(args) == {"robot": "marvin", "backend": "mujoco", "task": "stack"}
+    assert vars(args) == {
+        "robot": "marvin",
+        "backend": "mujoco",
+        "task": "stack",
+        "namespace": None,
+        "shared_root": None,
+    }
+    bare = viewer._parser().parse_args(["--robot", "marvin", "--namespace", "/sim"])
+    assert vars(bare) == {
+        "robot": "marvin",
+        "backend": "mujoco",
+        "task": None,
+        "namespace": "/sim",
+        "shared_root": None,
+    }
 
 
 @pytest.mark.parametrize(
     "argv",
     [
         [],
-        ["--robot", "marvin"],
-        ["--robot", "marvin", "--backend", "mujoco"],
         ["--task", "stack"],
         ["--robot", "marvin", "--backend", "mujoco", "--task", "stack", "--role", "teacher"],
         ["--robot", "marvin", "--backend", "mujoco", "--task", "stack", "--config", "foo.yaml"],
-        ["--robot", "marvin", "--backend", "mujoco", "--task", "stack", "--shared-root", "/shared"],
         ["--robot", "marvin", "--backend", "mujoco", "--task", "stack", "--state-topic", "/x"],
         ["--robot", "marvin", "--backend", "mujoco", "--task", "stack", "--poll-hz", "30"],
     ],
@@ -48,8 +59,8 @@ def test_parser_rejects_missing_required_or_removed_arguments(argv: list[str]):
     assert caught.value.code == 2
 
 
-@pytest.mark.parametrize("task", ["stack", "handover"])
-def test_load_backend_resolves_marvin_scenarios(task: str):
+@pytest.mark.parametrize("task", [None, "stack", "handover"])
+def test_load_backend_resolves_marvin_scenarios(task: str | None):
     backend = viewer._load_backend("marvin", "mujoco", task)
     assert backend.visualization_enabled is True
     assert backend.namespace == "/robot"

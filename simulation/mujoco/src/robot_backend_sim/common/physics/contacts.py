@@ -93,8 +93,8 @@ def resolve_contact_binding(
     reserved structural body.  Each gripper side binds one or more
     ``(body_name, joint_name)`` fingers supplied by the robot adapter.
     """
-    if not isinstance(object_names, tuple) or not object_names:
-        raise ContractError("MODEL_MISMATCH", "scene must configure at least one free object")
+    if not isinstance(object_names, tuple):
+        raise ContractError("MODEL_MISMATCH", "scene object_names must be a tuple")
     if not isinstance(finger_bodies, Mapping) or not finger_bodies:
         raise ContractError("MODEL_MISMATCH", "finger bindings must be a non-empty mapping")
     reserved = frozenset(reserved_bodies)

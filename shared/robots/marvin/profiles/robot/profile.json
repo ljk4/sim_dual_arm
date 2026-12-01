@@ -1,0 +1,158 @@
+{
+  "test_only": false,
+  "robot_id": "marvin",
+  "profile_id": "marvin_table",
+  "joints": [
+    {
+      "name": "left_joint1",
+      "unit": "rad",
+      "min": -3.1067,
+      "max": 3.1067,
+      "max_velocity": 0.8,
+      "initial": 0.5
+    },
+    {
+      "name": "left_joint2",
+      "unit": "rad",
+      "min": -2.0944,
+      "max": 2.0944,
+      "max_velocity": 0.8,
+      "initial": -0.8
+    },
+    {
+      "name": "left_joint3",
+      "unit": "rad",
+      "min": -3.1067,
+      "max": 3.1067,
+      "max_velocity": 0.8,
+      "initial": -0.6
+    },
+    {
+      "name": "left_joint4",
+      "unit": "rad",
+      "min": -2.5307,
+      "max": 1.0472,
+      "max_velocity": 0.8,
+      "initial": -1.45
+    },
+    {
+      "name": "left_joint5",
+      "unit": "rad",
+      "min": -3.1067,
+      "max": 3.1067,
+      "max_velocity": 0.8,
+      "initial": 0.45
+    },
+    {
+      "name": "left_joint6",
+      "unit": "rad",
+      "min": -1.0472,
+      "max": 1.0472,
+      "max_velocity": 0.8,
+      "initial": 0.25
+    },
+    {
+      "name": "left_joint7",
+      "unit": "rad",
+      "min": -1.5708,
+      "max": 1.5708,
+      "max_velocity": 0.8,
+      "initial": -0.15
+    },
+    {
+      "name": "left_gripper_width",
+      "unit": "m",
+      "min": 0.0,
+      "max": 0.09,
+      "max_velocity": 0.04,
+      "initial": 0.09
+    },
+    {
+      "name": "right_joint1",
+      "unit": "rad",
+      "min": -3.1067,
+      "max": 3.1067,
+      "max_velocity": 0.8,
+      "initial": -0.5
+    },
+    {
+      "name": "right_joint2",
+      "unit": "rad",
+      "min": -2.0944,
+      "max": 2.0944,
+      "max_velocity": 0.8,
+      "initial": -0.8
+    },
+    {
+      "name": "right_joint3",
+      "unit": "rad",
+      "min": -3.1067,
+      "max": 3.1067,
+      "max_velocity": 0.8,
+      "initial": 0.6
+    },
+    {
+      "name": "right_joint4",
+      "unit": "rad",
+      "min": -2.5307,
+      "max": 1.0472,
+      "max_velocity": 0.8,
+      "initial": -1.45
+    },
+    {
+      "name": "right_joint5",
+      "unit": "rad",
+      "min": -3.1067,
+      "max": 3.1067,
+      "max_velocity": 0.8,
+      "initial": -0.45
+    },
+    {
+      "name": "right_joint6",
+      "unit": "rad",
+      "min": -1.0472,
+      "max": 1.0472,
+      "max_velocity": 0.8,
+      "initial": 0.25
+    },
+    {
+      "name": "right_joint7",
+      "unit": "rad",
+      "min": -1.5708,
+      "max": 1.5708,
+      "max_velocity": 0.8,
+      "initial": 0.15
+    },
+    {
+      "name": "right_gripper_width",
+      "unit": "m",
+      "min": 0.0,
+      "max": 0.09,
+      "max_velocity": 0.04,
+      "initial": 0.09
+    }
+  ],
+  "cameras": [
+    {
+      "name": "cam_high",
+      "width": 320,
+      "height": 240,
+      "frame_id": "cam_high_optical_frame",
+      "calibration_digest": "dff1c806c1cb40c832e84d7c26746cf88328a9bfaa511223d9b561638e082ec5"
+    },
+    {
+      "name": "cam_left_wrist",
+      "width": 320,
+      "height": 240,
+      "frame_id": "cam_left_wrist_optical_frame",
+      "calibration_digest": "f30c048dab60f7ba12bd7627f18671d3fdfe1d2d7ce03f71869bce5e16fc5205"
+    },
+    {
+      "name": "cam_right_wrist",
+      "width": 320,
+      "height": 240,
+      "frame_id": "cam_right_wrist_optical_frame",
+      "calibration_digest": "407ad39f6ece7c3cadf9d8f5535c7232aa0220594ed45ced727930a64b810439"
+    }
+  ]
+}

@@ -93,6 +93,9 @@ class RobotIO(ABC):
         self, positions: Sequence[float], velocities: Sequence[float]
     ) -> None: ...
 
+    @abstractmethod
+    def sync_positions(self, positions: Sequence[float]) -> tuple[float, ...]: ...
+
 
 def check_owner_thread(owner: threading.Thread, name: str) -> None:
     if threading.current_thread() is not owner:

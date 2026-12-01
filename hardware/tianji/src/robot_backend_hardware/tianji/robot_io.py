@@ -18,8 +18,9 @@ class TianJiRobotIO:
     test_only = False
     position_hold_axes = (*range(7), *range(8, 15))
 
-    def __init__(self, settings, profile):
+    def __init__(self, settings, profile, *, read_only: bool = False):
         self.profile = profile
+        self.read_only = bool(read_only)
         settings = settings.model_copy(
             update={
                 "cameras": [
@@ -68,7 +69,8 @@ class TianJiRobotIO:
         for value, joint in zip(q, self.profile.joints, strict=True):
             if not joint.minimum - 1e-9 <= value <= joint.maximum + 1e-9:
                 raise RuntimeError(f"measured {joint.name} is outside profile limits")
-        self.devices.arms.set_motion_mode(MotionMode.ONLINE_TRACKING, CommandSpace.JOINT)
+        if not self.read_only:
+            self.devices.arms.set_motion_mode(MotionMode.ONLINE_TRACKING, CommandSpace.JOINT)
 
     def stop_velocity_limits(self, control):
         """Convert the per-finger stable-speed bound to total jaw-opening speed."""
@@ -121,6 +123,8 @@ class TianJiRobotIO:
         return tuple(q), tuple(velocity)
 
     def apply(self, positions):
+        if self.read_only:
+            return
         q = np.asarray(positions)
         self.devices.arms.send_cmd(
             {
@@ -160,6 +164,8 @@ class TianJiRobotIO:
         return result
 
     def emergency_stop(self):
+        if self.read_only:
+            return
         self.devices.arms.set_motion_mode(MotionMode.TRAJECTORY, CommandSpace.JOINT)
 
     def close(self):

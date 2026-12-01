@@ -34,6 +34,10 @@ def _load_scene_config(path: Path) -> Any:
         from robot_backend_sim.marvin.stack.scene_config import load_marvin_stack_scene_config
 
         return load_marvin_stack_scene_config(source)
+    if environment == "table":
+        from robot_backend_sim.marvin.table_scene import load_marvin_table_scene_config
+
+        return load_marvin_table_scene_config(source)
     raise StrictMappingError(
         source,
         "task.environment",
@@ -51,6 +55,10 @@ def _build_scene(config: Any) -> Any:
         from robot_backend_sim.marvin.stack.scene import build_marvin_stack_scene
 
         return build_marvin_stack_scene(config)
+    if environment == "table":
+        from robot_backend_sim.marvin.table_scene import build_marvin_table_scene
+
+        return build_marvin_table_scene(config)
     raise ValueError(f"unsupported Marvin task environment: {environment!r}")
 
 

@@ -65,12 +65,22 @@ CAPABILITIES = [
 ]
 
 
+READ_ONLY_CAPABILITIES = [
+    "exact_capture",
+    "reliable_sensor_streams",
+    "read_only",
+]
+
+
 class HardwareBackendNode(Node):
     """Run physical I/O on one thread; keep DDS and lease renewals responsive."""
 
-    def __init__(self, execution, port, namespace="/robot"):
+    _read_only: bool = False
+
+    def __init__(self, execution, port, namespace="/robot", *, read_only: bool = False):
         super().__init__("hardware_backend")
         self.execution, self.port, self.root = execution, port, namespace.rstrip("/")
+        self._read_only = bool(read_only)
         self._group = ReentrantCallbackGroup()
         self._closing = threading.Event()
         self._captures = deque()
@@ -132,7 +142,15 @@ class HardwareBackendNode(Node):
 
         return callback
 
+    def _require_writable(self) -> None:
+        if self._read_only:
+            raise ContractError(
+                "READ_ONLY_BACKEND",
+                "hardware backend is running with --read-only; restart with --enable-motion to control",
+            )
+
     def acquire(self, request, response):
+        self._require_writable()
         response.lease_id = self.execution.acquire(
             context_from_message(request.context),
             request.owner_id,
@@ -155,6 +173,7 @@ class HardwareBackendNode(Node):
             self.get_logger().error(str(error))
 
     def renew(self, request, response):
+        self._require_writable()
         self.execution.renew(
             context_from_message(request.context),
             request.lease_id,
@@ -163,11 +182,13 @@ class HardwareBackendNode(Node):
         )
 
     def release(self, request, response):
+        self._require_writable()
         self.execution.release(
             context_from_message(request.context), request.lease_id, time.monotonic_ns()
         )
 
     def stop(self, request, response):
+        self._require_writable()
         with self.execution.lock:
             self.execution._lease(
                 context_from_message(request.context), request.lease_id, time.monotonic_ns()
@@ -175,6 +196,7 @@ class HardwareBackendNode(Node):
             self.execution.stop(request.reason)
 
     def anchor(self, request, response):
+        self._require_writable()
         response.anchor = anchor_message(
             self.execution.get_anchor(
                 context_from_message(request.context),
@@ -190,6 +212,7 @@ class HardwareBackendNode(Node):
         )
 
     def submit(self, request, response):
+        self._require_writable()
         command = stream_command_from_message(request.request)
         plan = reference_segments_from_messages(
             request.segments, self.execution.profile.joint_names
@@ -216,7 +239,7 @@ class HardwareBackendNode(Node):
                 joint_names=list(execution.profile.joint_names),
                 joint_units=[joint.unit for joint in execution.profile.joints],
                 camera_names=list(execution.profile.camera_names),
-                capabilities=CAPABILITIES,
+                capabilities=READ_ONLY_CAPABILITIES if self._read_only else CAPABILITIES,
             )
         )
 
@@ -238,8 +261,12 @@ class HardwareBackendNode(Node):
                     )
                 now = tick * 10_000_000
                 q, v = self.port.read()
-                target = self.execution.tick(now, wall, q, v)
-                self.port.apply(target)
+                if self._read_only:
+                    with self.execution.lock:
+                        self.execution.measured, self.execution.velocities = q, v
+                else:
+                    target = self.execution.tick(now, wall, q, v)
+                    self.port.apply(target)
                 if tick % 5 == 0:
                     frames = self.port.capture()
                     sequence += 1

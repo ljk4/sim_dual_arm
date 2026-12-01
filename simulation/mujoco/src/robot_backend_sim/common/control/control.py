@@ -85,6 +85,7 @@ class ControlSession:
         control_config: ControlConfig,
         *,
         stream_config: StreamConfig | None = None,
+        initial_positions: tuple[float, ...] | None = None,
         max_history: int = 256,
         max_chunk_history: int = 128,
     ) -> None:
@@ -111,7 +112,9 @@ class ControlSession:
             scene,
             io,
             control_config,
-            initial_reference=io.profile.initial_positions,
+            initial_reference=(
+                io.profile.initial_positions if initial_positions is None else initial_positions
+            ),
             stream_config=stream_config,
         )
         self._context = RunContext(
@@ -525,6 +528,46 @@ class ControlSession:
             self._io,
             self._control_config,
             initial_reference=self._io.profile.initial_positions,
+            stream_config=self._stream_config,
+        )
+        self._leases.clear()
+        self._commands.clear()
+        self._chunks.clear()
+        self._current_command_id = None
+        self._highest_sequence = 0
+        self._context = self._context.model_copy(update={
+            "clock_epoch": self._context.clock_epoch + 1,
+            "episode_id": "",
+            "control_epoch": 0,
+        })
+        return self._context
+
+    def sync_positions(
+        self,
+        positions: tuple[float, ...],
+        seed: int,
+        wall_ns: int,
+    ) -> RunContext:
+        """Reset scene and align robot joints/hold reference to external positions."""
+        self._check_thread()
+        wall = self._begin_call(wall_ns)
+        _snapshot, events = self._settle_expiry(wall)
+        self._deferred.defer(events)
+        validated_seed = validate_seed(seed)
+        if self._motion.phase not in _MOTION_RESETTABLE:
+            raise _invalid(
+                "RESET_NOT_ALLOWED",
+                "sync_positions requires an idle or safely terminal motion",
+            )
+        if self._context.clock_epoch >= INT64_MAX:
+            raise _invalid("INVALID_CONTEXT", "clock_epoch cannot increase")
+        self._scene.reset(validated_seed)
+        synced = self._io.sync_positions(positions)
+        self._motion = MotionController(
+            self._scene,
+            self._io,
+            self._control_config,
+            initial_reference=synced,
             stream_config=self._stream_config,
         )
         self._leases.clear()

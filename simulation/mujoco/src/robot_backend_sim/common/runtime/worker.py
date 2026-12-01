@@ -66,6 +66,7 @@ class Worker:
         *,
         log: _LoggerSink | None = None,
         renderer_factory: RendererFactory | None = None,
+        initial_positions: tuple[float, ...] | None = None,
     ) -> None:
         self.config = config
         self._log = log
@@ -112,6 +113,7 @@ class Worker:
             task_plugin,
             kinematics_config,
             log,
+            initial_positions=initial_positions,
         )
         self._planner = _Planner(
             self._owner,
@@ -256,6 +258,13 @@ class Worker:
 
     def reset(self, context: object, lease_id: str, seed: int) -> Future:
         future = self.request("reset", (context, lease_id, seed))
+        future.add_done_callback(self._after_task_reset)
+        return future
+
+    def sync_positions(
+        self, positions: tuple[float, ...], *, seed: int | None = None
+    ) -> Future:
+        future = self.request("sync_positions", (positions, seed))
         future.add_done_callback(self._after_task_reset)
         return future
 
