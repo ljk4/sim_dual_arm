@@ -375,15 +375,20 @@ class _BackendChannel:
         pause_event: threading.Event,
     ) -> ExactObservation:
         """Obtain a fresh observation whose stamp does not exceed ``anchor_start_ns``."""
-        try:
-            obs = self.wait_observation(
-                after_id=last_obs_id, timeout_s=0.15, pause_event=pause_event
-            )
-            if obs.stamp_ns <= anchor_start_ns:
-                return obs
-        except ContractError as error:
-            if error.reason != "WALL_TIMEOUT":
-                raise
+        # Bound wait strictly inside the chunk lead margin so a single camera hiccup
+        # falls back to the latest cached observation instead of starving the stream.
+        remaining_lead_ns = anchor_start_ns - self.robot_time_ns() - 40_000_000
+        wait_budget_s = min(0.03, max(0.0, remaining_lead_ns / 1_000_000_000))
+        if wait_budget_s > 0.002:
+            try:
+                obs = self.wait_observation(
+                    after_id=last_obs_id, timeout_s=wait_budget_s, pause_event=pause_event
+                )
+                if obs.stamp_ns <= anchor_start_ns:
+                    return obs
+            except ContractError as error:
+                if error.reason != "WALL_TIMEOUT":
+                    raise
         with self._cond:
             cached = self._latest_obs
         if cached is not None and cached.stamp_ns <= anchor_start_ns:
@@ -646,11 +651,17 @@ class PureTeleopNode(Node):
             self.stopped.clear()
             self._stop_job.set()
 
+    def _invalidate_input(self) -> None:
+        """Invalidate deadman latch and clear cached enabled state under self._lock."""
+        self.input.invalidate()
+        self.state = InputState(fresh=self.state.fresh)
+
     def _rumble(self, intensity: float, duration_s: float) -> None:
-        self._feedback_pub.publish(
-            JoyFeedback(type=JoyFeedback.TYPE_RUMBLE, id=0, intensity=intensity)
-        )
-        self._rumble_until = time.monotonic() + duration_s
+        with self._lock:
+            self._feedback_pub.publish(
+                JoyFeedback(type=JoyFeedback.TYPE_RUMBLE, id=0, intensity=intensity)
+            )
+            self._rumble_until = time.monotonic() + duration_s
 
     def _tick(self) -> None:
         now = time.monotonic()
@@ -659,8 +670,7 @@ class PureTeleopNode(Node):
             if state.arm_switch and not self.estop_latched:
                 arms = tuple(self.settings.arms)
                 self.arm = arms[(arms.index(self.arm) + 1) % len(arms)]
-                self.input.invalidate()
-                self.state = InputState(fresh=state.fresh)
+                self._invalidate_input()
                 self._request_pause("ARM_SWITCH")
                 self._rumble(0.2, 0.1 if arms.index(self.arm) == 0 else 0.2)
                 print(f"[遥操] 切换激活臂 -> {self.arm}（请松开 LT 归中后重新使能）", flush=True)
@@ -767,7 +777,7 @@ class PureTeleopNode(Node):
                 sim_ch.sync_to_source()
                 with self._lock:
                     self.gripper_targets = None
-                    self.input.invalidate()
+                    self._invalidate_input()
                     self.last_status_note = "仿真已重新对齐真机当前位姿，待命中"
                 print("[Lockstep] 仿真已重新对齐至真机当前位姿（松开 LT 归中后可继续控制）", flush=True)
             except Exception as error:
@@ -785,7 +795,7 @@ class PureTeleopNode(Node):
             ch.reset_simulation(self.reset_seed)
             with self._lock:
                 self.gripper_targets = None
-                self.input.invalidate()
+                self._invalidate_input()
                 self.last_status_note = "仿真已复位，待命中"
             print("[遥操] 仿真场景已复位（松开 LT 归中后可继续控制）", flush=True)
         except Exception as error:
@@ -794,7 +804,6 @@ class PureTeleopNode(Node):
             print(f"[遥操] 仿真复位失败: {error}", file=sys.stderr, flush=True)
 
     def _run_segment(self) -> None:
-        primary = self.channels[0]
         max_accel = control_limits(self.configuration)
         action_period_ns = self.configuration.recipe.teleop.action_period_ns
         controller = TeleopController(
@@ -976,7 +985,7 @@ class PureTeleopNode(Node):
                     if segment_fault or fence_err:
                         msg = "; ".join(v for v in (segment_fault, fence_err) if v)
                         with self._lock:
-                            self.input.invalidate()
+                            self._invalidate_input()
                             self.last_status_note = f"联动停机: {msg}"
                         if self.mode == "lockstep":
                             print(
@@ -986,14 +995,26 @@ class PureTeleopNode(Node):
                                 flush=True,
                             )
                         else:
+                            hint = (
+                                "请松开 LT 后按 View 复位仿真，或重启后端与 teleop.sh"
+                                if any(
+                                    code in msg
+                                    for code in (
+                                        "STREAM_ANCHOR_UNAVAILABLE",
+                                        "STREAM_START_MISSED",
+                                        "UNDERRUN",
+                                    )
+                                )
+                                else "请松开 LT 归中后重新使能"
+                            )
                             print(
-                                f"[控制段中断] {msg}（请松开 LT 归中后重新使能）",
+                                f"[控制段中断] {msg}（{hint}）",
                                 file=sys.stderr,
                                 flush=True,
                             )
                     elif self.pause_reason in {"JOY_TIMEOUT", "INVALID_JOY", "ARM_SWITCH"}:
                         with self._lock:
-                            self.input.invalidate()
+                            self._invalidate_input()
                     # Quietly rotate leases if needed so long sessions never exhaust command history.
                     if not self._shutdown.is_set() and not self.estop_latched:
                         try:

@@ -1117,6 +1117,63 @@ def test_follower_final_contact_keeps_raw_closing_target_and_real_opening(
         assert finger.joint_speed_m_s <= control_config.finger_velocity_max_m_s
 
 
+def test_stream_start_survives_long_run_float64_time_drift(
+    scene, profile, control_config, follower_config
+):
+    """Long continuous runs must not drift off the integer step_ns grid and miss stream start."""
+    scene.reset(1234)
+    # Exact float64 accumulated data.time after 128,603 raw additions of 0.002s (257.206s);
+    # one unsnapped mj_step would produce round(time*1e9) == 257_208_000_001 (+1 ns off-grid).
+    scene.data.time = 257.2060000005
+    io = MarvinIO(scene, profile)
+    stream_config = StreamConfig(0.25, 0.05, 5.0, 120.0, 3.0, 2.0)
+    motion = MotionController(
+        scene,
+        io,
+        control_config,
+        initial_reference=profile.initial_positions,
+        stream_config=stream_config,
+    )
+    wall = 0
+    for _ in range(5):
+        wall += DT_NS
+        snap = motion.step(wall)
+        assert snap.measurement_sim_time_ns % DT_NS == 0
+    anchor = motion.chunk_anchor()
+    assert anchor.start_backend_time_ns % DT_NS == 0
+    now_ns = round(float(scene.data.time) * 1_000_000_000)
+    source = tuple(
+        Target(index * 50_000_000, profile.initial_positions) for index in range(1, 61)
+    )
+    window = ActionWindow(
+        1,
+        now_ns,
+        anchor.start_backend_time_ns,
+        source,
+        follower_config.target_count,
+    )
+    prepared = generate_prepared_follower(
+        anchor,
+        window,
+        profile,
+        control_config,
+        follower_config,
+        is_final=True,
+        duration_grid_ns=DT_NS,
+    )
+    motion.start_stream(prepared, wall)
+    saw_running = False
+    while True:
+        wall += DT_NS
+        snap = motion.step(wall)
+        assert snap.measurement_sim_time_ns % DT_NS == 0
+        if snap.phase is Phase.RUNNING:
+            saw_running = True
+            break
+        assert snap.phase is not Phase.FAILED, f"unexpected failure: {snap.reason}"
+    assert saw_running
+
+
 def install_contact_source(scene) -> None:
     """Place one source object between the right fingers at the home TCP."""
     model = scene.model

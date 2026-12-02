@@ -199,9 +199,9 @@ def test_gripper_toggle_settles_inside_deadband_without_chatter(controller, robo
     measured[index] = 0.043
     controller.reset(tuple(measured))
     for tick in range(180):
-        measured = np.asarray(
-            controller.step(tuple(measured), ZERO_TWIST, arm, gripper_toggle=tick == 0).positions
-        )
+        command = controller.step(tuple(measured), ZERO_TWIST, arm, gripper_toggle=tick == 0)
+        assert not command.constrained
+        measured = np.asarray(command.positions)
     assert (
         abs(measured[index] - controller.upper[index])
         <= controller.settings.gripper_deadband_m + 1e-10
@@ -210,6 +210,146 @@ def test_gripper_toggle_settles_inside_deadband_without_chatter(controller, robo
     for _ in range(100):
         measured = np.asarray(controller.step(tuple(measured), ZERO_TWIST, arm).positions)
         np.testing.assert_allclose(measured, settled, atol=1e-12, rtol=0)
+
+
+def test_constrained_flag_ignores_normal_smoothing_but_flags_bounds_and_tracking_error(
+    controller, robot_profile
+):
+    arm = controller.settings.active_arm
+    measured = np.asarray(robot_profile.initial_positions).copy()
+    controller.reset(tuple(measured))
+    # Normal acceleration, steady motion, and deceleration away from bounds must not flag.
+    for tick in range(40):
+        twist = (0.8, 0.0, 0.0, 0.0, 0.0, 0.0) if tick < 20 else ZERO_TWIST
+        command = controller.step(tuple(measured), twist, arm)
+        assert not command.constrained
+        measured = np.asarray(command.positions)
+
+    # Exceeding tracking error cap (frozen measurements) must flag.
+    frozen = tuple(measured)
+    controller.reset(frozen)
+    saw_tracking_constrained = False
+    for _ in range(40):
+        if controller.step(frozen, (1.0, 0.0, 0.0, 0.0, 0.0, 0.0), arm).constrained:
+            saw_tracking_constrained = True
+            break
+    assert saw_tracking_constrained
+
+    # Pushing down into the lower Z workspace boundary must flag.
+    measured = np.asarray(robot_profile.initial_positions).copy()
+    controller.reset(tuple(measured))
+    arm_bounds = controller.settings.arms[arm]
+    controller.virtual[arm][2, 3] = arm_bounds.workspace_min[2]
+    assert controller.step(tuple(measured), (0.0, 0.0, -1.0, 0.0, 0.0, 0.0), arm).constrained
+
+    # Pushing an arm joint into its physical upper limit must flag.
+    measured = np.asarray(robot_profile.initial_positions).copy()
+    indices = controller.axes[arm]
+    target_joint = indices[-1]
+    measured[target_joint] = controller.upper[target_joint] - 1e-4
+    controller.reset(tuple(measured))
+    _, jacobian = controller.chains[arm].evaluate(measured[indices])
+    # Pick a rotation direction aligned with increasing the last joint toward its upper bound.
+    axis_dir = jacobian[3:, -1]
+    if np.linalg.norm(axis_dir) > 1e-6:
+        rot_twist = tuple((axis_dir / np.linalg.norm(axis_dir)).tolist())
+        saw_joint_limit = False
+        for _ in range(20):
+            command = controller.step(tuple(measured), (0.0, 0.0, 0.0, *rot_twist), arm)
+            if command.constrained:
+                saw_joint_limit = True
+                break
+            measured = np.asarray(command.positions)
+        assert saw_joint_limit
+
+
+def test_chained_two_target_follower_chunks_remain_feasible_under_reversals(
+    controller, robot_profile
+):
+    import copy
+
+    from dual_arm_runtime.robot_control_client import generate_follower_plan
+    from robot_contracts.action_chunks import ChunkAnchor
+    from robot_contracts.models import RunContext, Target
+    from robot_contracts.stream_request import (
+        REQUEST_STREAM_FIRST,
+        REQUEST_STREAM_NEXT,
+        StreamRequest,
+        Trajectory,
+    )
+    from robot_contracts.trajectory.follower_reference import FollowerValidationLimits
+    from robot_contracts.trajectory.spline import ReferenceSample
+    from robot_trajectory.sampling import sample_reference_interval
+
+    foll_doc = yaml.safe_load(
+        (ROOT / "shared/robots/marvin/profiles/control/marvin_follower_teleop.yaml").read_text(
+            encoding="utf-8"
+        )
+    )
+    flimits = FollowerValidationLimits(
+        joint_names=robot_profile.joint_names,
+        max_accelerations=tuple(float(v) for v in controller.acceleration),
+        max_target_deviations=tuple(float(v) for v in foll_doc["max_target_deviations"]),
+        target_count=int(foll_doc["target_count"]),
+        max_terminal_tail_duration_ns=round(float(foll_doc["max_terminal_tail_duration_s"]) * 1e9),
+    )
+    arm = controller.settings.active_arm
+    q = np.array(robot_profile.initial_positions, dtype=float)
+    v = np.zeros_like(q)
+    controller.reset(tuple(q))
+    ctx = RunContext(
+        robot_profile.robot_id,
+        robot_profile.digest,
+        "backend-test",
+        "mujoco-sim",
+        0,
+        episode_id="ep-reversal",
+        control_epoch=1,
+    )
+    handoff_ns = 100_000_000
+    rng = np.random.default_rng(7)
+    twist = (0.0, 0.0, 0.0, 0.0, 1.0, 0.0)
+    for chunk in range(1, 121):
+        controller.q = q.copy()
+        controller.v = v.copy()
+        if chunk == 50:
+            twist = (1.0, -1.0, -1.0, 0.0, 0.0, 1.0)
+        elif chunk > 50 and chunk % 4 == 0:
+            twist = tuple(rng.choice([-1.0, 0.0, 1.0], size=6).tolist())
+        spec = copy.deepcopy(controller)
+        cmd1 = spec.step(tuple(q), twist, arm, gripper_toggle=chunk in (10, 40, 80))
+        cmd2 = spec.step(tuple(q), twist, arm, gripper_toggle=False)
+        anchor = ChunkAnchor(
+            "stream-test",
+            chunk - 1,
+            handoff_ns,
+            ReferenceSample(tuple(q), tuple(v), (0.0,) * len(q)),
+            robot_profile.digest,
+        )
+        req = StreamRequest(
+            trajectory=Trajectory(
+                ctx,
+                "lease-1",
+                "cmd-1",
+                1,
+                chunk,
+                handoff_ns + 500_000_000,
+                robot_profile.joint_names,
+                (Target(100_000_000, cmd1.positions), Target(150_000_000, cmd2.positions)),
+            ),
+            kind=REQUEST_STREAM_FIRST if chunk == 1 else REQUEST_STREAM_NEXT,
+            anchor=anchor,
+            observation_time_ns=handoff_ns - 50_000_000,
+            target_count=2,
+            settle_at_end=False,
+        )
+        plan = generate_follower_plan(req, robot_profile, flimits)
+        assert plan.duration_ns == 100_000_000
+        end_ref = sample_reference_interval(plan, plan.duration_ns)
+        q = np.array(end_ref.positions, dtype=float)
+        v = np.array(end_ref.velocities, dtype=float)
+        handoff_ns += plan.duration_ns
+        controller = spec
 
 
 def test_stick_deadzone_yields_exact_zero_twist(settings):

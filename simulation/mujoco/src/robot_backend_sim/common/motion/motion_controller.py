@@ -661,6 +661,9 @@ class MotionController:
         import mujoco
 
         mujoco.mj_step(self._scene.model, self._scene.data)
+        # Prevent float64 d->time += dt accumulation from drifting off the integer step_ns grid
+        # during long continuous sessions (at dt=0.002s, raw addition drifts +1 ns at 257.208s).
+        self._scene.data.time = (application_sim_ns + self._step_ns) / 1_000_000_000.0
         mujoco.mj_forward(self._scene.model, self._scene.data)
         self._applied = AppliedStep(
             applied_reference, self._io.measure(), self._gripper.measure_contacts(),

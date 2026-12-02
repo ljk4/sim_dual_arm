@@ -185,24 +185,57 @@ class TeleopController:
         for index, joint in enumerate(self.profile.joints):
             if joint.unit == "rad":
                 limit[index] = min(limit[index], config.max_joint_step_rad / dt)
-        # Reserve enough distance for the next sample and the subsequent braking tail.
-        a_dt = self.acceleration * dt
-        positive = (
-            np.sqrt(a_dt**2 + 2 * self.acceleration * np.maximum(0, self.upper - self.q)) - a_dt
-        )
-        negative = (
-            np.sqrt(a_dt**2 + 2 * self.acceleration * np.maximum(0, self.q - self.lower)) - a_dt
-        )
+        # Use trapezoidal kinematics with an acceleration margin so two-target
+        # follower chunks always remain C1-feasible inside the nominal window.
+        eff_a = self.acceleration * 0.75
+        a_dt = eff_a * dt
+        max_a_dt = self.acceleration * dt
+        rem_pos = np.maximum(0.0, self.upper - self.q - 0.5 * np.maximum(0.0, self.v) * dt)
+        rem_neg = np.maximum(0.0, self.q - self.lower - 0.5 * np.maximum(0.0, -self.v) * dt)
+        positive = np.sqrt(a_dt**2 + 2.0 * eff_a * rem_pos) - a_dt
+        negative = np.sqrt(a_dt**2 + 2.0 * eff_a * rem_neg) - a_dt
         bounded_velocity = np.clip(
             desired, -np.minimum(limit, negative), np.minimum(limit, positive)
         )
         next_v = np.clip(bounded_velocity, self.v - a_dt, self.v + a_dt)
+        next_q = self.q + 0.5 * (self.v + next_v) * dt
+        # If an inherited follower velocity needs up to full max_acceleration to stop inside a limit,
+        # permit full deceleration (and zero-velocity hold at the endpoint) rather than overshooting.
+        over = next_q > self.upper
+        if np.any(over):
+            brake_v = np.maximum(
+                0.0, np.maximum(self.v - max_a_dt, 2.0 * (self.upper - self.q) / dt - self.v)
+            )
+            next_v = np.where(over, np.minimum(next_v, brake_v), next_v)
+            next_q = np.where(
+                over, np.minimum(self.upper, self.q + 0.5 * (self.v + next_v) * dt), next_q
+            )
+        under = next_q < self.lower
+        if np.any(under):
+            brake_v = np.minimum(
+                0.0, np.minimum(self.v + max_a_dt, 2.0 * (self.lower - self.q) / dt - self.v)
+            )
+            next_v = np.where(under, np.maximum(next_v, brake_v), next_v)
+            next_q = np.where(
+                under, np.maximum(self.lower, self.q + 0.5 * (self.v + next_v) * dt), next_q
+            )
         if np.any(np.abs(next_v) > limit + 1e-10):
             raise ValueError("inherited reference cannot satisfy the teleop step bound")
-        next_q = self.q + next_v * dt
         if np.any(next_q < self.lower - 1e-10) or np.any(next_q > self.upper + 1e-10):
             raise ValueError("teleop braking envelope exceeded a joint limit")
-        constrained = constrained or not np.allclose(next_v, desired, atol=1e-10)
+        next_q = np.clip(next_q, self.lower, self.upper)
+        # Flag only real boundary/limit hits, not normal accel smoothing, step caps or gripper travel.
+        arm_joint_limited = bool(
+            np.any(
+                (desired[indices] > positive[indices] + 1e-10)
+                & (positive[indices] < limit[indices])
+            )
+            or np.any(
+                (desired[indices] < -negative[indices] - 1e-10)
+                & (negative[indices] < limit[indices])
+            )
+        )
+        constrained = constrained or arm_joint_limited
         active = bool(np.any(np.abs(next_q - self.q) > 1e-8))
         self.q, self.v = next_q, next_v
         return TeleopCommand(

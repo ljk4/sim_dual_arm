@@ -133,8 +133,11 @@ class TeleopAdapter:
         self.activity.publish(message)
 
     def rumble(self, intensity: float, duration_s: float) -> None:
-        self.feedback.publish(JoyFeedback(type=JoyFeedback.TYPE_RUMBLE, id=0, intensity=intensity))
-        self._rumble_until = time.monotonic() + duration_s
+        with self.lock:
+            self.feedback.publish(
+                JoyFeedback(type=JoyFeedback.TYPE_RUMBLE, id=0, intensity=intensity)
+            )
+            self._rumble_until = time.monotonic() + duration_s
 
     def begin_segment(self) -> bool:
         with self.lock:

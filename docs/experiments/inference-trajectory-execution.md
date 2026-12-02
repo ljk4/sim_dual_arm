@@ -88,4 +88,37 @@ Runtime 以继承的位置和速度生成受限分段多项式，在约定时刻
 
 ---
 
+## 6. 长时手柄遥操流式控制、浮点时间漂移与触觉反馈排错
+
+本节归档纯手柄遥操（`scripts/teleop.sh`，无单局时长上限、2 点 `100 ms` 短块流式控制）在长时实操中暴露并修复的四类典型问题。
+
+### 6.1 MuJoCo `float64` 时间累加漂移引发 `STREAM_START_MISSED`
+
+- **现象与证据**：纯手柄不限时连续运行至约 **4 分 17 秒（`257.208 s`）** 后，新启动的控制段立即报 `STREAM_START_MISSED` 并锁入后端 `FAILED`，后续每次按下 `LT` 均返回 `STREAM_ANCHOR_UNAVAILABLE: get_stream_anchor`。后端事件日志中 `sim_time_ns` 出现 `261010000001`（偏离整 `2 ms` 网格 `+1 ns`）。
+- **根因**：MuJoCo 底层每步按 `float64` 累加 `data.time += 0.002`，在跨越 $2^8 = 256\text{ s}$ 指数边界后的第 `128,604` 步累积误差达到 `+0.5 ns`，导致 `round(data.time * 1e9)` 产生 `+1 ns` 偏移；而 `MotionController._step_stream_start` 用严格相等 `application_sim_ns == first.start_backend_time_ns` 判定流式起点，`+1 ns` 直接误判错过起点。
+- **修复与回归**：在 `simulation/mujoco/src/robot_backend_sim/common/motion/motion_controller.py` 的 `_apply_and_measure` 中，每次 `mujoco.mj_step` 后立即将 `data.time` 归正为 `(application_sim_ns + self._step_ns) / 1_000_000_000.0`（在整数网格下至少可保 50 天零漂移），并补充集成回归用例 `test_stream_start_survives_long_run_float64_time_drift`。
+
+### 6.2 微分 IK 欧拉步进满额加速度导致 `FOLLOWER_INFEASIBLE`
+
+- **现象与证据**：推/松摇杆减速或突然变向时频繁触发 `SEGMENT_FAULT`（2 分钟内 7 次）；离线复现脚本在连续推进至第 52 块变向时稳定抛出 `FOLLOWER_INFEASIBLE: joint 'right_joint4' has no bounded curve within 1000000000ns`。
+- **根因**：`TeleopController.step` 原采用后向欧拉 `next_q = self.q + next_v * dt` 并使用满额 `1.0 * max_acc` 截断速度。减速时一步请求的位移 $\Delta q = v_1 \Delta t$ 低于 C1 有界加速度曲线在 `100 ms` 内的物理可达下界 $\frac{v_0 + v_1}{2}\Delta t$，导致 `generate_follower_plan` 无解。
+- **修复与回归**：在 `shared/common/python/teleop/src/robot_teleop/controller.py` 改为物理一致的**梯形积分** `next_q = self.q + 0.5 * (self.v + next_v) * dt`，内部规划采用 `0.75 * max_acc` 加速度裕度与精确离散梯形制动包络（继承高速临近硬限位时保留满额制动避免超限）。离线 2,000 块极限随机变向与夹爪翻转压测 0 失败、0 展期，并固化为单测 `test_chained_two_target_follower_chunks_remain_feasible_under_reversals`。
+
+### 6.3 观测等待超时大于控制块时长引发 `UNDERRUN` 与失效态误续段
+
+- **现象与证据**：短段快速启停后偶发 `chunk 1` 结束未收到 `chunk 2` 触发 `UNDERRUN` 锁死后端；此外多次 `SEGMENT_FAULT` 结束后 36 ms 内未经松开 `LT` 即自动发起新段。已排除相机常态帧率不足（实测 40/40 完整四流同步，最大滞后 `7.8 ms`）。
+- **根因**：
+  1. `control_node.py` 的 `fresh_observation_for_anchor` 固定设置 `timeout_s=0.15`（`150 ms`），大于整个 `100 ms` 块时长，单次同步抖动即耗尽交接提前量（`min_lead_s=0.02`）引发 `UNDERRUN`；
+  2. 多处调用 `self.input.invalidate()` 后未同步清空 `self.state`，导致 `_begin_segment()` 在下次 50 ms `_tick()` 前读到旧的 `state.enabled=True` 误续新段。
+- **修复**：将观测等待预算动态收敛为交接前保留 `40 ms` 裕度且上限 `30 ms`，超时立即回退复用最新缓存观测（远小于后端 `500 ms` 容忍上限）；所有 `invalidate()` 处同步重置 `self.state = InputState(fresh=self.state.fresh)`，并在 `UNDERRUN`/`STREAM_START_MISSED`/`STREAM_ANCHOR_UNAVAILABLE` 中断提示中明确引导按 `View` 复位仿真。
+
+### 6.4 触觉震动（`constrained`）误触发收敛与 `LT + RB` 姿态段滞后分析
+
+- **现象与修复**：原 `TeleopController.step` 以 `not allclose(next_v, desired, atol=1e-10)` 置位 `constrained`，导致正常起步加速、松杆减速、步长限速及夹爪开合全程误震；现收敛为仅对工作空间 AABB 边界、跟踪误差上限、臂关节硬限位制动包络及奇异值 `< 0.01` 触发震动，并为 `_rumble` / `rumble` 补齐锁保护。
+- **`LT + RB` 姿态段残余震动机理（参数与构型量化结论）**：
+  - 在 `teleop.yaml` 当前参数（`angular_speed_rad_s: 0.35`、`max_joint_step_rad: 1°/50ms ≈ 0.349 rad/s`、`tcp_xyz: [0, -0.244, 0]`、`rotation_gain: 2.0`、`max_rotation_error_rad: 0.2`）下，平动 X/Y/Z 仅需 `0.35x–0.82x` 单步关节限速（不饱和），而原地绕 TCP 做 `0.35 rad/s` 旋转时雅可比逆解需 `right_joint7` 达到 `0.527 rad/s`（Pitch，`1.51x` 限速）与 `0.634 rad/s`（Yaw，`1.82x` 限速），且纯比例控制稳态滞后达 $\omega / K_r = 0.175\text{ rad}$。
+  - 因此按住 `LT + RB` 推满杆约 `0.9 s` 后虚拟姿态即触及 `max_rotation_error_rad = 0.20 rad` 防饱和钳位并持续震动；在高远初位（`x=0.795 m, z=1.088 m`）继续纯原地低头超 `40°–55°` 后，才会进入真实构型瓶颈（TCP 位置滞后 `0.03 m`、`right_joint7` 逼近限位、奇异值跌破 `0.01`）。后续若需消除自由空间旋转震动，可按真机安全包络将 `angular_speed_rad_s` 匹配至不超限区间（约 `0.20 rad/s`）或同步放宽 `max_joint_step_rad` 与 `rotation_gain`。
+
+---
+
 目录导航：[实践索引](README.md) · [全链路闭环排查](closed-loop-triage.md) · [数据与模型诊断](data-and-model-diagnostics.md) · [仿真物理与评价器](simulation-physics-and-evaluators.md)

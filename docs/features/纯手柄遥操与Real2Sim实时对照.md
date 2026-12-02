@@ -67,13 +67,13 @@ ros2 run joy joy_enumerate_devices
 ### 3.1 仿真纯手柄遥操
 
 ```bash
-# 终端 1：进入 mujoco 容器，启动默认空桌标定仿真后端（可追加 --task stack 或 --task handover）
+# 终端 1：进入 mujoco 容器，启动默认空桌标定仿真后端（加载任务时同时传 --backend mujoco --task stack|handover）
 ./env.sh mujoco
 scripts/backend.sh --robot marvin --role teleop --realtime-speed 1.0
 ```
 
 ```bash
-# 终端 2（可选）：宿主机打开只读 3D Viewer（带任务时同步传 --task <id>）
+# 终端 2（可选）：宿主机打开只读 3D Viewer（带任务时同步传 --backend mujoco --task <id>）
 ./env.sh viewer --robot marvin
 ```
 
@@ -84,6 +84,19 @@ scripts/teleop.sh --robot marvin --backend mujoco --hud
 ```
 
 在宿主机浏览器打开 `http://127.0.0.1:8766` 查看三路相机画面与遥操状态。
+
+若需加载具体任务场景（以 `stack` 为例，传 `--task` 时必须配套 `--backend mujoco`）：
+
+```bash
+# 终端 1（mujoco 容器内）
+scripts/backend.sh --robot marvin --backend mujoco --task stack --role teleop --realtime-speed 1.0
+
+# 终端 2（可选，宿主机）
+./env.sh viewer --robot marvin --backend mujoco --task stack
+
+# 终端 3（runtime 容器内）
+scripts/teleop.sh --robot marvin --backend mujoco --task stack --hud
+```
 
 ### 3.2 真机纯手柄遥操
 
@@ -101,7 +114,7 @@ scripts/backend.sh \
 scripts/teleop.sh --robot marvin --backend tianji --hud
 ```
 
-> 如需加载具体任务（如 `stack` / `handover`）对应的激活臂、输入坐标系旋转或速度覆盖，在 `tianji` 后端与 `teleop.sh` 同步追加 `--task stack`（或 `--task handover`）。
+> 如需加载具体任务（如 `stack` / `handover`）对应的激活臂、输入坐标系旋转或速度覆盖，在 `tianji` 后端追加 `--backend tianji --task stack`，并在 `teleop.sh` 同步追加 `--task stack`（或 `handover`）。
 
 ### 3.3 Real2Sim 实时对照：Mirror 状态镜像模式
 
@@ -186,7 +199,7 @@ scripts/teleop.sh \
 ./env.sh viewer --robot marvin --namespace /sim
 ```
 
-> 若要在具体任务场景（如 `stack`）中运行 Mirror 或 Lockstep，只需在 `tianji`、`mujoco`、`runtime` 与 `viewer` 命令中同步追加 `--task stack`（`teleop.sh --mode lockstep` 与 `compare_hud.sh` 携带 `--task` 时同时传入 `--backend tianji`）。
+> 若要在具体任务场景（如 `stack`）中运行 Mirror 或 Lockstep，各端传 `--task stack` 时须配套对应 `--backend`：`tianji` 后端、`teleop.sh --mode lockstep` 与 `compare_hud.sh` 传 `--backend tianji --task stack`，`mujoco` 后端、`mirror.sh` 与 `viewer` 传 `--backend mujoco --task stack`。
 
 ---
 
