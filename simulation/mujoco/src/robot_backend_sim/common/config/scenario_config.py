@@ -3,7 +3,7 @@
 The selection is the same strict :mod:`robot_contracts.binding` load used by the
 other ends.  Paths are expanded against the selected recipe directory, the
 recipe's robot profile must match the binding profile. The caller can supply the
-run seed and realtime speed before strict :class:`BackendConfig` validation.
+run seed before strict :class:`BackendConfig` validation.
 """
 
 from __future__ import annotations
@@ -124,7 +124,6 @@ def resolve_robot_backend(
     role: str = "teleop",
     shared_root: Path | None = None,
     seed: int | None = None,
-    realtime_speed: float | None = None,
 ) -> ScenarioBackend:
     """Resolve robot-level (task-free) simulation backend recipe from ``shared/robots/<robot>/robot.yaml``."""
     if role != "teleop":
@@ -162,8 +161,6 @@ def resolve_robot_backend(
         document["run"] = run
     if seed is not None:
         run["seed"] = seed
-    if realtime_speed is not None:
-        run["realtime_speed"] = realtime_speed
     selection: dict[str, Any] = {
         "mode": "robot",
         "robot": robot,
@@ -204,7 +201,6 @@ def resolve_scenario_backend(
     role: str = "teacher",
     shared_root: Path | None = None,
     seed: int | None = None,
-    realtime_speed: float | None = None,
     scenario: str | None = None,
 ) -> ScenarioBackend:
     """Load a robot/backend/task recipe and return the effective backend document.
@@ -249,8 +245,6 @@ def resolve_scenario_backend(
         document["run"] = run
     if seed is not None:
         run["seed"] = seed
-    if realtime_speed is not None:
-        run["realtime_speed"] = realtime_speed
     return ScenarioBackend(document=document, base_dir=base_dir, selection=selection)
 
 

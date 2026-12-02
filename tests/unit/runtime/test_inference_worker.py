@@ -110,29 +110,6 @@ def _write(path: Path, document: dict) -> Path:
     return path
 
 
-def test_prepare_workers_uses_recipe_speed_when_unspecified(tmp_path):
-    project = tmp_path / "project"
-    (project / "output").mkdir(parents=True)
-    runtime = _write(
-        project / "runtime.yaml",
-        {"action_source": "policy", "robot_namespace": "/robot"},
-    )
-    backend = _write(
-        project / "backend.yaml",
-        {
-            "robot": {"namespace": "/robot", "task_mode": "inference"},
-            "run": {"realtime_speed": 0.5},
-        },
-    )
-    directory = project / "output" / "robot" / "mujoco" / "task" / "pool"
-    manifest = prepare_workers(project, directory, 1, 120, runtime, backend, None)
-    worker = json.loads(manifest.read_text())["workers"][0]
-    assert worker["overrides"]["realtime_speed"] == 0.5
-    assert worker["backend_config"] == str(backend.resolve())
-    assert worker["backend_ready"].endswith("backend-runs/backend/ready.json")
-    assert not (directory / worker["id"] / "backend.yaml").exists()
-
-
 def test_prepare_workers_isolates_namespaces_and_domains(tmp_path):
     project = tmp_path / "project"
     (project / "output").mkdir(parents=True)
@@ -147,12 +124,12 @@ def test_prepare_workers_isolates_namespaces_and_domains(tmp_path):
         project / "backend.yaml",
         {
             "robot": {"namespace": "/robot", "task_mode": "inference"},
-            "run": {"realtime_speed": 1.0},
+            "run": {},
         },
     )
     directory = project / "output" / "marvin" / "mujoco" / "stack" / "pool"
     manifest = prepare_workers(
-        project, directory, 2, 120, runtime, backend, 0.5
+        project, directory, 2, 120, runtime, backend
     )
     document = json.loads(manifest.read_text())
     workers = document["workers"]
@@ -164,7 +141,6 @@ def test_prepare_workers_isolates_namespaces_and_domains(tmp_path):
         assert runtime_config["robot_namespace"] == worker["namespace"]
         assert worker["backend_config"] == str(backend.resolve())
         assert worker["backend_ready"].endswith("backend-runs/backend/ready.json")
-        assert worker["overrides"]["realtime_speed"] == 0.5
         assert not (directory / worker["id"] / "backend.yaml").exists()
 
 

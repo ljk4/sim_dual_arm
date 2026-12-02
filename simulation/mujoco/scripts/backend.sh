@@ -23,7 +23,6 @@ options:
   --run-id <id>         backend run id prefix
   --output-dir <path>   override backend log output directory
   --shared-root <path>  override shared scenarios root
-  --realtime-speed <n>  simulation seconds per wall-clock second
   --namespace <ns>      override robot.namespace
   --sync-state-from <ns> align initial pose from <ns>/state and expose <namespace>/sync_to_source
   --sync-timeout <sec>  seconds to wait for initial --sync-state-from state (default: 30)
@@ -41,7 +40,6 @@ seed=""
 run_id=""
 output_dir=""
 shared_root=""
-realtime_speed=""
 namespace=""
 sync_state_from=""
 sync_timeout=""
@@ -66,8 +64,6 @@ while [[ $# -gt 0 ]]; do
     --output-dir=*) output_dir="${1#*=}"; shift ;;
     --shared-root) shared_root="${2:?missing value for --shared-root}"; shift 2 ;;
     --shared-root=*) shared_root="${1#*=}"; shift ;;
-    --realtime-speed) realtime_speed="${2:?missing value for --realtime-speed}"; shift 2 ;;
-    --realtime-speed=*) realtime_speed="${1#*=}"; shift ;;
     --namespace) namespace="${2:?missing value for --namespace}"; shift 2 ;;
     --namespace=*) namespace="${1#*=}"; shift ;;
     --sync-state-from) sync_state_from="${2:?missing value for --sync-state-from}"; shift 2 ;;
@@ -106,7 +102,6 @@ if [[ -n "$direct_config" ]]; then
   cmd=(python3 -m robot_backend_sim.common.ros.node --config "$direct_config" --output-dir "$target_dir")
   [[ -n "$seed" ]] && cmd+=(--seed "$seed")
   [[ -n "$run_id" ]] && cmd+=(--run-id "$run_id")
-  [[ -n "$realtime_speed" ]] && cmd+=(--realtime-speed "$realtime_speed")
   [[ -n "$namespace" ]] && cmd+=(--namespace "$namespace")
   [[ -n "$sync_state_from" ]] && cmd+=(--sync-state-from "$sync_state_from")
   [[ -n "$sync_timeout" ]] && cmd+=(--sync-timeout "$sync_timeout")
@@ -158,7 +153,6 @@ cmd=(
 [[ -n "$task" ]] && cmd+=(--task "$task")
 [[ -n "$seed" ]] && cmd+=(--seed "$seed")
 [[ -n "$shared_root" ]] && cmd+=(--shared-root "$shared_root")
-[[ -n "$realtime_speed" ]] && cmd+=(--realtime-speed "$realtime_speed")
 [[ -n "$namespace" ]] && cmd+=(--namespace "$namespace")
 [[ -n "$sync_state_from" ]] && cmd+=(--sync-state-from "$sync_state_from")
 [[ -n "$sync_timeout" ]] && cmd+=(--sync-timeout "$sync_timeout")

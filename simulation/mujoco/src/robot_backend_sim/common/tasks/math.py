@@ -34,7 +34,7 @@ def rotation_z(radians_value: float) -> Any:
 def rotation_from_axes(
     approach: tuple[float, float, float], closing: tuple[float, float, float]
 ) -> Any:
-    """Build gripper TCP rotation matrix where local -Y approaches and +Z closes."""
+    """Build gripper TCP rotation matrix where local -Y approaches and +X closes."""
     import numpy as np
 
     first = np.asarray(approach, dtype=np.float64)
@@ -42,9 +42,9 @@ def rotation_from_axes(
     second = np.asarray(closing, dtype=np.float64)
     second -= first * float(np.dot(first, second))
     second /= np.linalg.norm(second)
+    local_x = second
     local_y = -first
-    local_z = second
-    local_x = np.cross(local_y, local_z)
+    local_z = np.cross(local_x, local_y)
     return np.column_stack([local_x, local_y, local_z])
 
 

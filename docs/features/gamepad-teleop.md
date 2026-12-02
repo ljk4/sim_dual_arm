@@ -43,7 +43,7 @@ ros2 topic echo /teleop/joy
 # mujoco 容器内（工作目录 /app）
 scripts/backend.sh \
   --robot marvin --backend mujoco --task stack \
-  --role teleop --realtime-speed 1.0
+  --role teleop
 ```
 
 ```bash

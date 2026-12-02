@@ -69,7 +69,7 @@ ros2 run joy joy_enumerate_devices
 ```bash
 # 终端 1：进入 mujoco 容器，启动默认空桌标定仿真后端（加载任务时同时传 --backend mujoco --task stack|handover）
 ./env.sh mujoco
-scripts/backend.sh --robot marvin --role teleop --realtime-speed 1.0
+scripts/backend.sh --robot marvin --role teleop
 ```
 
 ```bash
@@ -89,7 +89,7 @@ scripts/teleop.sh --robot marvin --backend mujoco --hud
 
 ```bash
 # 终端 1（mujoco 容器内）
-scripts/backend.sh --robot marvin --backend mujoco --task stack --role teleop --realtime-speed 1.0
+scripts/backend.sh --robot marvin --backend mujoco --task stack --role teleop
 
 # 终端 2（可选，宿主机）
 ./env.sh viewer --robot marvin --backend mujoco --task stack
@@ -182,7 +182,7 @@ scripts/backend.sh \
 # 终端 2：mujoco 容器 — 启动物理仿真后端于 /sim，启动时自动等待 /real/state 对齐初始位姿
 ./env.sh mujoco
 scripts/backend.sh \
-  --robot marvin --role teleop --realtime-speed 1.0 \
+  --robot marvin --role teleop \
   --namespace /sim --sync-state-from /real
 ```
 

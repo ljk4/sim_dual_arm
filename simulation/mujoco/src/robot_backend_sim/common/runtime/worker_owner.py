@@ -273,7 +273,6 @@ class _Owner:
             self.latch_fault("MODEL_MISMATCH", "scene timestep is not a positive nanosecond grid")
             self._done.set()
             return
-        period_ns = step_ns / self._config.realtime_speed
         next_step_ns = time.monotonic_ns()
         last_health_ns = 0
         try:
@@ -292,8 +291,8 @@ class _Owner:
                     self._check_health(controller, now)
                 if now >= next_step_ns:
                     self._step_and_capture(controller, now)
-                    next_step_ns += round(period_ns)
-                    if now - next_step_ns > self._config.max_catchup_steps * period_ns:
+                    next_step_ns += step_ns
+                    if now - next_step_ns > self._config.max_catchup_steps * step_ns:
                         next_step_ns = now
                     continue
                 timeout = min(

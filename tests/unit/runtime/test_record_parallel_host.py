@@ -26,7 +26,7 @@ def test_auto_workers_respects_cpu_memory_and_gpu_headroom(
 @pytest.mark.parametrize("arguments", [
     ["--episodes", "0"], ["--workers", "0"], ["--workers", "17"], ["--workers", "invalid"],
     ["--workers", "2", "--episodes", "2", "--domain-base", "232"],
-    ["--realtime-speed", "nan"], ["--max-failures", "0"],
+    ["--max-failures", "0"],
     ["--target-episodes", "0"], ["--episodes", "1", "--target-episodes", "50"],
     ["--source", "teleop", "--robot", "test_sim", "--backend", "mujoco", "--task", "stack"],
     [
@@ -257,7 +257,6 @@ def test_worker_preparation_receives_binding_identity(tmp_path, monkeypatch):
         backend_config=None,
         workers=2,
         domain_base=170,
-        realtime_speed=1.0,
     )
     docker = record_parallel.DockerWorkers(args, directory)
     docker.runtime = "runtime-id"

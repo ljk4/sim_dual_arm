@@ -72,22 +72,22 @@ def test_default_config_loads_frozen_typed_values():
     ]
     assert all(camera.width == 320 and camera.height == 240 for camera in config.cameras)
     assert config.reset.home_joint_positions.left == (
-        0.5,
-        -0.8,
-        -0.6,
-        -1.45,
-        0.45,
-        0.25,
-        -0.15,
+        0.088013,
+        -0.561975,
+        -0.246452,
+        -1.334527,
+        0.15308,
+        0.007286,
+        -0.156659,
     )
     assert config.reset.home_joint_positions.right == (
-        -0.5,
-        -0.8,
-        0.6,
-        -1.45,
-        -0.45,
-        0.25,
-        0.15,
+        0.271126,
+        -0.612881,
+        -0.344131,
+        -1.24314,
+        0.148576,
+        -0.215144,
+        -0.120503,
     )
 
     with pytest.raises(ValidationError):

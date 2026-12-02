@@ -103,6 +103,17 @@ def test_joint_ranges_and_initial_values_match_fixed_upstream(scene):
                 pytest.approx(position)
             )
 
+    # Verify structural left-right mirror symmetry using a mirror-symmetric test pose.
+    mirror_pose = {
+        "left": (0.5, -0.8, -0.6, -1.45, 0.45, 0.25, -0.15),
+        "right": (-0.5, -0.8, 0.6, -1.45, -0.45, 0.25, 0.15),
+    }
+    for side, positions in mirror_pose.items():
+        for address, value in zip(
+            scene.indices.robot.arm_joint_qpos[side], positions, strict=True
+        ):
+            scene.data.qpos[address] = value
+    mujoco.mj_forward(model, scene.data)
     for left_name, right_name in (
         ("Arm_L3_Link", "Arm_R3_Link"),
         ("Arm_L5_Link", "Arm_R5_Link"),

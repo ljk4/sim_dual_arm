@@ -36,7 +36,6 @@ def test_workers_receive_binding_recipes_independent_identity_and_overrides(tmp_
         170,
         tree.runtime_recipe,
         tree.backend_recipe,
-        1.5,
         selection,
     )
     document = json.loads(manifest.read_text())
@@ -61,7 +60,6 @@ def test_workers_receive_binding_recipes_independent_identity_and_overrides(tmp_
         assert worker["overrides"] == {
             "domain_id": worker["domain_id"],
             "namespace": worker["namespace"],
-            "realtime_speed": 1.5,
             "visualization_enabled": False,
             "render_quality_enabled": True,
             "task_mode": "teacher",
@@ -74,7 +72,6 @@ def test_workers_receive_binding_recipes_independent_identity_and_overrides(tmp_
             == "/shared/scenarios/synthetic_sim/mujoco/stack/configs/simulation_teacher.yaml"
         )
         assert worker["backend_ready"].endswith("backend-runs/backend/ready.json")
-        assert worker["overrides"]["realtime_speed"] == 1.5
         assert not (tree.repo / "output/pool" / worker["id"] / "backend.yaml").exists()
         assert runtime["robot_profile"] == str(
             (tree.scenario.root / "profiles/robot.json").resolve()
@@ -90,7 +87,6 @@ def test_direct_worker_manifest_keeps_explicit_recipe_identity(tmp_path):
         180,
         tree.runtime_recipe,
         tree.backend_recipe,
-        1.0,
         None,
     )
     document = json.loads(manifest.read_text())
@@ -111,7 +107,6 @@ def test_worker_plan_rejects_mixed_binding_identity(tmp_path):
         170,
         tree.runtime_recipe,
         tree.backend_recipe,
-        1.0,
         _selection(tree),
     )
     document = json.loads(manifest.read_text())
@@ -130,7 +125,6 @@ def test_worker_plan_rejects_tampered_recipe_identity(tmp_path):
         170,
         tree.runtime_recipe,
         tree.backend_recipe,
-        1.0,
         _selection(tree),
     )
     document = json.loads(manifest.read_text())
@@ -149,7 +143,6 @@ def test_worker_plan_rejects_tampered_teacher_capability(tmp_path):
         170,
         tree.runtime_recipe,
         tree.backend_recipe,
-        1.0,
         _selection(tree),
     )
     document = json.loads(manifest.read_text())
@@ -168,7 +161,6 @@ def test_worker_plan_rejects_duplicate_run_prefix_or_output_root(tmp_path):
         170,
         tree.runtime_recipe,
         tree.backend_recipe,
-        1.0,
         _selection(tree),
     )
     document = json.loads(manifest.read_text())
@@ -187,7 +179,6 @@ def test_record_worker_mode_passes_scenario_selection_to_pool(tmp_path, monkeypa
         170,
         tree.runtime_recipe,
         tree.backend_recipe,
-        1.0,
         _selection(tree),
     )
     captured: dict = {}
@@ -233,7 +224,6 @@ def test_parallel_pool_passes_worker_identity_and_isolation(tmp_path, monkeypatc
         170,
         tree.runtime_recipe,
         tree.backend_recipe,
-        1.0,
         _selection(tree),
     )
     document = json.loads(manifest.read_text())
@@ -366,7 +356,6 @@ def test_prepare_workers_policy_source_sets_inference_overrides(tmp_path):
         175,
         Path(selection["recipes"]["runtime_policy"]["path"]),
         Path(selection["recipes"]["simulation_policy"]["path"]),
-        1.0,
         selection,
         source="policy",
     )

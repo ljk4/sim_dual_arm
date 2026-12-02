@@ -90,7 +90,7 @@
 | 参数类别 | 目标文件 | 回填/修正值 |
 | :--- | :--- | :--- |
 | **URDF 轴向、肩宽与残差** | `shared/robots/marvin/urdf/Marvin_Stand_M6_2026.4.8.urdf` | `Arm_L3/L6`、`Arm_R3/R5` 轴 `0 0 1`；`Arm_L1_Joint` / `Arm_R1_Joint` `y = ±0.211 m`（`422 mm` 物理肩宽）；`Arm_L1` `x=0`；`Arm_*7` 精确 `π/2` |
-| **指端几何与 TCP** | `simulation/mujoco/src/robot_backend_sim/marvin/assembly.py` | `TCP_Y_OFFSET_M = -0.244`；指座 `size=[0.010, 0.0195, 0.0075]`（`20×39×15 mm`）；硅胶 `size=[0.010, 0.0115, 0.0025]`（`20×23×5 mm`） |
+| **指端几何与 TCP** | `simulation/mujoco/src/robot_backend_sim/marvin/assembly.py` | `TCP_Y_OFFSET_M = -0.244`；沿局部 `X` 轴开合；指座 `size=[0.0075, 0.0195, 0.010]`（`15×39×20 mm`）；硅胶 `size=[0.0025, 0.0115, 0.010]`（`5×23×20 mm`） |
 | **夹爪软垫零位** | `marvin_stack.yaml` / `marvin_handover.yaml` | `pad_inward_offset_m: 0.0058` |
 | **伺服动力学** | `marvin_stack.yaml` / `marvin_handover.yaml` | `arm_delay_steps: 17`, `max_joint_step_rad: 0.0175`, `gripper_delay_steps: 50`, `gripper_deadband_m: 0.0003` |
 | **延迟跟随容差** | `shared/robots/marvin/profiles/control/marvin_control.yaml` | `position_tolerances`: 臂 `0.060 rad` / 爪 `0.006 m`；`velocity_tolerances`: 臂 `0.080 rad/s` / 爪 `0.050 m/s` |
@@ -118,6 +118,6 @@
 
 - **留存标定数据包**：最终定案产物位于 `output/_system/debug/tianji_calibration/session_v2_final/`（含 `handeye_result.json`、`extracted_captures.json` 与 `overlay_v1_422mm_closed.png`）；早期基线与偏差排查复算结果分别留存于 `output/_system/debug/tianji_calibration/` 与 `output/_system/debug/tianji_board_alignment/`。
 - **现场后续待办**（开始真实任务数采前补齐）：
-  1. 复装左侧夹爪反向安装的固定手指；并按需在 `assembly.py` 中核对 90C 双指开合轴方向（当前仿真沿局部 `Z` 开合，真机在腕部相机画面中沿左右 `X` 开合）；
+  1. 复装左侧夹爪反向安装的固定手指（仿真侧已在 `assembly.py` 与 URDF 中对齐 90C 局部 `X` 开合轴并闭合连杆/指座间隙）；
   2. 下次真机上电时在 `tianji` 容器内补跑一次在线 `scripts/reconcile_fk.sh`，记录 `URDF_NOMINAL_SHOULDER_Y_M = 0.211`（`stand_shoulder_delta_y_mm = ±36.5 mm`）下的实时对账档案；
   3. 实物堆叠/交接任务道具到位后，使用 `probe_gripper_caliper.sh --mode block` 实测压缩夹持宽度并测定实物表面尺寸、位置与质量回填对应场景配置。

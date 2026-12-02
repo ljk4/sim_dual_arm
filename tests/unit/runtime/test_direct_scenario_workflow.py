@@ -53,7 +53,7 @@ def _simulation_recipe(scenario, shared: Path) -> Path:
     robot["schemas"] = str(shared / "common/interfaces/schemas")
     for name in ("scene", "control", "stream", "follower"):
         robot[name] = str(_touch(scenario.root / f"profiles/{name}.yaml", "{}"))
-    document["run"].update({"seed": 0, "realtime_speed": 1.0})
+    document["run"].update({"seed": 0})
     path = scenario.root / "configs/simulation_teacher.yaml"
     path.write_text(yaml.safe_dump(document, sort_keys=False))
     return path
@@ -105,7 +105,7 @@ def _teacher_task(scenario, *, duration_s: float = 30.0) -> None:
     backend.write_text(yaml.safe_dump(document, sort_keys=False))
 
 
-def test_simulation_scenario_expands_paths_seed_and_realtime_speed(tmp_path):
+def test_simulation_scenario_expands_paths_and_seed(tmp_path):
     repo, shared, scenario = _shared(tmp_path)
     recipe = _simulation_recipe(scenario, shared)
     resolved = resolve_scenario_backend(
@@ -113,7 +113,6 @@ def test_simulation_scenario_expands_paths_seed_and_realtime_speed(tmp_path):
         role="teacher",
         shared_root=shared,
         seed=7,
-        realtime_speed=0.4,
     )
     assert resolved.selection["robot"] == "synthetic_sim"
     assert resolved.selection["backend"] == "mujoco"
@@ -124,7 +123,6 @@ def test_simulation_scenario_expands_paths_seed_and_realtime_speed(tmp_path):
     )
     config = load_backend_document(resolved.document, resolved.source)
     assert config.seed == 7
-    assert config.realtime_speed == 0.4
     assert config.source == Path(resolved.source)
 
 

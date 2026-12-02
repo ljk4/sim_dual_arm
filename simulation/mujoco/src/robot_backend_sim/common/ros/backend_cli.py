@@ -111,9 +111,6 @@ def _parser() -> argparse.ArgumentParser:
         default=None,
         help="initial simulation seed (default: random)",
     )
-    parser.add_argument(
-        "--realtime-speed", type=float, help="simulation seconds per wall-clock second"
-    )
     parser.add_argument("--namespace", default=None, help="override robot.namespace")
     parser.add_argument(
         "--sync-state-from",
@@ -246,10 +243,6 @@ def _direct_document(parsed: argparse.Namespace, effective_seed: int) -> dict[st
         run["seed"] = parsed.seed
     elif isinstance(run, dict) and "seed" in run:
         run["seed"] = effective_seed
-    if parsed.realtime_speed is not None:
-        if not isinstance(run, dict) or "realtime_speed" not in run:
-            raise SystemExit("--realtime-speed requires an existing run.realtime_speed field")
-        run["realtime_speed"] = parsed.realtime_speed
     return document
 
 
@@ -274,7 +267,6 @@ def _prepare_run(parsed: argparse.Namespace):
                     role=parsed.role or "teleop",
                     shared_root=parsed.shared_root,
                     seed=effective_seed,
-                    realtime_speed=parsed.realtime_speed,
                 )
             else:
                 resolved = resolve_scenario_backend(
@@ -284,7 +276,6 @@ def _prepare_run(parsed: argparse.Namespace):
                     role=parsed.role or "teacher",
                     shared_root=parsed.shared_root,
                     seed=effective_seed,
-                    realtime_speed=parsed.realtime_speed,
                 )
             document, selection = resolved.document, resolved.selection
         else:
@@ -331,7 +322,7 @@ def _prepare_run(parsed: argparse.Namespace):
             f"Binding/Manifest: {selection['binding']['path']}\n"
             f"后端配方: {selection['recipe']['path']}\n"
             f"{sync_line}"
-            f"命名空间: {config.namespace} | 倍速: {config.realtime_speed}x | "
+            f"命名空间: {config.namespace} | "
             f"可视化: {'开启' if config.visualization_enabled else '关闭'}\n"
             f"运行日志: {run_dir / 'log'}\n"
             "================================",
@@ -342,7 +333,7 @@ def _prepare_run(parsed: argparse.Namespace):
             "=== 仿真后端启动 (direct) ===\n"
             f"配置文件: {parsed.config} | run_id: {run_id} | seed: {config.seed}\n"
             f"配置快照: {snapshot}\n"
-            f"命名空间: {config.namespace} | 倍速: {config.realtime_speed}x | "
+            f"命名空间: {config.namespace} | "
             f"可视化: {'开启' if config.visualization_enabled else '关闭'}\n"
             f"运行日志: {run_dir / 'log'}\n"
             "================================",
@@ -382,7 +373,6 @@ def _emit_backend_start(logger, config, run_id: str) -> None:
             "namespace": config.namespace,
             "backend_kind": "mujoco",
             "capture_hz": config.capture_hz,
-            "realtime_speed": config.realtime_speed,
             "velocity_feedforward": config.velocity_feedforward,
             "reliable_sensors": config.reliable_sensors,
             "profile": config.profile_path.name,

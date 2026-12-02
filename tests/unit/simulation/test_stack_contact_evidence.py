@@ -158,8 +158,8 @@ def _stack_xml(finger_offset: float) -> str:
   <body name="Arm_L_finger2" pos="0 0 5"/>
   <body name="Arm_R_gripper_base" pos=".2 0 .2">
     <site name="Arm_R_tcp" pos="0 0 0"/>
-    <site name="Arm_R_pad1_inner" pos="0 0 -0.045"/>
-    <site name="Arm_R_pad2_inner" pos="0 0 0.045"/>
+    <site name="Arm_R_pad1_inner" pos="0.045 0 0"/>
+    <site name="Arm_R_pad2_inner" pos="-0.045 0 0"/>
   </body>
   <body name="Arm_R_finger1" pos="{-finger_offset} 0 .09">
     <joint name="Arm_R_finger1_Joint" type="slide" axis="1 0 0"/>

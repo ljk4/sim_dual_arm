@@ -22,6 +22,6 @@ def test_marvin_backend_covers_real_task_capacity(role):
     plugin = HandoverTaskPlugin(task, task_mode=backend.task_mode)
     Worker._check_task_capacity(backend, plugin)
     stream = load_stream_config(backend.stream_path)
-    minimum_wall_s = task.success.max_task_sim_duration_s / backend.realtime_speed
+    minimum_wall_s = task.success.max_task_sim_duration_s
     assert stream.stream_wall_timeout_s >= minimum_wall_s
     assert task.success.max_task_wall_duration_s >= minimum_wall_s

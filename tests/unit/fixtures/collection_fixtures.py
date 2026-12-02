@@ -87,7 +87,7 @@ def _write_backend_recipe(root: Path) -> Path:
             "render_quality": {"enabled": True},
             "task_mode": "teacher",
         },
-        "run": {"realtime_speed": 1.0},
+        "run": {},
     }
     path = root / "configs/simulation_teacher.yaml"
     path.write_text(yaml.safe_dump(document, sort_keys=False), encoding="utf-8")

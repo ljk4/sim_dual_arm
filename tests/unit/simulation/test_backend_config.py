@@ -65,7 +65,6 @@ def test_valid_config_resolves_every_path_against_the_config_file(tmp_path):
     assert config.stream_path == (path.parent / "marvin_stream.yaml").resolve()
     assert config.follower_path == (path.parent / "marvin_follower.yaml").resolve()
     assert config.namespace == "/robot"
-    assert config.realtime_speed == 1.0
     assert config.capture_hz == 20.0
     assert config.owner_queue_capacity == 64
 
@@ -114,7 +113,7 @@ def test_duplicate_key_is_rejected(tmp_path):
 
 @pytest.mark.parametrize("field,value", [
     ("seed", True), ("capture_hz", float("nan")),
-    ("realtime_speed", 0.0), ("max_catchup_steps", 0),
+    ("max_catchup_steps", 0),
 ])
 def test_run_values_are_strict(tmp_path, field, value):
     document = document_with_paths()

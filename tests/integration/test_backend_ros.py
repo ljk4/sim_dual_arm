@@ -72,7 +72,6 @@ def _config_for(
     tmp_path: Path,
     namespace: str,
     *,
-    speed: float = 5.0,
     config_path: Path = CONFIG,
 ) -> Path:
     document = yaml.safe_load(config_path.read_text(encoding="utf-8"))
@@ -81,7 +80,6 @@ def _config_for(
         if field in robot:
             robot[field] = str((config_path.parent / robot[field]).resolve())
     robot["namespace"] = namespace
-    document["run"]["realtime_speed"] = speed
     path = tmp_path / f"backend-{uuid.uuid4().hex[:8]}.yaml"
     path.write_text(yaml.safe_dump(document), encoding="utf-8")
     return path
@@ -92,14 +90,13 @@ class Stack:
         self,
         tmp_path: Path,
         *,
-        speed: float = 5.0,
         config_path: Path = CONFIG,
     ) -> None:
         self.namespace = f"/stream_test_{uuid.uuid4().hex[:8]}"
         self.run_id = f"ros-{uuid.uuid4().hex[:8]}"
         self.run_root = tmp_path / "runs"
         self.config = _config_for(
-            tmp_path, self.namespace, speed=speed, config_path=config_path
+            tmp_path, self.namespace, config_path=config_path
         )
         self.log = (tmp_path / f"{self.namespace[1:]}.log").open("wb")
         child_env = os.environ.copy()
@@ -275,7 +272,7 @@ def _profile_context(profile, info: BackendInfo, *, episode: str, control_epoch:
 
 
 def test_node_sigterm_is_clean(tmp_path):
-    stack = Stack(tmp_path, speed=5.0)
+    stack = Stack(tmp_path)
     try:
         stack.wait_ready()
         assert "execution_feedback.gripper_set" in stack.info.capabilities
@@ -292,7 +289,7 @@ def test_node_sigterm_is_clean(tmp_path):
 
 
 def test_bridge_timeout_and_completion_keep_executor_live(tmp_path):
-    stack = Stack(tmp_path, speed=5.0)
+    stack = Stack(tmp_path)
     try:
         stack.wait_ready()
         group = stack.node.default_callback_group
@@ -359,7 +356,7 @@ def test_node_setup_failure_closes_worker_and_renderer(tmp_path, monkeypatch):
 
 
 def test_bridge_abort_resolves_pending_waiter(tmp_path):
-    stack = Stack(tmp_path, speed=1.0)
+    stack = Stack(tmp_path)
     try:
         stack.wait_ready()
         source = Future()

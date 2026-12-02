@@ -57,12 +57,11 @@ def prepare_workers(
     domain_base: int,
     runtime_config: Path,
     backend_config: Path,
-    speed: float,
     selection: dict[str, Any] | None = None,
     *,
     source: str = "teacher",
 ) -> Path:
-    validate_worker_bounds(workers, domain_base, speed)
+    validate_worker_bounds(workers, domain_base)
     project, directory = project.resolve(), directory.resolve()
     if not directory.is_relative_to(project_path("output", project)):
         raise CampaignError(
@@ -128,7 +127,6 @@ def prepare_workers(
         overrides=lambda domain_id, namespace: {
             "domain_id": domain_id,
             "namespace": namespace,
-            "realtime_speed": speed,
             "visualization_enabled": False,
             "render_quality_enabled": source == "teacher",
             "task_mode": "inference" if source == "policy" else "teacher",
@@ -138,7 +136,7 @@ def prepare_workers(
 
 
 def main() -> int:
-    parser, args = parse_worker_prep_args(__doc__ or "", default_speed=1.0, with_source=True)
+    parser, args = parse_worker_prep_args(__doc__ or "", with_source=True)
     code = check_ros_sdk(
         ROOT,
         robot=args.robot,
@@ -189,7 +187,6 @@ def main() -> int:
             args.domain_base,
             runtime_config,
             backend_config,
-            args.realtime_speed,
             selection,
             source=args.source,
         )

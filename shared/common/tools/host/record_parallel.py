@@ -6,7 +6,6 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import json
-import math
 import random
 import signal
 import subprocess
@@ -88,7 +87,6 @@ def parser() -> argparse.ArgumentParser:
         default=None,
         help="PolicyService gRPC address (only valid with --source policy)",
     )
-    result.add_argument("--realtime-speed", type=float, default=1.0)
     result.add_argument("--domain-base", type=int)
     return result
 
@@ -184,8 +182,6 @@ class DockerWorkers(BaseDockerWorkers):
                     str(self.args.workers),
                     "--domain-base",
                     str(self.args.domain_base),
-                    "--realtime-speed",
-                    str(self.args.realtime_speed),
                     "--source",
                     source,
                     *self._worker_selection_arguments(plan),
@@ -274,7 +270,7 @@ def _print_startup_info(
     print(
         f"来源: {args.source} | 用途: {args.purpose} | {target} | "
         f"并行 worker: {args.workers}（无可视化） | "
-        f"最大连败: {args.max_failures} | 实时倍速: {args.realtime_speed}",
+        f"最大连败: {args.max_failures}",
         flush=True,
     )
     if args.policy_endpoint is not None:
@@ -326,8 +322,6 @@ def main(argv: list[str] | None = None) -> int:
         args.workers = automatic_workers() if args.workers == "auto" else int(args.workers)
         if not 1 <= args.workers <= 16:
             raise ValueError("workers must be 1..16 or auto")
-        if not math.isfinite(args.realtime_speed) or not 0.1 < args.realtime_speed <= 100:
-            raise ValueError("realtime speed must be within (0.1, 100]")
         if args.domain_base is None:
             args.domain_base = random.randint(100, 200 - args.workers)
         if not 0 <= args.domain_base <= 232 - args.workers + 1:

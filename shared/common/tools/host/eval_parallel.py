@@ -6,7 +6,6 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import json
-import math
 import random
 import re
 import secrets
@@ -66,12 +65,6 @@ def parser() -> argparse.ArgumentParser:
     )
     result.add_argument(
         "--policy-endpoint", metavar="HOST:PORT", help="Policy Service gRPC address"
-    )
-    result.add_argument(
-        "--realtime-speed",
-        type=float,
-        default=None,
-        help="simulation realtime speed (default: the simulation policy recipe value)",
     )
     result.add_argument("--domain-base", type=int)
     result.add_argument("--batch-id", default=None)
@@ -146,11 +139,6 @@ class DockerWorkers(BaseDockerWorkers):
                     str(self.args.workers),
                     "--domain-base",
                     str(self.args.domain_base),
-                    *(
-                        ["--realtime-speed", str(self.args.realtime_speed)]
-                        if self.args.realtime_speed is not None
-                        else []
-                    ),
                     *self._worker_selection_arguments(plan),
                 ]
             ),
@@ -248,8 +236,7 @@ def _print_startup_info(args: argparse.Namespace, plan: dict, directory: Path) -
     print(
         f"局数: {args.episodes} | 起始 seed: {args.seed_start} | "
         f"并行 worker: {args.workers}（无可视化） | "
-        f"最大连败: {args.max_failures or '不限'} | "
-        f"实时倍速: {args.realtime_speed if args.realtime_speed is not None else '配方默认'}",
+        f"最大连败: {args.max_failures or '不限'}",
         flush=True,
     )
     print(f"批次目录: {directory.parent}", flush=True)
@@ -283,10 +270,6 @@ def main(argv: list[str] | None = None) -> int:
     args.workers = automatic_workers() if args.workers == "auto" else int(args.workers)
     if not 1 <= args.workers <= 16:
         cli.error("workers must be 1..16 or auto")
-    if args.realtime_speed is not None and (
-        not math.isfinite(args.realtime_speed) or not 0.1 < args.realtime_speed <= 100
-    ):
-        cli.error("realtime speed must be within (0.1, 100]")
     if args.domain_base is None:
         args.domain_base = random.randint(100, 200 - args.workers)
     if not 0 <= args.domain_base <= 232 - args.workers + 1:

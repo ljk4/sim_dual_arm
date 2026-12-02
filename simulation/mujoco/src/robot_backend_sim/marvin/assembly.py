@@ -56,7 +56,7 @@ PAD_CONTACT_FRICTION = (1.2, 0.02, 0.0002)
 SELF_EXCLUSION_PAIRS = ((5, 7),)
 _MUJOCO_STL_FACE_LIMIT = 200_000
 TCP_Y_OFFSET_M = -0.244
-PAD_INNER_Z_OPEN_M = 0.045
+PAD_INNER_X_OPEN_M = 0.045
 
 
 @dataclass(frozen=True, slots=True)
@@ -326,22 +326,39 @@ def _add_gripper_assembly(
             eq.solref = list(COUPLING_SOLREF)
             eq.solimp = list(COUPLING_SOLIMP)
 
+            # Slanted visual 4-bar linkage connecting housing (y=-0.115) into adapter
+            # (y=-0.172) without gaps across the full [0, 0.045] m closing + 17.4 mm axial travel.
+            link_x0 = sign * 0.026
+            link_y0 = -0.115
+            link_x1 = sign * (0.0525 - inward)
+            link_y1 = -0.172
+            link_dx = link_x1 - link_x0
+            link_dy = link_y1 - link_y0
+            link_len = math.hypot(link_dx, link_dy)
+            link_theta = math.atan2(link_dx, -link_dy)
             vis_link = finger_body.add_geom(
                 name=f"Arm_{prefix}_linkage{idx}_vis",
                 type=mujoco.mjtGeom.mjGEOM_BOX,
-                pos=[0.0, -0.155, sign * 0.032],
-                size=[0.010, 0.022, 0.006],
+                pos=[0.5 * (link_x0 + link_x1), 0.5 * (link_y0 + link_y1), 0.0],
+                quat=[math.cos(link_theta / 2.0), 0.0, 0.0, math.sin(link_theta / 2.0)],
+                size=[0.006, 0.5 * link_len, 0.010],
                 rgba=black,
             )
             vis_link.contype = 0
             vis_link.conaffinity = 0
 
-            adapter_rgba = [0.18, 0.35, 0.78, 1.0] if idx == 1 else [0.90, 0.90, 0.90, 1.0]
+            # Match real hardware 3D-printed adapter colors:
+            # left wrist image (+X_cam = -X): left (+X, idx 1) white, right (-X, idx 2) blue;
+            # right wrist image (+X_cam = +X): left (-X, idx 2) white, right (+X, idx 1) black.
+            if prefix == "L":
+                adapter_rgba = [0.90, 0.90, 0.90, 1.0] if idx == 1 else [0.18, 0.35, 0.78, 1.0]
+            else:
+                adapter_rgba = black if idx == 1 else [0.90, 0.90, 0.90, 1.0]
             finger_body.add_geom(
                 name=f"Arm_{prefix}_adapter{idx}",
                 type=mujoco.mjtGeom.mjGEOM_BOX,
-                pos=[0.0, -0.185, sign * (0.0525 - inward)],
-                size=[0.011, 0.013, 0.006],
+                pos=[sign * (0.0525 - inward), -0.185, 0.0],
+                size=[0.006, 0.020, 0.011],
                 rgba=adapter_rgba,
                 contype=1,
                 conaffinity=1,
@@ -349,8 +366,8 @@ def _add_gripper_assembly(
             finger_body.add_geom(
                 name=f"Arm_{prefix}_tactile_shell{idx}",
                 type=mujoco.mjtGeom.mjGEOM_BOX,
-                pos=[0.0, -0.2245, sign * (0.0575 - inward)],
-                size=[0.010, 0.0195, 0.0075],
+                pos=[sign * (0.0575 - inward), -0.2245, 0.0],
+                size=[0.0075, 0.0195, 0.010],
                 rgba=dark_grey,
                 contype=1,
                 conaffinity=1,
@@ -358,8 +375,8 @@ def _add_gripper_assembly(
             pad_geom = finger_body.add_geom(
                 name=f"Arm_{prefix}_finger{idx}_pad",
                 type=mujoco.mjtGeom.mjGEOM_BOX,
-                pos=[0.0, -0.2325, sign * (0.0475 - inward)],
-                size=[0.010, 0.0115, 0.0025],
+                pos=[sign * (0.0475 - inward), -0.2325, 0.0],
+                size=[0.0025, 0.0115, 0.010],
                 rgba=gel_black,
                 contype=1,
                 conaffinity=1,
@@ -456,18 +473,21 @@ def _add_actuators(
 
 def _add_sites(spec: mujoco.MjSpec, config: MarvinRobotConfig) -> None:
     inward = float(config.pad_inward_offset_m)
+    invisible = [0.0, 0.0, 0.0, 0.0]
     for _, prefix in SIDES:
         spec.body(f"Arm_{prefix}_gripper_base").add_site(
             name=f"Arm_{prefix}_tcp",
             pos=[0.0, TCP_Y_OFFSET_M, 0.0],
             size=[0.006, 0.0, 0.0],
+            rgba=invisible,
         )
         for idx in (1, 2):
             sign = 1.0 if idx == 1 else -1.0
             spec.body(f"Arm_{prefix}_finger{idx}").add_site(
                 name=f"Arm_{prefix}_pad{idx}_inner",
-                pos=[0.0, -0.2325, sign * (PAD_INNER_Z_OPEN_M - inward)],
+                pos=[sign * (PAD_INNER_X_OPEN_M - inward), -0.2325, 0.0],
                 size=[0.004, 0.0, 0.0],
+                rgba=invisible,
             )
 
 
@@ -736,7 +756,7 @@ def pad_aperture_m(
     first = data.site_xpos[pads["finger1"]]
     second = data.site_xpos[pads["finger2"]]
     hand = robot.hand_body_ids[side]
-    axis = data.xmat[hand].reshape(3, 3)[:, 2]
+    axis = data.xmat[hand].reshape(3, 3)[:, 0]
     delta = (first[0] - second[0], first[1] - second[1], first[2] - second[2])
     inward = float(getattr(robot, "pad_inward_offset_m", 0.0))
     projected = sum(component * direction for component, direction in zip(delta, axis, strict=True))
@@ -754,10 +774,11 @@ def gripper_opening(
     first = data.site_xpos[pads["finger1"]]
     second = data.site_xpos[pads["finger2"]]
     hand = robot.hand_body_ids[side]
-    axis = data.xmat[hand].reshape(3, 3)[:, 2]
+    axis = data.xmat[hand].reshape(3, 3)[:, 0]
     delta = (first[0] - second[0], first[1] - second[1], first[2] - second[2])
     inward = float(getattr(robot, "pad_inward_offset_m", 0.0))
     projected = sum(component * direction for component, direction in zip(delta, axis, strict=True))
+    max_opening = 2.0 * float(getattr(robot, "finger_travel", FINGER_TRAVEL))
     if inward <= 0.0:
-        return abs(projected)
-    return max(0.0, projected + 2.0 * inward)
+        return min(max_opening, abs(projected))
+    return min(max_opening, max(0.0, projected + 2.0 * inward))

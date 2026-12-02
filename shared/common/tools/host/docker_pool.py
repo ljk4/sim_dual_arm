@@ -407,8 +407,6 @@ class BaseDockerWorkers:
         name = f"sim-dual-arm-{self.batch_name}-{worker['id']}"
         self.created.append(name)
         backend_service = self._backend_service()
-        overrides = worker.get("overrides") or {}
-        speed = overrides.get("realtime_speed", getattr(self.args, "realtime_speed", None))
         command = [
             *self.compose(backend_service),
             "run",
@@ -435,7 +433,6 @@ class BaseDockerWorkers:
             worker["backend_config"],
             "--namespace",
             worker["namespace"],
-            *(["--realtime-speed", str(speed)] if speed is not None else []),
             "--no-visualization",
             "--output-dir",
             worker["run_root"],

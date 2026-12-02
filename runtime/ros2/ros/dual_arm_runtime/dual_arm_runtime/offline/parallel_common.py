@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -79,13 +78,9 @@ def validate_backend_references(
     return resolved
 
 
-def validate_worker_bounds(
-    workers: int, domain_base: int, speed: float | None
-) -> None:
+def validate_worker_bounds(workers: int, domain_base: int) -> None:
     if not 1 <= workers <= 16 or not 0 <= domain_base <= 232 - workers + 1:
         raise CampaignError("workers must be 1..16 and ROS domain IDs must stay in 0..232")
-    if speed is not None and (not math.isfinite(speed) or not 0.1 < speed <= 100):
-        raise CampaignError("realtime speed must be finite and within (0.1, 100]")
 
 
 def recipe_records(
@@ -196,14 +191,12 @@ def write_worker_manifest(
 def parse_worker_prep_args(
     description: str,
     *,
-    default_speed: float | None,
     with_source: bool = False,
 ) -> tuple[argparse.ArgumentParser, argparse.Namespace]:
     parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--directory", type=Path, required=True)
     parser.add_argument("--workers", type=int, required=True)
     parser.add_argument("--domain-base", type=int, required=True)
-    parser.add_argument("--realtime-speed", type=float, default=default_speed)
     if with_source:
         parser.add_argument("--source", choices=("teacher", "policy"), default="teacher")
     parser.add_argument("--robot")

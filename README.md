@@ -21,7 +21,7 @@ Stack 与 Handover 均按各自配方的固定物块位姿复位。采集和评�
 - **`shared/robots/<robot-id>/`**：机器人本体公共资产（URDF、STL 网格、跨后端共享档案与机器人级 ROS 扩展，如 `shared/robots/marvin/`）。
 - **`shared/scenarios/<robot-id>/<backend-id>/<task-id>/`**：三层方案绑定层，用 `binding.yaml` 选择档案、配方与扩展接口（如 `shared/scenarios/marvin/mujoco/stack/`、`shared/scenarios/marvin/mujoco/handover/`）；[`_template`](shared/scenarios/_template/README.md) 说明新增方案的方法。
 
-使用 `--robot <robot-id> --backend <backend-id> --task <task-id>` 时，对应方案的 `binding.yaml` 在内存中选择并展开配方。条数、并发数和仿真倍速等运行参数使用专用选项，其余参数在对应配方中修改。直接配置模式使用各命令帮助列出的配置路径参数。
+使用 `--robot <robot-id> --backend <backend-id> --task <task-id>` 时，对应方案的 `binding.yaml` 在内存中选择并展开配方。条数、并发数等运行参数使用专用选项，其余参数在对应配方中修改。直接配置模式使用各命令帮助列出的配置路径参数。
 
 ```text
 mujoco (or hardware) backend ──ROS 2──▶ runtime ──gRPC──▶ lerobot policy service
@@ -130,10 +130,10 @@ scripts/build_sdk.sh
 scripts/backend.sh --robot marvin --backend mujoco --task stack --role teacher
 ```
 
-降低仿真速度时使用 `--realtime-speed`。其他仿真参数在方案的 Teacher 后端配方中修改。
+如需固定种子与运行标识，可显式传入 `--seed` 和 `--run-id`，其他仿真参数在方案的 Teacher 后端配方中修改：
 
 ```bash
-scripts/backend.sh --robot marvin --backend mujoco --task stack --role teacher --seed 0 --run-id teacher-backend --realtime-speed 0.4
+scripts/backend.sh --robot marvin --backend mujoco --task stack --role teacher --seed 0 --run-id teacher-backend
 ```
 
 ### 2.3 试采时开启实时 MuJoCo 可视化（可选）

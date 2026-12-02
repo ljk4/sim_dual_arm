@@ -482,7 +482,7 @@
     name="Arm_R_finger1">
     <inertial>
       <origin
-        xyz="0 -0.195 0.035"
+        xyz="0.035 -0.195 0"
         rpy="0 0 0" />
       <mass
         value="0.065" />
@@ -506,7 +506,7 @@
     <child
       link="Arm_R_finger1" />
     <axis
-      xyz="0 0 -1" />
+      xyz="-1 0 0" />
     <limit
       lower="0"
       upper="0.045"
@@ -517,7 +517,7 @@
     name="Arm_R_finger2">
     <inertial>
       <origin
-        xyz="0 -0.195 -0.035"
+        xyz="-0.035 -0.195 0"
         rpy="0 0 0" />
       <mass
         value="0.065" />
@@ -541,7 +541,7 @@
     <child
       link="Arm_R_finger2" />
     <axis
-      xyz="0 0 1" />
+      xyz="1 0 0" />
     <limit
       lower="0"
       upper="0.045"
@@ -987,7 +987,7 @@
     name="Arm_L_finger1">
     <inertial>
       <origin
-        xyz="0 -0.195 0.035"
+        xyz="0.035 -0.195 0"
         rpy="0 0 0" />
       <mass
         value="0.065" />
@@ -1011,7 +1011,7 @@
     <child
       link="Arm_L_finger1" />
     <axis
-      xyz="0 0 -1" />
+      xyz="-1 0 0" />
     <limit
       lower="0"
       upper="0.045"
@@ -1022,7 +1022,7 @@
     name="Arm_L_finger2">
     <inertial>
       <origin
-        xyz="0 -0.195 -0.035"
+        xyz="-0.035 -0.195 0"
         rpy="0 0 0" />
       <mass
         value="0.065" />
@@ -1046,7 +1046,7 @@
     <child
       link="Arm_L_finger2" />
     <axis
-      xyz="0 0 1" />
+      xyz="1 0 0" />
     <limit
       lower="0"
       upper="0.045"

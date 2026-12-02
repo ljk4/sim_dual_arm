@@ -236,7 +236,7 @@ def test_follower_reference_really_serializes_and_roundtrips():
 
 class FollowerStack(Stack):
     def __init__(self, tmp_path: Path) -> None:
-        super().__init__(tmp_path, speed=1.0, config_path=FOLLOWER_CONFIG)
+        super().__init__(tmp_path, config_path=FOLLOWER_CONFIG)
         self.follower_references: list[FollowerReferenceMessage] = []
         self.node.create_subscription(
             FollowerReferenceMessage,

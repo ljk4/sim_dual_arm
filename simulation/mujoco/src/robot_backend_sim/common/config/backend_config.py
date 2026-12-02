@@ -76,7 +76,6 @@ class RobotSection(StrictMappingModel):
 class RunSection(StrictMappingModel):
     seed: Annotated[NonNegativeInt, Field(le=_INT64_MAX)]
     capture_hz: Annotated[PositiveFloat, Field(gt=1.0, le=200.0)]
-    realtime_speed: Annotated[PositiveFloat, Field(gt=0.1, le=100.0)]
     max_catchup_steps: Annotated[PositiveInt, Field(le=64)]
 
 
@@ -143,7 +142,6 @@ class BackendConfig(StrictMappingModel):
     visualization_enabled = property(lambda self: self.robot.visualization_enabled)
     seed = property(lambda self: self.run.seed)
     capture_hz = property(lambda self: self.run.capture_hz)
-    realtime_speed = property(lambda self: self.run.realtime_speed)
     max_catchup_steps = property(lambda self: self.run.max_catchup_steps)
     owner_queue_capacity = property(lambda self: self.queues.owner)
     planner_queue_capacity = property(lambda self: self.queues.planner)

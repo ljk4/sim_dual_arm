@@ -63,7 +63,6 @@ def test_policy_backend_references_the_single_follower_source():
     chunked = load_backend_config(BACKEND_CHUNKED)
     assert chunked.follower_path == INFERENCE_FOLLOWER.resolve()
     assert chunked.task_mode == "inference"
-    assert chunked.realtime_speed == 0.5
     assert chunked.chunk_history_capacity == 256
 
 
@@ -103,8 +102,7 @@ def test_chunked_runtime_keeps_the_60x16_interface_and_covers_the_task(tmp_path)
     assert policy.async_inference is True
     assert policy.max_chunks * window_ns >= policy.task_sim_budget_ns
     assert policy.total_sim_deadline_ns == policy.task_sim_budget_ns == 90_000_000_000
-    simulation_speed = load_backend_config(BACKEND_CHUNKED).realtime_speed
-    required_wall_s = policy.task_sim_budget_ns / 1e9 / simulation_speed
+    required_wall_s = policy.task_sim_budget_ns / 1e9
     assert policy.total_wall_deadline_s >= (
         required_wall_s + runtime.recipe.control.terminal_timeout_s
     )

@@ -21,8 +21,6 @@ robot:
 run:
   seed: 0
   capture_hz: 20.0
-  # Half speed leaves 100 ms wall time per 50 ms capture for RGB/RPC/ACK.
-  realtime_speed: 0.5
   max_catchup_steps: 8
 
 queues:

@@ -55,7 +55,7 @@ policy:
   # 256 windows x 20 points x 50 ms cover 256 s, above the 180 s task budget.
   max_chunks: 256
   total_sim_deadline_ns: 180000000000
-  # 180 s of task simulation at half real-time, plus settle, RPC and bounded stop.
+  # 180 s of task simulation at real-time, plus settle, RPC and bounded stop headroom.
   total_wall_deadline_s: 420.0
   connect_timeout_s: 2.0
   open_deadline_s: 2.0
