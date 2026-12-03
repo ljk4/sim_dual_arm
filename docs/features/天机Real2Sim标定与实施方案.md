@@ -5,7 +5,7 @@
 > **状态区分**
 > - **当前已就位基础**：[`shared/robots/marvin/`](../../shared/robots/marvin/README.md) 7 轴双臂本体资产；[`simulation/mujoco/`](../../simulation/mujoco/README.md) 纯物理装配与结构化 `TaskObservation` 评价器；[`hardware/tianji/`](../../hardware/tianji/README.md)（APEX 双臂 TCP 9100 / UDP 9101 在线跟踪与 `forward_kinematics`、大寰 90C 夹爪 Modbus RTU 驱动、RealSense 与 4 路视触觉采集，见 [`devices.yaml`](../../hardware/tianji/configs/devices.yaml)）；[`runtime/ros2/`](../../runtime/ros2/README.md) 统一 `TargetSource` 流式护栏与 `RobotProfile.interface_digest`。
 > - **前置待确认项**：见第 2 节“待向实验室硬件同事确认清单”；确认末端 CAD 模型、指垫实测尺寸及手柄/拖动程序细节后启动阶段一代码改造。
-> - **阶段一实施目标**：完成 `marvin` 原地 Real2Sim 标定重构、5 项 RL 预留接口就位（见 [强化学习架构与 Real2Sim 协同设计](强化学习架构与Real2Sim协同设计.md)）、[`hardware/tianji/`](../../hardware/tianji/README.md) ROS 2 后端与跨仿真/真机单手柄微分 IK 遥操打通，并以 `stack` 与 `handover` 双基准任务通过四项定量门禁收口。
+> - **阶段一实施目标**：完成 `marvin` 原地 Real2Sim 标定重构、5 项 RL 预留接口就位（见 [$\pi_{0.5}$、RL 与 Sim2Real 实施总计划](../todo/pi05-RL与Sim2Real实施总计划.md)）、[`hardware/tianji/`](../../hardware/tianji/README.md) ROS 2 后端与跨仿真/真机单手柄微分 IK 遥操打通，并以 `stack` 与 `handover` 双基准任务通过四项定量门禁收口。
 
 ---
 
@@ -145,4 +145,4 @@ flowchart LR
 
 ---
 
-目录导航：[功能说明索引](README.md) · [强化学习架构与 Real2Sim 协同设计](强化学习架构与Real2Sim协同设计.md) · [架构扩展与演进指南](架构扩展与演进指南.md) · [跨端架构分工与解耦审查](跨端架构分工与解耦审查.md) · [文档总索引](../README.md) · [根 README](../../README.md)
+目录导航：[功能说明索引](README.md) · [$\pi_{0.5}$、RL 与 Sim2Real 实施总计划](../todo/pi05-RL与Sim2Real实施总计划.md) · [架构扩展与演进指南](架构扩展与演进指南.md) · [跨端架构分工与解耦审查](跨端架构分工与解耦审查.md) · [文档总索引](../README.md) · [根 README](../../README.md)
