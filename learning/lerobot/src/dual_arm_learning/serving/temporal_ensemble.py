@@ -6,6 +6,7 @@ import math
 from dataclasses import dataclass
 
 import numpy as np
+from robot_contracts.capture_clock import NANOSECONDS_PER_SECOND, sample_duration_ns
 
 CHUNK_SIZE = 60
 PERIOD_NS = 50_000_000
@@ -55,6 +56,11 @@ class TemporalEnsemble:
         self._chunk_size = int(chunk_size)
         self._action_dim = None if action_dim is None else int(action_dim)
         self._period_ns = int(period_ns)
+        self._whole_hz = round(NANOSECONDS_PER_SECOND / self._period_ns)
+        self._fractional_period = (
+            self._whole_hz > 0
+            and sample_duration_ns(self._period_ns, self._whole_hz) != self._whole_hz * self._period_ns
+        )
         self._max_history_age_ns = self._chunk_size * self._period_ns
         self._max_history = self._chunk_size
         self._entries: list[_Entry] = []
@@ -93,11 +99,9 @@ class TemporalEnsemble:
 
         for entry in self._entries:
             age_ns = time_ns - entry.observation_time_ns
-            if age_ns <= 0 or age_ns % self._period_ns:
-                raise ValueError("temporal ensemble history is not on the advancing 50 ms grid")
-            if age_ns >= self._max_history_age_ns:
+            offset = self._frame_offset(age_ns)
+            if offset >= self._chunk_size:
                 continue
-            offset = age_ns // self._period_ns
             weight = math.exp(self._coefficient * offset)
             overlap = self._chunk_size - offset
             total[:overlap] += weight * entry.actions[offset:]
@@ -145,10 +149,18 @@ class TemporalEnsemble:
         previous = self._entries[-1].observation_time_ns
         if time_ns <= previous:
             raise ValueError(f"observation time {time_ns} does not advance past {previous}")
-        if (time_ns - previous) % self._period_ns:
-            raise ValueError(
-                "observation time is not on the same 50 ms grid as the session history"
-            )
+        self._frame_offset(time_ns - previous)
+
+    def _frame_offset(self, elapsed_ns: int) -> int:
+        if self._fractional_period:
+            # Control-grid sampling can round an exact camera deadline up by one tick.
+            offset = round(elapsed_ns * self._whole_hz / NANOSECONDS_PER_SECOND)
+            exact_ns = sample_duration_ns(self._period_ns, offset)
+            if offset > 0 and abs(elapsed_ns - exact_ns) < self._period_ns / 3:
+                return offset
+        elif elapsed_ns > 0 and elapsed_ns % self._period_ns == 0:
+            return elapsed_ns // self._period_ns
+        raise ValueError("observation time is not on the same action grid as the session history")
 
     @staticmethod
     def _time(value: object) -> int:

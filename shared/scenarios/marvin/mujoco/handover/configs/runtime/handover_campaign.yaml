@@ -62,47 +62,47 @@ quality:
       object: block
       phases: *all_handover_phases
       mode: required
-      min_pixels: 128
+      min_pixels: 512
     - camera: cam_left_wrist
       object: block
       phases: [left_grasp, left_lift, handover_approach, dual_hold, left_release, left_retreat]
       mode: required
-      min_pixels: 256
+      min_pixels: 1024
     - camera: cam_left_wrist
       object: block
       phases: [left_approach, right_transport, right_place, right_release, stable]
       mode: record_only
-      min_pixels: 16
+      min_pixels: 64
     # Airborne handover: both wrist views hold the block once the right wrist
     # has reached the grasp region.
     - camera: cam_right_wrist
       object: block
       phases: [dual_hold, left_release, left_retreat, right_transport, right_place, right_release, stable]
       mode: required
-      min_pixels: 256
+      min_pixels: 1024
     - camera: cam_right_wrist
       object: block
       phases: [handover_approach]
       mode: record_only
-      min_pixels: 64
+      min_pixels: 256
     # Right transport and place: the box opening stays visible.
     - camera: cam_high
       object: box
       phases: [right_transport, right_place, right_release, stable]
       mode: required
-      min_pixels: 128
+      min_pixels: 512
     - camera: cam_right_wrist
       object: box
       phases: [right_place, right_release, stable]
       mode: record_only
-      min_pixels: 256
+      min_pixels: 1024
     # The table is context, not a per-phase requirement for the left wrist.
     - camera: cam_high
       object: table
       phases: *all_handover_phases
       mode: record_only
-      min_pixels: 4096
+      min_pixels: 16384
 
 export:
-  # 57.8 s of exact captures at 20 Hz (1155 states); bounded with margin.
-  max_labels: 1400
+  # 57.8 s at 30 Hz, with margin for the startup and terminal captures.
+  max_labels: 2100

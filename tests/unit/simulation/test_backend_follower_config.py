@@ -57,9 +57,9 @@ def test_follower_config_resolves_relative_follower_file_and_queue():
     config = load_backend_config(FOLLOWER)
     assert config.follower_path == FOLLOWER_PARAMS.resolve()
     assert config.follower_reference_queue_capacity == 64
-    assert load_follower_config(config.follower_path).target_count == 10
+    assert load_follower_config(config.follower_path).target_count == 15
     inference = MARVIN_SHARED_PROFILES / "control/marvin_follower_inference.yaml"
-    assert load_follower_config(inference).target_count == 20
+    assert load_follower_config(inference).target_count == 30
     expected_scene = SCENARIO / "configs/simulation/scene/marvin_stack.yaml"
     assert config.scene_path == expected_scene.resolve()
     assert load_backend_config(BASE).follower_path == FOLLOWER_PARAMS.resolve()

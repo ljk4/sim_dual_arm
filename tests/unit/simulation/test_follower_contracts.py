@@ -275,7 +275,7 @@ DEFAULT_DOCUMENT = yaml.safe_load(CONFIG_PATH.read_text(encoding="utf-8"))
 
 def test_follower_config_values_and_round_trip(tmp_path):
     config = load_follower_config(CONFIG_PATH)
-    assert config.target_count == 10
+    assert config.target_count == 15
     assert config.max_target_deviations == ((0.05,) * 7 + (0.01,)) * 2
     assert config.max_terminal_tail_duration_s == pytest.approx(3.0)
     assert config.max_terminal_tail_duration_ns == 3_000_000_000

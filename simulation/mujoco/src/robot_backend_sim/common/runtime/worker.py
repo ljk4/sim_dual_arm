@@ -180,6 +180,8 @@ class Worker:
             health_timeout_s=self.config.renderer_health_timeout_s,
             renderer_factory=self._renderer_factory,
             segmentation_geoms=segmentation_geoms,
+            background=scene.render_background,
+            copy_model=scene.background_seed is not None,
         )
         self._renderer = renderer
         renderer.start()

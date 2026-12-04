@@ -16,6 +16,7 @@ reset:
 
 observation:
   reliable: true
+  capture_period_ns: 33333333
   wall_arrival_timeout_s: 1.5
   capacity: 32
 

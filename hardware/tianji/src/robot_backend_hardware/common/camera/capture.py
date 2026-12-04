@@ -11,7 +11,7 @@ import subprocess
 from typing import Literal, Optional
 
 import numpy as np
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from robot_backend_hardware.common.camera.remap import PinholeRemapConfig, PinholeRemapper
 from robot_backend_hardware.common.config import DeviceSettings
@@ -48,7 +48,22 @@ class CameraConfig(DeviceSettings):
     intrinsics: Optional[dict] = None
     auto_exposure: Optional[bool] = None
     exposure_time_absolute: Optional[int] = None
+    exposure: int | None = Field(default=None, gt=0)
+    auto_white_balance: bool | None = None
+    white_balance: int | None = Field(default=None, gt=0)
     remap: Optional[PinholeRemapConfig] = None
+
+    @model_validator(mode="after")
+    def _validate_realsense_controls(self) -> "CameraConfig":
+        if self.backend != "realsense" and any(
+            value is not None for value in (self.exposure, self.auto_white_balance, self.white_balance)
+        ):
+            raise ValueError("exposure and white-balance controls require the RealSense backend")
+        if self.exposure is not None and self.auto_exposure:
+            raise ValueError("manual exposure requires auto_exposure to be disabled")
+        if self.white_balance is not None and self.auto_white_balance:
+            raise ValueError("manual white balance requires auto_white_balance to be disabled")
+        return self
 
 
 class RealSenseStream:
@@ -64,7 +79,6 @@ class RealSenseStream:
         self._running = False
         self._thread: Optional[threading.Thread] = None
         self._frame_count = 0
-        self._remapper: Optional[PinholeRemapper] = _build_configured_remapper(config)
         self._intrinsics: dict = {}
         self._remapper: Optional[PinholeRemapper] = None
 
@@ -83,6 +97,7 @@ class RealSenseStream:
             log.error("pyrealsense2 not installed")
             return False
 
+        started = False
         try:
             self._pipeline = rs.pipeline()
             cfg = rs.config()
@@ -104,6 +119,8 @@ class RealSenseStream:
                 )
 
             profile = self._pipeline.start(cfg)
+            started = True
+            self._apply_color_controls(rs, profile)
             intr = profile.get_stream(rs.stream.color).as_video_stream_profile().get_intrinsics()
             self._intrinsics = {
                 "backend": "realsense",
@@ -146,6 +163,8 @@ class RealSenseStream:
                 self._config.serial_number,
                 e,
             )
+            if started:
+                self.stop()
             self._pipeline = None
             return False
 
@@ -155,6 +174,37 @@ class RealSenseStream:
         )
         self._thread.start()
         return True
+
+    @staticmethod
+    def _color_stream_sensor(rs, profile):
+        for sensor in profile.get_device().query_sensors():
+            if any(mode.stream_type() == rs.stream.color for mode in sensor.get_stream_profiles()):
+                return sensor
+        raise RuntimeError("no RealSense sensor supplies the configured color stream")
+
+    def _apply_color_controls(self, rs, profile) -> None:
+        config = self._config
+        controls = (
+            ("enable_auto_exposure", False if config.exposure is not None else config.auto_exposure),
+            ("exposure", config.exposure),
+            ("enable_auto_white_balance", False if config.white_balance is not None else config.auto_white_balance),
+            ("white_balance", config.white_balance),
+        )
+        requested = {name: float(value) for name, value in controls if value is not None}
+        if not requested:
+            return
+        sensor = self._color_stream_sensor(rs, profile)
+        options = {name: getattr(rs.option, name) for name in requested}
+        for name, option in options.items():
+            if not sensor.supports(option):
+                raise RuntimeError(f"unsupported RealSense color control {name}")
+        for name, value in requested.items():
+            sensor.set_option(options[name], value)
+        for name, value in requested.items():
+            actual = sensor.get_option(options[name])
+            if actual != value:
+                raise RuntimeError(f"RealSense {name} readback {actual:g} != requested {value:g}")
+        log.info("RealSense '%s' color controls: %s", self.name, requested)
 
     def stop(self):
         self._running = False

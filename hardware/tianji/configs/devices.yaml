@@ -37,8 +37,8 @@ cameras:
   enable_depth: false
   remap:
     enabled: true
-    target_width: 320
-    target_height: 240
+    target_width: 640
+    target_height: 480
     target_fovy_deg: 42.0
 - name: cam_left_wrist
   backend: realsense
@@ -49,8 +49,8 @@ cameras:
   enable_depth: false
   remap:
     enabled: true
-    target_width: 320
-    target_height: 240
+    target_width: 640
+    target_height: 480
     target_fovy_deg: 60.0
 - name: cam_right_wrist
   backend: realsense
@@ -61,8 +61,8 @@ cameras:
   enable_depth: false
   remap:
     enabled: true
-    target_width: 320
-    target_height: 240
+    target_width: 640
+    target_height: 480
     target_fovy_deg: 60.0
 - name: tactile_right_right
   backend: ffmpeg_v4l2

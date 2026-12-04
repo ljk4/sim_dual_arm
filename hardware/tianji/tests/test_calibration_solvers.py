@@ -371,9 +371,9 @@ def test_eye_in_hand_first_solves_board_table_cam_high_and_touch_check() -> None
     assert np.allclose(np.asarray(res["cam_high"]["T_base_cam_cv"]), T_base_cam_high_gt, atol=2e-3)
     assert res["validation"]["passed"] is True
     for side_cam in ("cam_left_wrist", "cam_right_wrist"):
-        assert res[side_cam]["reproj_320x240_in_sample"]["max_px"] < 0.1
-        assert res[side_cam]["reproj_320x240_holdout_interleaved"]["max_px"] < 0.1
-        assert res[side_cam]["reproj_320x240_holdout_contiguous"]["max_px"] < 0.1
+        assert res[side_cam]["reproj_640x480_in_sample"]["max_px"] < 0.1
+        assert res[side_cam]["reproj_640x480_holdout_interleaved"]["max_px"] < 0.1
+        assert res[side_cam]["reproj_640x480_holdout_contiguous"]["max_px"] < 0.1
 
 
 def test_joint_common_board_flags_large_dual_arm_conflict() -> None:

@@ -15,6 +15,10 @@ for source in (SIM_SRC, CONTRACTS):
 
 pytest.importorskip("mujoco")
 import mujoco  # noqa: E402
+from robot_backend_sim.marvin.scene_base import (  # noqa: E402
+    DomainGeometryConfig,
+    DomainRandomizationConfig,
+)
 from robot_backend_sim.marvin.stack.config import load_task_config  # noqa: E402
 from robot_backend_sim.marvin.stack.evaluator import (  # noqa: E402
     StackTaskRuntime,
@@ -34,12 +38,25 @@ def scene_fixture():
     scene = build_marvin_stack_scene(scene_config)
     scene.reset(0)
     task_config = load_task_config(recipes / "marvin_stack_task.yaml")
-    binding = make_task_binding(
-        scene.model,
-        task_config,
-        table_top_z_m=scene.config.robot.base_position[2] + scene.config.table.top_z,
-    )
+    binding = make_task_binding(scene.model, scene.indices.robot)
     return scene, task_config, binding
+
+
+def test_task_observation_uses_the_randomized_table_height(scene_fixture):
+    nominal_scene, task_config, _ = scene_fixture
+    nominal_z = nominal_scene.config.robot.base_position[2] + nominal_scene.config.task.table.top_z
+    scene = build_marvin_stack_scene(nominal_scene.config.model_copy(update={
+        "domain_randomization": DomainRandomizationConfig(
+            enabled=True, geometry=DomainGeometryConfig(table_top_z_jitter_m=0.005)
+        ),
+    }))
+    binding = make_task_binding(scene.model, scene.indices.robot)
+    scene.reset(4)
+    observation = capture_task_observation(scene, binding, task_config)
+    assert observation.table_top_z_m != pytest.approx(nominal_z)
+    assert observation.target.center[2] - observation.table_top_z_m == pytest.approx(
+        binding.target_half_extents_m[2]
+    )
 
 
 def _place_static_stack(scene) -> None:

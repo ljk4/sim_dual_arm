@@ -11,12 +11,14 @@ import numpy as np
 from robot_contracts.models import ContractError, RunContext
 from robot_contracts.task_state import TaskState
 
+from robot_backend_sim.common.physics.finger_pad_force import FingerPadForce, capture_finger_pad_forces
 from robot_backend_sim.common.physics.robot_io import sim_time_ns
 from robot_backend_sim.common.tasks.math import (
     contact_normal_force,
     quaternion_wxyz_to_matrix,
 )
-from robot_backend_sim.marvin.assembly import gripper_opening
+from robot_backend_sim.marvin.assembly import MarvinBinding, gripper_opening
+from robot_backend_sim.marvin.scene_base import table_surface_z
 from robot_backend_sim.marvin.stack.config import StackTaskConfig
 from robot_backend_sim.marvin.stack.gate import StackGateFact, TeacherProgress
 
@@ -70,7 +72,6 @@ class TaskBinding:
     right_tcp_site_id: int
     source_half_extents_m: tuple[float, float, float]
     target_half_extents_m: tuple[float, float, float]
-    table_top_z_m: float
     right_arm_qpos_addresses: tuple[int, ...] = ()
     right_arm_dof_addresses: tuple[int, ...] = ()
     right_finger_dof_addresses: tuple[int, ...] = ()
@@ -96,6 +97,7 @@ class TaskObservation:
     right_positions: tuple[float, ...] = ()
     right_velocities: tuple[float, ...] = ()
     right_gripper_velocity_m_s: float = 0.0
+    finger_pad_forces: tuple[FingerPadForce, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,42 +127,20 @@ class TaskEvaluation:
 
 def make_task_binding(
     model: mujoco.MjModel,
-    config: StackTaskConfig,
-    *,
-    table_top_z_m: float,
+    robot: MarvinBinding,
 ) -> TaskBinding:
-    del config
     try:
         source_body_id = int(model.body("source").id)
         target_body_id = int(model.body("target").id)
         table_body_id = int(model.body("table").id)
         source_joint = model.joint("source_free")
         target_joint = model.joint("target_free")
-        right_tcp_site_id = int(model.site("Arm_R_tcp").id)
-        left_fingers = (
-            int(model.body("Arm_L_finger1").id),
-            int(model.body("Arm_L_finger2").id),
-        )
-        right_fingers = (
-            int(model.body("Arm_R_finger1").id),
-            int(model.body("Arm_R_finger2").id),
-        )
-        right_arm_qpos = tuple(
-            int(model.jnt_qposadr[int(model.joint(f"Arm_R{index}_Joint").id)])
-            for index in range(1, 8)
-        )
-        right_arm_dof = tuple(
-            int(model.jnt_dofadr[int(model.joint(f"Arm_R{index}_Joint").id)])
-            for index in range(1, 8)
-        )
-        right_finger_dof = (
-            int(model.jnt_dofadr[int(model.joint("Arm_R_finger1_Joint").id)]),
-            int(model.jnt_dofadr[int(model.joint("Arm_R_finger2_Joint").id)]),
-        )
     except KeyError as error:
         raise ContractError("MODEL_MISMATCH", f"stack binding is missing {error}") from error
     source_geom = model.geom("source_geom")
     target_geom = model.geom("target_geom")
+    left_fingers = robot.finger_pad_body_ids["left"]
+    right_fingers = robot.finger_pad_body_ids["right"]
     return TaskBinding(
         source_body_id=source_body_id,
         target_body_id=target_body_id,
@@ -172,13 +152,12 @@ def make_task_binding(
         target_qpos_address=int(model.jnt_qposadr[int(target_joint.id)]),
         source_dof_address=int(model.jnt_dofadr[int(source_joint.id)]),
         target_dof_address=int(model.jnt_dofadr[int(target_joint.id)]),
-        right_tcp_site_id=right_tcp_site_id,
+        right_tcp_site_id=robot.tcp_site_ids["right"],
         source_half_extents_m=tuple(float(v) for v in model.geom_size[int(source_geom.id)]),
         target_half_extents_m=tuple(float(v) for v in model.geom_size[int(target_geom.id)]),
-        table_top_z_m=float(table_top_z_m),
-        right_arm_qpos_addresses=right_arm_qpos,
-        right_arm_dof_addresses=right_arm_dof,
-        right_finger_dof_addresses=right_finger_dof,
+        right_arm_qpos_addresses=robot.arm_joint_qpos["right"],
+        right_arm_dof_addresses=robot.arm_joint_dof["right"],
+        right_finger_dof_addresses=robot.finger_joint_dof["right"],
     )
 
 
@@ -281,6 +260,7 @@ def capture_task_observation(
     del config
     model = scene.model
     data = scene.data
+    robot = scene.indices.robot
     source = _object_state(data, binding.source_qpos_address, binding.source_dof_address)
     target = _object_state(data, binding.target_qpos_address, binding.target_dof_address)
 
@@ -321,7 +301,7 @@ def capture_task_observation(
 
     tcp_pos = tuple(float(v) for v in data.site_xpos[binding.right_tcp_site_id])
     tcp_dist = math.dist(tcp_pos, source.center)
-    opening_m = float(gripper_opening(model, data, scene.indices.robot, "right"))
+    opening_m = float(gripper_opening(model, data, robot, "right"))
     gripper_vel = (
         -sum(float(data.qvel[a]) for a in binding.right_finger_dof_addresses)
         if binding.right_finger_dof_addresses
@@ -349,7 +329,7 @@ def capture_task_observation(
         right_gripper_opening_m=opening_m,
         right_tcp_position=tcp_pos,  # type: ignore[arg-type]
         right_tcp_to_source_m=tcp_dist,
-        table_top_z_m=binding.table_top_z_m,
+        table_top_z_m=table_surface_z(model),
         source_target_vertical_component=st_vertical,
         right_finger_source_contacts=rf_contacts,
         right_finger_source_min_force_n=rf_min_force,
@@ -357,6 +337,12 @@ def capture_task_observation(
         right_positions=right_pos,
         right_velocities=right_vel,
         right_gripper_velocity_m_s=gripper_vel,
+        finger_pad_forces=capture_finger_pad_forces(
+            model,
+            data,
+            pad_geom_ids=robot.finger_pad_geom_ids,
+            gripper_body_ids=robot.hand_body_ids,
+        ),
     )
 
 
@@ -650,6 +636,9 @@ class StackTaskRuntime:
             "plan_duration_ns": int(self._plan_duration_ns),
             "reason": self._reason,
             "finger_contact_count": 0 if obs is None else int(obs.finger_contact_count),
+            "max_pad_normal_force_n": 0.0 if obs is None else max(
+                (abs(force.normal_n) for force in obs.finger_pad_forces), default=0.0
+            ),
             "conditions_passed": bool(conditions) and all(c.passed for c in conditions),
             "conditions_bitmask": sum(
                 (1 << idx) for idx, c in enumerate(conditions) if c.passed

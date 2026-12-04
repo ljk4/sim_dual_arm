@@ -15,7 +15,6 @@ from robot_contracts.validation import (
     StrictMappingModel,
     UniqueKeyError,
     as_tuple,
-    contract_error,
     read_unique_yaml,
     validate_config_model,
 )
@@ -23,18 +22,15 @@ from robot_contracts.validation import (
 from robot_backend_sim.common.config.camera_config import CameraConfig
 from robot_backend_sim.common.physics.assets import robot_model_path
 from robot_backend_sim.common.physics.scene_container import SceneBuildError
+from robot_backend_sim.common.render.background import BackgroundConfig
 from robot_backend_sim.marvin.assembly import (
     MarvinBinding,
     UrdfSemantics,
     bind_marvin_robot,
     read_urdf_semantics,
 )
-from robot_backend_sim.marvin.robot_config import (
-    MARVIN_CAMERA_NAMES as CAMERA_NAMES,
-    MarvinRobotConfig,
-)
+from robot_backend_sim.marvin.robot_config import MarvinRobotConfig
 from robot_backend_sim.marvin.scene_base import (
-    CAMERA_PARENTS,
     CameraMountConfig,
     DomainRandomizationConfig,
     MarvinSceneBase,
@@ -46,6 +42,9 @@ from robot_backend_sim.marvin.scene_base import (
     add_marvin_table,
     compile_marvin_spec,
     create_marvin_spec,
+    resolve_marvin_camera_entries,
+    resolve_marvin_domain_randomization,
+    validate_marvin_camera_entries,
     validate_marvin_cameras,
 )
 
@@ -73,6 +72,7 @@ class MarvinTableSceneConfig(StrictMappingModel):
     physics: PhysicsConfig
     robot: MarvinRobotConfig
     task: TableEnvironmentConfig
+    background: BackgroundConfig | None = None
     cameras: Annotated[
         tuple[CameraConfig, ...],
         BeforeValidator(as_tuple),
@@ -86,32 +86,11 @@ class MarvinTableSceneConfig(StrictMappingModel):
     @model_validator(mode="before")
     @classmethod
     def _cameras_are_named(cls, data: object) -> object:
-        if isinstance(data, dict) and isinstance(data.get("cameras"), dict):
-            cameras = data["cameras"]
-            for name in cameras:
-                if name not in CAMERA_NAMES:
-                    raise contract_error(f"cameras.{name}", "unknown camera")
-            entries = []
-            for name in CAMERA_NAMES:
-                if name not in cameras:
-                    raise contract_error(f"cameras.{name}", "field is required")
-                entries.append({**cameras[name], "name": name})
-            data = {**data, "cameras": entries}
-        return data
+        return resolve_marvin_camera_entries(data)
 
     @model_validator(mode="after")
     def _scene(self) -> MarvinTableSceneConfig:
-        if tuple(camera.name for camera in self.cameras) != CAMERA_NAMES:
-            raise contract_error("cameras", f"must be exactly {CAMERA_NAMES}")
-        for index, camera in enumerate(self.cameras):
-            expected = CAMERA_PARENTS[camera.name]
-            if camera.parent != expected:
-                raise contract_error(f"cameras[{index}].parent", f"must be {expected!r}")
-        if (
-            len({camera.width for camera in self.cameras}) != 1
-            or len({camera.height for camera in self.cameras}) != 1
-        ):
-            raise contract_error("cameras", "all cameras must share one resolution")
+        validate_marvin_camera_entries(self.cameras)
         return self
 
     @property
@@ -136,7 +115,7 @@ def load_marvin_table_scene_config(path: Path | str) -> MarvinTableSceneConfig:
         raise TableSceneConfigError(source_path, "<root>", "must be a mapping")
     config = validate_config_model(
         MarvinTableSceneConfig,
-        {**document, "source": str(source_path)},
+        {**resolve_marvin_domain_randomization(document, source_path), "source": str(source_path)},
         source_path,
         TableSceneConfigError,
     )
@@ -191,7 +170,9 @@ def build_marvin_table_scene(config: MarvinTableSceneConfig) -> MarvinTableScene
         raise SceneBuildError(f"unsupported robot assembly {config.robot.assembly!r}")
     if config.task.environment != "table":
         raise SceneBuildError(f"unsupported table environment {config.task.environment!r}")
-    spec = create_marvin_spec(config.physics, config.robot, config.urdf_path)
+    spec = create_marvin_spec(
+        config.physics, config.robot, config.urdf_path, dr=config.domain_randomization
+    )
     add_marvin_lights(spec)
     add_marvin_table(
         spec,
@@ -207,7 +188,9 @@ def build_marvin_table_scene(config: MarvinTableSceneConfig) -> MarvinTableScene
         config.robot.base_yaw_deg,
     )
     add_marvin_cameras(spec, config.cameras)
-    model, data = compile_marvin_spec(spec, config.cameras, modelname="marvin_table")
+    model, data = compile_marvin_spec(
+        spec, config.cameras, modelname="marvin_table", dr=config.domain_randomization
+    )
 
     semantics: UrdfSemantics = read_urdf_semantics(config.urdf_path)
     robot_binding = bind_marvin_robot(model, config.robot, semantics)

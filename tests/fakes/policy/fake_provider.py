@@ -19,6 +19,7 @@ from dual_arm_learning.serving.types import (
     ProviderTarget,
     RunContext,
 )
+from robot_contracts.capture_clock import sample_duration_ns
 
 _FAULTS = {
     "none",
@@ -120,9 +121,9 @@ class FakeProvider(PolicyModelAdapter):
         self._current_observation: ProviderObservation | None = None
 
     @staticmethod
-    def _load_replay(value: str, action_dim: int = 16) -> dict[int, tuple[float, ...]]:
+    def _load_replay(value: str, action_dim: int = 16) -> tuple[np.ndarray, np.ndarray] | None:
         if not value:
-            return {}
+            return None
         if value.startswith("env:"):
             value = os.environ.get(value[4:], "")
         if not value:
@@ -131,18 +132,15 @@ class FakeProvider(PolicyModelAdapter):
         rows = document.get("labels") if isinstance(document, dict) else None
         if not isinstance(rows, list) or not rows:
             raise ValueError("replay labels export has no labels")
-        result: dict[int, tuple[float, ...]] = {}
-        for row in rows:
-            if not isinstance(row, dict):
-                continue
-            label_time = int(row["label_backend_time_ns"])
-            positions = tuple(float(item) for item in row["applied_positions"])
-            if len(positions) != action_dim:
-                raise ValueError(f"replay labels are not {action_dim}-wide")
-            result[label_time] = positions
-        if not result:
-            raise ValueError("replay labels export has no usable rows")
-        return result
+        ordered = sorted(rows, key=lambda row: int(row["label_backend_time_ns"]))
+        origin = int(ordered[0]["observation_backend_time_ns"])
+        times = np.asarray([int(row["label_backend_time_ns"]) - origin for row in ordered])
+        positions = np.asarray([row["applied_positions"] for row in ordered], dtype=np.float64)
+        if positions.shape != (len(ordered), action_dim):
+            raise ValueError(f"replay labels are not {action_dim}-wide")
+        if times[0] <= 0 or np.any(np.diff(times) <= 0):
+            raise ValueError("replay labels must have increasing times after the first observation")
+        return times, positions
 
     def open_session(self, session_id: str) -> None:
         self._sessions.add(session_id)
@@ -185,25 +183,19 @@ class FakeProvider(PolicyModelAdapter):
         chunk = self.config.chunk_size
         period = self.config.action_period_ns
         base = [float(v) for v in joint_positions]
-        if self.replay_labels and self._current_observation is not None:
-            ordered = sorted(self.replay_labels)
+        if self.replay_labels is not None and self._current_observation is not None:
+            times, positions = self.replay_labels
             obs_time = self._current_observation.reference_robot_time_ns
             first_observation = self._replay_starts.setdefault(
                 self._current_session_id, obs_time
             )
-            source_observation = ordered[0] - period
             elapsed = obs_time - first_observation
-            rows: list[tuple[float, ...]] = []
-            for index in range(chunk):
-                target_time = source_observation + elapsed + (index + 1) * period
-                chosen = ordered[0]
-                for label_time in ordered:
-                    if label_time <= target_time:
-                        chosen = label_time
-                    else:
-                        break
-                rows.append(self.replay_labels[chosen])
-            return np.asarray(rows, dtype=np.float64)
+            target_times = [
+                elapsed + sample_duration_ns(period, step) for step in range(1, chunk + 1)
+            ]
+            return np.column_stack([
+                np.interp(target_times, times, axis) for axis in positions.T
+            ])
 
         result = np.empty((chunk, self.action_dim), dtype=np.float64)
         for index in range(chunk):

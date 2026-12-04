@@ -15,6 +15,7 @@ from typing import Any
 from robot_contracts.models import ContractError
 
 from robot_backend_sim.common.physics.contact_snapshot import build_contact_snapshot
+from robot_backend_sim.common.physics.finger_pad_force import FingerPadForce, capture_finger_pad_forces
 from robot_backend_sim.common.tasks.math import (
     contact_normal_force,
     quaternion_wxyz_to_matrix as quaternion_matrix,
@@ -106,6 +107,7 @@ class HandoverObservation:
         return self.block_center[2] - self._initial_center[2]
 
     _initial_center: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    finger_pad_forces: tuple[FingerPadForce, ...] = ()
 
     def finger_contacts(self, side: str) -> tuple[FingerContact, ...]:
         return self.left_contacts if side == "left" else self.right_contacts
@@ -334,6 +336,12 @@ def capture_handover_observation(
         robot_robot_force_n=robot_robot,
         robot_box_force_n=robot_box,
         _initial_center=binding.block_initial_center,
+        finger_pad_forces=capture_finger_pad_forces(
+            scene.model,
+            data,
+            pad_geom_ids=robot.finger_pad_geom_ids,
+            gripper_body_ids=robot.hand_body_ids,
+        ),
     )
 
 

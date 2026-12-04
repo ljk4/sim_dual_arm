@@ -14,7 +14,7 @@ robot:
 
 run:
   seed: 0
-  capture_hz: 20.0
+  capture_hz: 30.0
   max_catchup_steps: 8
 
 queues:

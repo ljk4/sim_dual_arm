@@ -25,8 +25,6 @@ ik:
   solver: daqp
 
 clearance:
-  # The measured minimum over all candidate segments is 6.108 mm; the open
-  # pad/table gap at the grasp pose is 7.5 mm.
   minimum_clearance_m: 0.003
   collision_detection_distance_m: 0.03
   sample_step_rad: 0.02
@@ -43,12 +41,10 @@ grasp:
   # Total stroke target: the 60 mm block stops the compliant pads before this.
   closed_opening_m: 0.05
   left:
-    # Opposite-end grasps keep the hands 120 mm apart during the airborne
-    # transfer.  Physical hold stability is checked from contact snapshots.
-    along_block_y_m: 0.06
-    # Top-down grasp; closing axis is the block's +x width.
-    approach_tilt_deg: 0.0
-    approach_yaw_deg: 0.0
+    # Grasp opposite ends of the block during the airborne transfer.
+    along_block_y_m: 0.04
+    approach_tilt_deg: 1.5
+    approach_yaw_deg: 2.0
   right_center:
     # Independent right hold and the transport grasp use the block centre.
     along_block_y_m: 0.0
@@ -74,10 +70,28 @@ approach:
   right_wait_tilt_deg: 20.0
 
 handover:
-  block_center_offset_m: [0.0, 0.0, 0.112]
+  block_center_offset_m: [-0.016886, -0.005246, 0.110971]
+  # Stable block displacement measured after the left grip lifts it to handover height.
+  held_block_center_correction_m: [0.003354, 0.003015, -0.001511]
+  held_block_yaw_correction_deg: 1.54
 
 retreat:
   left_tcp_position_m: [0.52, 0.32, 0.95]
+
+teacher_path:
+  # Seed the task IK on the joint branches that clear the current 90C geometry.
+  ik_seeds_rad:
+    left_pregrasp: [-0.1915890855, -1.1730043302, 0.3081163492, -0.9411120766, -0.1567323137, -0.9913971030, -1.4233700135]
+    left_grasp: [-0.1683399243, -1.1866678605, 0.4081445211, -0.9451243268, -0.0587001068, -0.9775846814, -1.2439340499]
+    left_handover: [-0.4014231393, -1.1920375635, 0.4592703132, -0.9751008292, -0.4323827907, -0.9972000000, -1.5208000000]
+    right_handover_pregrasp: [0.4061671563, -1.4762806447, -0.4839779948, -0.7798940668, 0.5942460594, -0.9853527812, 1.2258507399]
+    right_handover_grasp: [0.3427887242, -1.4441431454, -0.4586429083, -0.8441124794, 0.4398309766, -0.9470056346, 1.1159676645]
+    right_preplace: [0.6041056006, -0.7597053152, -0.6633928580, -1.1666741183, 0.4420669304, -0.3081882011, 1.2073582341]
+    right_place: [0.3970278533, -0.7319372941, -0.7330352467, -1.2464121163, 0.3167380944, -0.2635978464, 0.9054043280]
+  # Two left-arm offsets from the release pose clear the held block before returning to home.
+  left_escape_offsets_rad:
+    - [-0.0519959514, 0.0544183432, 0.0330327141, -0.0381632850, -0.0111291718, 0.0, 0.0]
+    - [-0.1075695319, 0.1006794715, 0.0555605744, 0.0029711306, 0.0375108892, 0.0, 0.0]
 
 transport:
   # The right hand rotates the block -60 degrees about the vertical while
@@ -105,13 +119,13 @@ diagnostics:
 diversity:
   enabled: true
   max_attempts: 12
-  handover_offset_range_m: [0.014, 0.014, 0.006]
+  handover_offset_range_m: [0.001, 0.001, 0.001]
   left_ready_offset_range_m: [0.018, 0.018, 0.018]
   right_wait_offset_range_m: [0.018, 0.018, 0.018]
-  pregrasp_height_range_m: 0.006
-  grasp_along_y_range_m: 0.010
-  wrist_tilt_range_deg: 2.0
-  wrist_yaw_range_deg: 4.0
+  pregrasp_height_range_m: 0.002
+  grasp_along_y_range_m: 0.001
+  wrist_tilt_range_deg: 0.5
+  wrist_yaw_range_deg: 0.25
   place_xy_range_m: [0.025, 0.025]
   place_yaw_range_deg: 12.0
   preplace_height_range_m: 0.015

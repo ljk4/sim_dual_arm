@@ -10,6 +10,7 @@ from typing import Annotated, Any, Literal
 
 import numpy as np
 from pydantic import BeforeValidator, Field, model_validator
+from robot_contracts.capture_clock import is_adjacent_capture
 from robot_contracts.validation import (
     NonEmptyStr,
     NonNegativeFloat,
@@ -22,8 +23,6 @@ from robot_contracts.validation import (
 from ..config import ConfigError, load_yaml_mapping
 from .common import canonical_hash, file_sha256
 
-LEAD_NS = 50_000_000
-PERIOD_NS = 50_000_000
 REASON_REDUNDANT = "redundant_static_anchor"
 ARM_INDICES = (0, 1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14)
 GRIPPERS = (7, 15)
@@ -365,10 +364,15 @@ def _filter_episode(
         raise FilterError(
             f"episode {episode_index}: filter joint index exceeds state_dim={state_dim}"
         )
-    if len(set(int(t) for t in obs_ns)) != len(positions) or np.any(np.diff(obs_ns) != period_ns):
-        raise FilterError("Parquet observation clock is not uniform at the configured fps")
-    if np.any(act_ns - obs_ns != lead_ns):
-        raise FilterError("Parquet action clock does not lead observations by the configured lead")
+    grid_ns = int(episode.get("source_facts", {}).get("control_grid_ns", 1))
+    if grid_ns <= 0 or any(
+        not is_adjacent_capture(int(delta), period_ns, grid_ns) for delta in np.diff(obs_ns)
+    ):
+        raise FilterError("Parquet observation clock does not follow the capture cadence")
+    if not np.array_equal(act_ns[:-1], obs_ns[1:]) or any(
+        not is_adjacent_capture(int(delta), lead_ns, grid_ns) for delta in act_ns - obs_ns
+    ):
+        raise FilterError("Parquet action clock does not follow the next capture")
 
     filter_meta = episode.get("filter_metadata")
     if not isinstance(filter_meta, dict):
@@ -516,8 +520,6 @@ __all__ = [
     "FilterError",
     "FilterRule",
     "GRIPPERS",
-    "LEAD_NS",
-    "PERIOD_NS",
     "REASON_REDUNDANT",
     "SampleFilterMask",
     "build_filter_manifest",

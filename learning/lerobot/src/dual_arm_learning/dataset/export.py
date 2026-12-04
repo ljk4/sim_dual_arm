@@ -9,6 +9,7 @@ from typing import Any
 
 import numpy as np
 from PIL import Image
+from robot_contracts.capture_clock import is_adjacent_capture, sample_duration_ns
 from robot_contracts.project_paths import project_path
 
 from ..config import PNG_SHA, DatasetConfig
@@ -143,16 +144,18 @@ def _validate_png(path: Path, expected: dict[str, Any], config: DatasetConfig) -
     return array
 
 
-def _validate_row_clock(row: dict[str, Any], location: str, config: DatasetConfig) -> int:
+def _validate_row_clock(
+    row: dict[str, Any], location: str, config: DatasetConfig, grid_ns: int = 1
+) -> int:
     observation_time = require_int(
         row.get("observation_backend_time_ns"), f"{location}.observation_backend_time_ns"
     )
     label_time = require_int(row.get("label_backend_time_ns"), f"{location}.label_backend_time_ns")
-    if label_time != observation_time + config.action_lead_ns:
-        raise ExportError(f"{location}: label time is not observation + 50 ms")
     period = require_int(row.get("observation_period_ns"), f"{location}.observation_period_ns")
-    if period != config.action_lead_ns:
-        raise ExportError(f"{location}: observation period is not 50 ms")
+    if label_time != observation_time + period:
+        raise ExportError(f"{location}: label time differs from the next capture")
+    if not is_adjacent_capture(period, config.action_lead_ns, grid_ns):
+        raise ExportError(f"{location}: observation period differs from the configured capture rate")
     started = require_int(row.get("started_backend_time_ns"), f"{location}.started_backend_time_ns")
     block_end = require_int(
         row.get("block_end_backend_time_ns"), f"{location}.block_end_backend_time_ns"
@@ -233,11 +236,12 @@ def _validate_row(
     index: int,
     config: DatasetConfig,
     export_dir: Path,
+    grid_ns: int = 1,
 ) -> tuple[dict[str, Any], dict[str, np.ndarray], np.ndarray]:
     if not isinstance(row, dict):
         raise ExportError(f"labels[{index}]: expected an object")
     location = f"labels[{index}]"
-    observation_time = _validate_row_clock(row, location, config)
+    observation_time = _validate_row_clock(row, location, config, grid_ns)
     vectors = _validate_row_vectors(row, location, config)
     _validate_row_rgb(row, location, observation_time, config, export_dir)
     return row, vectors, np.asarray([row["raw_chunk_seq"]], dtype=np.int64)
@@ -320,12 +324,15 @@ def _validate_raw_predictions(
             raise ExportError(
                 f"raw_predictions[{index}]: expected {config.chunk_size} future points"
             )
-        if [
+        actual_times = [
             require_int(value, f"raw_predictions[{index}].times[{offset}]")
             for offset, value in enumerate(times)
-        ] != expected_times:
+        ]
+        if actual_times != expected_times and not _matches_scheduled_window(
+            actual_times, expected_times, config.action_lead_ns
+        ):
             raise ExportError(
-                f"raw_predictions[{index}]: future times are not 1..{config.chunk_size} x 50 ms"
+                f"raw_predictions[{index}]: future times differ from the configured action grid"
             )
         raw_by_chunk[chunk_seq] = {
             "chunk_seq": chunk_seq,
@@ -349,22 +356,37 @@ def _validate_raw_predictions(
     return raw_by_chunk
 
 
+def _matches_scheduled_window(times: list[int], nominal: list[int], period_ns: int) -> bool:
+    if sample_duration_ns(period_ns, len(times)) == nominal[-1]:
+        return False
+    first_changed = next(index for index, value in enumerate(times) if value != nominal[index])
+    for first in range(first_changed + 1):
+        base = times[first] - sample_duration_ns(period_ns, 1)
+        if first * period_ns <= base < (first + 1) * period_ns and all(
+            timestamp == base + sample_duration_ns(period_ns, index)
+            for index, timestamp in enumerate(times[first:], 1)
+        ):
+            return True
+    return False
+
+
 def _validate_label_rows(
     rows_value: list[Any],
     raw_by_chunk: dict[int, dict[str, Any]],
     config: DatasetConfig,
     export_dir: Path,
+    grid_ns: int = 1,
 ) -> tuple[dict[str, Any], ...]:
     rows: list[dict[str, Any]] = []
-    previous_time: int | None = None
+    previous_label_time: int | None = None
     for index, row in enumerate(rows_value):
-        _, vectors, _ = _validate_row(row, index, config, export_dir)
+        _, vectors, _ = _validate_row(row, index, config, export_dir, grid_ns)
         observation_time = require_int(
             row.get("observation_backend_time_ns"), f"labels[{index}].observation_backend_time_ns"
         )
-        if previous_time is not None and observation_time - previous_time != config.action_lead_ns:
-            raise ExportError(f"labels[{index}]: observation clocks are not contiguous 20 Hz")
-        previous_time = observation_time
+        if previous_label_time is not None and observation_time != previous_label_time:
+            raise ExportError(f"labels[{index}]: observation clocks are not contiguous")
+        previous_label_time = row["label_backend_time_ns"]
         raw_chunk = require_int(row.get("raw_chunk_seq"), f"labels[{index}].raw_chunk_seq")
         prediction = raw_by_chunk.get(raw_chunk)
         if prediction is None:
@@ -401,8 +423,12 @@ def _validate_export(
     summary_labels = labels.get("summary")
     if not isinstance(summary_labels, dict) or summary_labels.get("labels") != len(rows_value):
         raise ExportError("export: label summary count is inconsistent")
+    grid_ns = require_int(summary_labels.get("control_grid_ns", 1), "summary.control_grid_ns")
+    if not 0 < grid_ns <= config.action_lead_ns:
+        raise ExportError("export: invalid capture control grid")
+    facts["control_grid_ns"] = grid_ns
     raw_by_chunk = _validate_raw_predictions(raw_doc, config)
-    rows = _validate_label_rows(rows_value, raw_by_chunk, config, export_dir)
+    rows = _validate_label_rows(rows_value, raw_by_chunk, config, export_dir, grid_ns)
     return rows, raw_by_chunk, labels, quality, facts
 
 

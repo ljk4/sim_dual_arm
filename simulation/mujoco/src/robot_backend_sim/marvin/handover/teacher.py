@@ -32,6 +32,7 @@ from robot_backend_sim.marvin.handover.plan import (
 )
 from robot_backend_sim.marvin.handover.task_config import BEHAVIOUR_PHASES, HandoverTaskConfig
 from robot_backend_sim.marvin.robot_config import public_dual_arm_positions
+from robot_backend_sim.marvin.scene_base import table_surface_z
 
 __all__ = [
     "FrozenHandoverScene",
@@ -52,7 +53,11 @@ def _error(reason: str, message: str) -> TeacherError:
     return TeacherError(reason, message)
 
 
-HandoverSnapshot = TeacherPrepareSnapshot
+@dataclass(frozen=True, slots=True)
+class HandoverSnapshot(TeacherPrepareSnapshot):
+    """Freeze the table height with the joint and object positions at prepare."""
+
+    table_top_z: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -217,6 +222,9 @@ def build_handover_plan(
         scene_config,
         snapshot.qpos,
         int(object_free_joint_qpos[scene_config.task.block.name]),
+        table_top_z=(
+            table_surface_z(model) if snapshot.table_top_z is None else snapshot.table_top_z
+        ),
     )
     by_name = {joint.name: joint for joint in profile.joints}
     velocities = {
@@ -237,6 +245,7 @@ def build_handover_plan(
         source_plan = plan_handover(
             frozen,  # type: ignore[arg-type]
             candidate_planning,
+            layout=layout,
             max_velocities=velocities,
             deadline=budget_deadline,
             teacher_only=True,
@@ -362,18 +371,17 @@ def build_handover_plan(
         "left_approach",
         (
             start,
-            public_qpos(waypoint_source["ready_wait70"], open_total, open_total),
-            public_qpos(waypoint_source["pregrasp_wait100"], open_total, open_total),
-            public_qpos(waypoint_source["grasp_wait100"], open_total, open_total),
+            public_qpos(waypoint_source["left_pregrasp"], open_total, open_total),
+            public_qpos(waypoint_source["left_grasp"], open_total, open_total),
         ),
-        ("left_approach", "left_approach", "left_approach"),
+        ("left_approach", "left_approach"),
         "position",
         (),
     )
     add(
         "left_close",
         "left_grasp",
-        public_qpos(waypoint_source["grasp_wait100"], left_close, open_total),
+        public_qpos(waypoint_source["left_grasp"], left_close, open_total),
         0.0,
         "left_grasp",
         ("left",),
@@ -381,7 +389,7 @@ def build_handover_plan(
     add(
         "left_lift",
         "left_lift",
-        public_qpos(waypoint_source["handover_wait100"], left_close, open_total),
+        public_qpos(waypoint_source["left_handover"], left_close, open_total),
         0.0,
         "left_lift",
         ("left",),
@@ -414,23 +422,26 @@ def build_handover_plan(
         "left_release",
         ("right",),
     )
+    retreat = tuple(
+        public_qpos(qpos, open_total, right_close) for qpos in source_plan.teacher_retreat
+    )
     add_waypointed(
         "right_place",
         "right_place",
         (
             start,
-            public_qpos(waypoint_source["retreat35"], open_total, right_close),
-            public_qpos(waypoint_source["retreat100_preplace"], open_total, right_close),
-            public_qpos(waypoint_source["retreat100_place"], open_total, right_close),
+            *retreat,
+            public_qpos(waypoint_source["right_preplace"], open_total, right_close),
+            public_qpos(waypoint_source["right_place"], open_total, right_close),
         ),
-        ("left_retreat", "right_transport", "right_place"),
+        ("left_retreat",) * len(retreat) + ("right_transport", "right_place"),
         "right_place",
         ("right",),
     )
     add(
         "right_open",
         "right_release",
-        public_qpos(waypoint_source["retreat100_place"], open_total, open_total),
+        public_qpos(waypoint_source["right_place"], open_total, open_total),
         0.0,
         "released",
         (),
@@ -438,7 +449,7 @@ def build_handover_plan(
     add(
         "stable_hold",
         "stable",
-        public_qpos(waypoint_source["retreat100_place"], open_total, open_total),
+        public_qpos(waypoint_source["right_place"], open_total, open_total),
         float(task_config.success.stable_duration_s),
         "stable",
         (),
@@ -517,9 +528,9 @@ def sample_handover_chunk(
 
     from robot_backend_sim.common.tasks.math import scalar_acceleration, trapezoid_progress
 
-    if chunk_size != 60 or period_ns != 50_000_000:
+    if not 2 <= chunk_size <= 128 or not 0 < period_ns <= 1_000_000_000:
         raise _error(
-            "INVALID_TEACHER_CLOCK", "teacher chunks are exactly 60 points at 50 ms"
+            "INVALID_TEACHER_CLOCK", "teacher chunk length or period is outside its supported range"
         )
     if feedback.capture_seq != capture_seq or feedback.sim_time_ns != observation_time_ns:
         raise _error(

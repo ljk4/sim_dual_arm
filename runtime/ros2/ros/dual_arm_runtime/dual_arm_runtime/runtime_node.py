@@ -218,7 +218,11 @@ class RuntimeNode(Node):
                 self._on_follower_reference,
                 EVENT_QOS,
             )
-        self.create_timer(0.05, self._publish_observation)
+        stream = self._recipe.policy or self._recipe.teacher
+        capture_period_ns = (
+            stream.action_period_ns if stream else self._recipe.observation.capture_period_ns
+        )
+        self.create_timer(capture_period_ns / 1_000_000_000, self._publish_observation)
         self.create_timer(0.05, self._control.renew)
         if auto_start:
             self._auto_timer = self.create_timer(0.1, self._auto_start)
@@ -294,11 +298,7 @@ class RuntimeNode(Node):
         control_grid_ns = int(getattr(info, "control_grid_ns", 0) or 0)
         if control_grid_ns <= 0:
             raise ContractError("SCHEMA_MISMATCH", "backend control_grid_ns")
-        if (
-            self._follower_limits is not None
-            and control_grid_ns != self._follower_limits.duration_grid_ns
-        ):
-            raise ContractError("SCHEMA_MISMATCH", "backend control_grid_ns")
+        self._follower_limits = self._episode.control.bind_control_grid(control_grid_ns)
         context = context_from_message(info.context).model_copy(
             update={"episode_id": episode_id, "control_epoch": 1}
         )

@@ -1,0 +1,13 @@
+enabled: true
+geometry:
+  camera_pos_jitter_m: 0.007
+  camera_rot_jitter_deg: 1.8
+  table_top_z_jitter_m: 0.004
+visual:
+  table_textures: [wood_grain_ood.png]
+  light_diffuse_jitter: 0.15
+  light_direction_jitter_deg: 18.0
+  light_color_jitter: 0.20
+  key_light_shadow_probability: 0.35
+  table_reflectance_jitter: 0.10
+  distractor_count: 4

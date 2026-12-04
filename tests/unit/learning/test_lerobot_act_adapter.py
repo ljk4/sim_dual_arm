@@ -15,7 +15,14 @@ pytest.importorskip("lerobot")
 pb2 = pytest.importorskip("dual_arm_policy.policy_pb2")
 grpc = pytest.importorskip("grpc")
 
-from act_fixtures import ACTION, OBSERVATION, PROFILE, make_act_model  # noqa: E402
+from act_fixtures import (  # noqa: E402
+    ACTION,
+    CAMERA_HEIGHT,
+    CAMERA_WIDTH,
+    OBSERVATION,
+    PROFILE,
+    make_act_model,
+)
 from dual_arm_learning.adapters.lerobot_act import (  # noqa: E402
     ActModelAdapter,
     load_act_adapter,
@@ -88,8 +95,6 @@ def initial_positions(bundle: Path) -> np.ndarray:
 
 
 def cameras(bundle: Path, observation_id=1, reference_ns=1_000_000_000):
-    array = np.zeros((240, 320, 3), dtype=np.uint8)
-    array[:, :, 0] = 255
     return tuple(
         ProviderCameraSample(
             camera["name"],
@@ -97,10 +102,10 @@ def cameras(bundle: Path, observation_id=1, reference_ns=1_000_000_000):
             reference_ns,
             camera["frame_id"],
             camera["calibration_digest"],
-            320,
-            240,
+            camera["width"],
+            camera["height"],
             1,
-            array.tobytes(),
+            b"\xff\x00\x00" * (camera["width"] * camera["height"]),
         )
         for camera in profile(bundle)["cameras"]
     )
@@ -161,8 +166,8 @@ class BadWarmModel(ActModelAdapter):
             chunk_size=60,
             action_dim=16,
             camera_names=("cam_high", "cam_left_wrist", "cam_right_wrist"),
-            camera_width=320,
-            camera_height=240,
+            camera_width=CAMERA_WIDTH,
+            camera_height=CAMERA_HEIGHT,
             initial_positions=(0.0,) * 16,
         )
         self.mode = mode
@@ -316,7 +321,7 @@ def test_real_bundle_offline_reload_returns_same_fresh_chunk(bundle):
     first_adapter = load_act_adapter(config)
     second_adapter = load_act_adapter(config)
     images = {
-        camera.camera_name: decode_rgb(camera.payload, 320, 240)
+        camera.camera_name: decode_rgb(camera.payload, camera.width, camera.height)
         for camera in cameras(bundle)
     }
     state = np.asarray(initial_positions(bundle), dtype=np.float32)
@@ -339,7 +344,7 @@ def test_rgb_decode_is_chw_float_and_image_order(bundle):
     images = model.last_images
     assert tuple(images) == ("cam_high", "cam_left_wrist", "cam_right_wrist")
     image = images["cam_high"]
-    assert image.shape == (3, 240, 320)
+    assert image.shape == (3, 480, 640)
     assert image.dtype == np.float32
     assert image[0].min() == 1.0 and image[0].max() == 1.0
     assert image[1].max() == 0.0 and image[2].max() == 0.0

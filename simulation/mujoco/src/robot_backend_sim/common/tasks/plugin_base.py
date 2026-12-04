@@ -523,9 +523,9 @@ def sample_step_chunk(
 
     from robot_backend_sim.common.tasks.math import scalar_acceleration, trapezoid_progress
 
-    if chunk_size != 60 or period_ns != 50_000_000:
+    if not 2 <= chunk_size <= 128 or not 0 < period_ns <= 1_000_000_000:
         raise error_cls(
-            "INVALID_TEACHER_CLOCK", "teacher chunks are exactly 60 points at 50 ms"
+            "INVALID_TEACHER_CLOCK", "teacher chunk length or period is outside its supported range"
         )
     if feedback.capture_seq != capture_seq or feedback.sim_time_ns != observation_time_ns:
         raise error_cls(

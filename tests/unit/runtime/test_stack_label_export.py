@@ -92,6 +92,19 @@ def test_label_is_applied_reference_and_raw_belongs_to_executed_chunk():
     assert "raw_positions" not in row
 
 
+@pytest.mark.parametrize("grid_ns, times", [
+    (2_000_000, (1_034_000_000, 1_068_000_000, 1_100_000_000)),
+    (10_000_000, (1_040_000_000, 1_070_000_000, 1_100_000_000)),
+])
+def test_30hz_labels_use_next_real_capture_on_control_grid(grid_ns, times):
+    observations = [_observation(index, stamp) for index, stamp in enumerate((1_000_000_000, *times), 1)]
+    rows, _ = build_labels(
+        observations, [_block()], [], {1: _raw()}, lead_ns=33_333_333,
+        expected_period_ns=33_333_333, control_grid_ns=grid_ns,
+    )
+    assert [row["label_backend_time_ns"] for row in rows] == list(times)
+
+
 def test_20hz_frames_share_4hz_raw_and_reconstruct_more_than_30_labels():
     observations = [
         _observation(index + 1, 1_000_000_000 + index * 50_000_000) for index in range(52)

@@ -96,12 +96,10 @@
 | **延迟跟随容差** | `shared/robots/marvin/profiles/control/marvin_control.yaml` | `position_tolerances`: 臂 `0.060 rad` / 爪 `0.006 m`；`velocity_tolerances`: 臂 `0.080 rad/s` / 爪 `0.050 m/s` |
 | **交接软垫垂度裕量** | `handover_paths.yaml` / `marvin_handover_task.yaml` | `handover.block_center_offset_m[2]: 0.112`、`success.box_bottom_tolerance_m: 0.003`（补偿 5 mm 硅胶夹持垂度与箱底压入） |
 | **桌面高度** | `marvin_stack.yaml` / `marvin_handover.yaml` | `task.table.top_z: 0.725`（`session_v2_final` 实测 `0.725391 m`，倾斜 `0.515°`） |
-| **`cam_high` 外参** | `marvin_stack.yaml` / `marvin_handover.yaml` | `camera_mount: [0.106239, 0.042154, 1.211288]`, `quat_wxyz: [0.623173, 0.326587, -0.350394, -0.61824]`, `fovy: 42.0` |
-| **`cam_left_wrist` 外参** | `marvin_stack.yaml` / `marvin_handover.yaml` | `pos: [0.022592, -0.124541, 0.08071]`, `quat_wxyz: [0.001718, 0.015836, 0.503093, 0.864085]`, `fovy: 60.0` |
-| **`cam_right_wrist` 外参** | `marvin_stack.yaml` / `marvin_handover.yaml` | `pos: [-0.007821, -0.114612, -0.087427]`, `quat_wxyz: [0.493511, -0.868816, -0.023273, -0.032611]`, `fovy: 60.0` |
-| **档案相机摘要** | `stack/profiles/robot/profile.json` / `handover/profiles/robot/profile.json` | 同步更新三路 `calibration_digest`（`cam_high: dff1c806…`, `cam_left_wrist: f30c048d…`, `cam_right_wrist: 407ad39f…`） |
+| **三摄外参** | [空桌](../../shared/robots/marvin/configs/simulation_scene.yaml) / [Stack](../../shared/scenarios/marvin/mujoco/stack/configs/simulation/scene/marvin_stack.yaml) / [Handover](../../shared/scenarios/marvin/mujoco/handover/configs/simulation/scene/marvin_handover.yaml) | 三场景使用同一组归档外参，俯视 FOV 为 `42.0°`，双腕 FOV 为 `60.0°`，分辨率为 `640×480` |
+| **档案相机摘要** | 空桌、Stack 和 Handover 的 `profiles/robot/profile.json` | 按当前场景相机声明计算 `calibration_digest` |
 
-### 3.2 量化门禁与视觉叠加验收
+### 3.2 原 Real2Sim 标定与验证
 
 - **FK 对齐**（`fk_reconcile.json`）：左 `0.004 mm / 0.0013°`，右 `0.004 mm / 0.0017°`（通过 `< 0.5 mm / < 0.05°`）。
 - **伺服延迟对齐**（`sysid_sim_vs_real_verify.json`）：左臂相位差 `+2 ms`、右臂 `+1 ms`，J6–J7 RMSE `0.126°`（通过 `< 10 ms`）。
@@ -111,6 +109,10 @@
   - **`cam_left_wrist`**（`n = 12`，`cond = 3.90`，`dfocal = [-0.00%, -0.08%]`）：`in_sample rms = 0.639 / max = 1.192 px`，`interleaved rms = 0.762 / max = 1.495 px`，`contiguous rms = 0.953 / max = 1.624 px`（`>=3px: 0/274`）；独立 `dual_check`（`n = 6`）：`rms = 0.470 / max = 1.001 px`（`0/122`）。
   - **`cam_right_wrist`**（`n = 19`，`cond = 3.87`，`dfocal = [+0.13%, +0.55%]`）：`in_sample rms = 0.509 / max = 1.488 px`，`interleaved rms = 0.764 / max = 2.573 px`，`contiguous rms = 0.615 / max = 1.812 px`（`>=3px: 0/454`）；独立 `dual_check`（`n = 6`）：`rms = 1.518 / max = 1.690 px`（`0/54`）。
 - **视觉叠加验收**（`session_v2_final/overlay_v1_422mm_closed.png`）：`cam_high` 视角下左右两臂 90C 夹爪主体与指端边缘均与仿真绿框精准重合（消除原 `401 mm` 下右臂向内偏约 `10 px` 的错位），左右腕相机指尖深度与真机一致。
+
+### 3.3 640×480 归档候选
+
+用原始 AVI、帧时间戳和关节时序重提取训练样本，恢复左腕 1 个和右腕 5 个稳态样本。两段原始双臂验证录像留作独立复验。同一段右腕录像的最大逐点误差从 `3.380 px` 降到 `3.204 px`，超限角点从 `1,067/1,746` 降到 `395/1,746`。空桌、Stack 和 Handover 使用这组外参，`640×480 <3 px` 门槛仍未通过。
 
 ---
 

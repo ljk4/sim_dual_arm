@@ -9,6 +9,7 @@ from robot_contracts.models import ContractError
 
 from dual_arm_runtime.offline.export.label_export import RawPrediction
 from dual_arm_runtime.simulation.options import STREAM_CHUNK_SIZE, STREAM_PERIOD_NS
+from robot_contracts.capture_clock import is_adjacent_capture
 
 PERIOD_NS = STREAM_PERIOD_NS
 
@@ -46,7 +47,8 @@ def add_ee_pose_columns(rows: list, settings: dict, joint_names: tuple[str, ...]
 
 
 def build_teleop_labels(
-    observations: list, executions: list, activities: list, *, profile: object, max_labels: int
+    observations: list, executions: list, activities: list, *, profile: object, max_labels: int,
+    period_ns: int = PERIOD_NS, control_grid_ns: int = 1,
 ) -> tuple[list, list, dict]:
     """Retain the full sampled reference timeline; never infer actions from measured q.
 
@@ -69,8 +71,9 @@ def build_teleop_labels(
         "non_uniform_observation_period": 0,
     }
     for observation, following in zip(ordered, ordered[1:], strict=False):
-        label_time = observation.backend_time_ns + PERIOD_NS
-        if following.backend_time_ns != label_time:
+        label_time = following.backend_time_ns
+        actual_period_ns = label_time - observation.backend_time_ns
+        if not is_adjacent_capture(actual_period_ns, period_ns, control_grid_ns):
             rejected["non_uniform_observation_period"] += 1
             continue
         index = bisect_right(sample_times, label_time) - 1
@@ -104,7 +107,7 @@ def build_teleop_labels(
                 "capture_source": observation.source,
                 "observation_backend_time_ns": observation.backend_time_ns,
                 "label_backend_time_ns": label_time,
-                "observation_period_ns": PERIOD_NS,
+                "observation_period_ns": actual_period_ns,
                 "chunk_seq": sequence,
                 "raw_chunk_seq": sequence,
                 "command_id": sample.command_id,
@@ -141,7 +144,7 @@ def build_teleop_labels(
                 row["command_id"],
                 row["observation_id"],
                 row["observation_backend_time_ns"],
-                tuple((offset + 1) * PERIOD_NS for offset in range(STREAM_CHUNK_SIZE)),
+                tuple((offset + 1) * period_ns for offset in range(STREAM_CHUNK_SIZE)),
                 positions,
             )
         )
@@ -152,8 +155,9 @@ def build_teleop_labels(
             "observations": len(observations),
             "labels": len(rows),
             "rejected": rejected,
-            "lead_ns": PERIOD_NS,
-            "expected_period_ns": PERIOD_NS,
+            "lead_ns": period_ns,
+            "expected_period_ns": period_ns,
+            "control_grid_ns": control_grid_ns,
             "max_labels": max_labels,
             "phase_observations": {},
             "action_provenance": "executed_teleop_reference",
@@ -209,6 +213,8 @@ def export_teleop_episode(episode: object, out: object, max_labels: int = 4096) 
         metadata["activities"],
         profile=profile,
         max_labels=max_labels,
+        period_ns=int(recipe.get("observation", {}).get("capture_period_ns", PERIOD_NS)),
+        control_grid_ns=metadata.get("control_grid_ns") or 1,
     )
     add_ee_pose_columns(rows, configuration["teleop_settings"], profile.joint_names)
     rgb = write_images(

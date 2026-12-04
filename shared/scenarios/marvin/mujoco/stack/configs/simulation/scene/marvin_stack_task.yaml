@@ -41,7 +41,7 @@ teacher:
   enabled: true
   plan_wall_timeout_s: 30.0
   chunk_size: 60
-  action_period_ns: 50000000
+  action_period_ns: 33333333
   max_plan_duration_s: 60.0
   max_joint_velocity_fraction: 0.85
   max_joint_acceleration_fraction: 0.80

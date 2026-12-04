@@ -181,6 +181,16 @@ class RobotControlClient:
         with self._lock:
             return self._lease_id
 
+    def bind_control_grid(self, grid_ns: int) -> FollowerValidationLimits | None:
+        """Use the backend's advertised grid for reference generation and validation."""
+        with self._lock:
+            limits = self._follower_limits
+            if limits is not None and limits.duration_grid_ns != grid_ns:
+                if self._lease_context is not None:
+                    raise ContractError("SCHEMA_MISMATCH", "control grid changed during the lease")
+                self._follower_limits = limits.model_copy(update={"duration_grid_ns": grid_ns})
+            return self._follower_limits
+
     @property
     def stop_requested(self) -> threading.Event:
         return self._stop_requested

@@ -172,7 +172,7 @@ class RuntimeCallbacks:
             return
         stamp_ns = time_ns(message.image.header.stamp)
         node._episode.record(node._camera_topics[camera_name], message, stamp_ns)
-        digest = hashlib.sha256(bytes(message.image.data)).digest()
+        digest = hashlib.sha256(message.image.data).digest()
         accepted = node._buffer.add(
             camera_name,
             context,

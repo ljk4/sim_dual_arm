@@ -18,6 +18,7 @@ import time
 from collections.abc import Callable
 
 from robot_contracts.action_chunks import ActionWindow
+from robot_contracts.capture_clock import sample_duration_ns
 from robot_contracts.models import ContractError, RobotProfile, RunContext, Target
 from robot_contracts.stream_request import (
     REQUEST_STREAM_FIRST,
@@ -194,7 +195,7 @@ class PolicyTargetSource:
 
 
 class ContinuousStreamRunner:
-    """Run a continuous 60x16/50 ms stream with the configured selection window."""
+    """Run a continuous action stream with the configured cadence and follower window."""
 
     def __init__(
         self,
@@ -450,6 +451,23 @@ class ContinuousStreamRunner:
         window = self._prepare_window(
             window, observation, anchor, prediction, chunk_index, request_id
         )
+        stream = self.configuration.recipe.policy or self.configuration.recipe.teacher
+        if stream is not None:
+            period = stream.action_period_ns
+            if sample_duration_ns(period, window.target_count) != period * window.target_count:
+                first = window.skipped_overlap_count
+                handoff_offset = window.handoff_time_ns - window.observation_time_ns
+                scheduled = tuple(
+                    Target(handoff_offset + sample_duration_ns(period, index), point.positions)
+                    for index, point in enumerate(window.source_targets[first:], start=1)
+                )
+                window = ActionWindow(
+                    window.observation_id,
+                    window.observation_time_ns,
+                    window.handoff_time_ns,
+                    window.source_targets[:first] + scheduled,
+                    window.target_count,
+                )
         retiming = self._retime(window, anchor)
         response_targets = window.source_targets if retiming is None else retiming.window.source_targets
         accept_before = self.io.robot_time_ns() + self.configuration.recipe.command_acceptance_ns

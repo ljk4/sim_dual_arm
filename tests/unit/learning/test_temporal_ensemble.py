@@ -57,6 +57,15 @@ def test_points_align_by_absolute_time_across_100ms_and_one_second(step):
     assert ensemble.history_length == 2
 
 
+@pytest.mark.parametrize("stamp_ns", [32_000_000, 34_000_000, 30_000_000, 40_000_000])
+def test_30hz_alignment_handles_physics_and_hardware_tick_quantization(stamp_ns):
+    ensemble = TemporalEnsemble(0.0, period_ns=33_333_333)
+    ensemble.commit(0, 1, ramp())
+    result = ensemble.preview(stamp_ns, 2, chunk())
+    np.testing.assert_array_equal(result.targets[:-1], ramp()[1:] / 2.0)
+    np.testing.assert_array_equal(result.counts[-1:], [1])
+
+
 def test_positive_coefficient_favours_older_prediction_and_zero_is_equal_weight():
     start = 1_000_000_000
     older = chunk(1.0)
@@ -173,8 +182,8 @@ def test_time_must_be_integer_strictly_increasing_and_on_the_50ms_grid():
     ensemble.commit(start, 1, chunk())
     with pytest.raises(ValueError, match="does not advance"):
         ensemble.preview(start - PERIOD_NS, 2, chunk())
-    with pytest.raises(ValueError, match="50 ms grid"):
+    with pytest.raises(ValueError, match="action grid"):
         ensemble.preview(start + 1, 2, chunk())
-    with pytest.raises(ValueError, match="50 ms grid"):
+    with pytest.raises(ValueError, match="action grid"):
         ensemble.commit(start + 1, 2, chunk())
     assert ensemble.history_length == 1

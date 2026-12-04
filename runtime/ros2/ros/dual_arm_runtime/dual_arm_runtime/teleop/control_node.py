@@ -294,6 +294,9 @@ class _BackendChannel:
             raise ContractError("SCHEMA_MISMATCH", f"{self.name}: joint_names differ")
         if tuple(info.camera_names) != self.profile.camera_names:
             raise ContractError("SCHEMA_MISMATCH", f"{self.name}: camera_names differ")
+        if info.control_grid_ns <= 0:
+            raise ContractError("SCHEMA_MISMATCH", f"{self.name}: invalid control grid")
+        self._follower_limits = self.control.bind_control_grid(int(info.control_grid_ns))
         missing = [c for c in _REQUIRED_CONTROL_CAPABILITIES if c not in info.capabilities]
         if missing:
             raise ContractError(

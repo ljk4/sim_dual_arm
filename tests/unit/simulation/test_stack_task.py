@@ -47,7 +47,6 @@ def binding() -> TaskBinding:
         right_tcp_site_id=0,
         source_half_extents_m=(0.02, 0.02, 0.02),
         target_half_extents_m=(0.03, 0.03, 0.03),
-        table_top_z_m=TABLE_TOP,
     )
 
 

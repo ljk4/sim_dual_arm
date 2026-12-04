@@ -104,7 +104,9 @@ def build_marvin_scene(config: MarvinSceneConfig) -> MarvinScene:
         raise SceneBuildError(f"unsupported robot assembly {config.robot.assembly!r}")
     if config.task.environment != "handover":
         raise SceneBuildError(f"unsupported task environment {config.task.environment!r}")
-    spec = create_marvin_spec(config.physics, config.robot, config.urdf_path)
+    spec = create_marvin_spec(
+        config.physics, config.robot, config.urdf_path, dr=config.domain_randomization
+    )
     add_handover_environment(
         spec,
         config.task,
@@ -114,7 +116,9 @@ def build_marvin_scene(config: MarvinSceneConfig) -> MarvinScene:
     )
     spec.geom(f"{config.task.block.name}_geom").condim = config.physics.object_contact_dim
     add_marvin_cameras(spec, config.cameras)
-    model, data = compile_marvin_spec(spec, config.cameras, modelname="marvin_handover")
+    model, data = compile_marvin_spec(
+        spec, config.cameras, modelname="marvin_handover", dr=config.domain_randomization
+    )
 
     semantics: UrdfSemantics = read_urdf_semantics(config.urdf_path)
     robot_binding = bind_marvin_robot(model, config.robot, semantics)

@@ -1,4 +1,5 @@
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -74,10 +75,10 @@ def observation(config, reference_ns=1_000_000_000):
                 captured_at_robot_time_ns=reference_ns,
                 frame_id=camera["frame_id"],
                 calibration_digest=camera["calibration_digest"],
-                width=320,
-                height=240,
+                width=camera["width"],
+                height=camera["height"],
                 encoding=pb2.RAW_RGB8,
-                payload=b"\x01" * (320 * 240 * 3),
+                payload=b"\x01" * (camera["width"] * camera["height"] * 3),
             )
         )
     return message
@@ -150,6 +151,40 @@ def test_schema_and_provider_faults_are_rejected_before_execution():
         )
         with pytest.raises(PolicyError):
             service.predict(request)
+
+
+def test_replay_samples_the_actual_30hz_capture_times(tmp_path):
+    config, settings = load_fake_config(CONFIG)
+    config = config.model_copy(update={"port": 0, "action_period_ns": 33_333_333})
+    joints = json.loads(documents()[0])["joints"]
+    positions = [joint["initial"] for joint in joints]
+    labels = tmp_path / "labels.json"
+    labels.write_text(json.dumps({"labels": [
+        {
+            "observation_backend_time_ns": 600_000_000,
+            "label_backend_time_ns": 634_000_000,
+            "applied_positions": positions,
+        },
+        {
+            "observation_backend_time_ns": 634_000_000,
+            "label_backend_time_ns": 668_000_000,
+            "applied_positions": [positions[0] + 0.0034, *positions[1:]],
+        },
+    ]}))
+    provider = FakeProvider(config, replace(settings, replay_labels=str(labels), latency_s=0))
+    service = PolicyService(config, provider)
+    ctx = context(config)
+    opened = service.open_session(open_request(config, ctx))
+    predicted = service.predict(pb2.PredictRequest(
+        session_id=opened.session_id,
+        request_id="replay-1",
+        context=ctx,
+        observation=observation(config),
+    ))
+    first, second = predicted.action.targets[:2]
+    assert first.positions[0] == pytest.approx(positions[0])
+    assert second.time_from_observation_ns == 66_666_666
+    assert second.positions[0] == pytest.approx(positions[0] + 0.0032666667)
 
 
 def test_bad_camera_payload_and_old_context_are_rejected():

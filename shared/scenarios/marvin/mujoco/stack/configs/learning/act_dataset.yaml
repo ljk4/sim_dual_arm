@@ -1,12 +1,12 @@
 # Marvin stack formal LeRobot dataset conversion.
-fps: 20
+fps: 30
 chunk_size: 60
-# 动作标签对齐观测后一个采样周期（50 ms）。
-action_lead_ns: 50000000
+# 动作标签对齐观测后的下一帧（30 Hz）。
+action_lead_ns: 33333333
 state_dim: 16
 camera_names: [cam_high, cam_left_wrist, cam_right_wrist]
-camera_width: 320
-camera_height: 240
+camera_width: 640
+camera_height: 480
 task_text: >-
   Pick up the red source cube with the right arm and stack it onto the blue
   target cube.

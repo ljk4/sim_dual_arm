@@ -25,3 +25,16 @@
 更多用法见 [脚本入口与使用指南](../../docs/features/脚本入口与使用指南.md)。
 
 使用 `--role teleop` 启动实时手柄后端，采集流程见 [手柄遥操采集](../../docs/features/gamepad-teleop.md)。
+
+## 实景背景与分割掩码
+
+在 Marvin 的场景 YAML 中配置 `background.views`。图片相对场景文件解析。固定相机可用 `aligned` 放入同机位同宽高比的空景图，腕部相机可用 `crop` 从实景取裁切。`scale` 和归一化的 `center_x`、`center_y` 可调整裁切位置。
+
+```yaml
+background:
+  views:
+    cam_high: {image: cam_high_empty.png, fit: aligned}
+    cam_left_wrist: {image: room.png, fit: crop, scale: 1.1, center_x: 0.4}
+```
+
+若要在训练时替换背景，在后端使用的场景 YAML 中只配置 `background.mask_directory`，指向相应方案的 `debug/` 目录。后端保留原 RGB 并写出黑白 PNG，白色表示可替换背景。掩码路径依次为 `<backend_instance_id>/<clock_epoch>/<frame_seq>/<camera>.png`，可用录包 `manifest.json` 的运行身份和 `labels.json` 的相机帧号对齐。

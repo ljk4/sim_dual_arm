@@ -27,7 +27,10 @@ PROFILE = (
 )
 OBSERVATION = MARVIN_SHARED_PROFILES / "observations/marvin_rgb_joint.json"
 ACTION = MARVIN_SHARED_PROFILES / "actions/marvin_joint_position.json"
-CAMERAS = ("cam_high", "cam_left_wrist", "cam_right_wrist")
+_CAMERA_SPECS = json.loads(PROFILE.read_text(encoding="utf-8"))["cameras"]
+CAMERAS = tuple(camera["name"] for camera in _CAMERA_SPECS)
+CAMERA_HEIGHT = _CAMERA_SPECS[0]["height"]
+CAMERA_WIDTH = _CAMERA_SPECS[0]["width"]
 
 
 def _stats() -> dict[str, Any]:
@@ -73,7 +76,9 @@ def make_act_model(root: Path, *, synthetic: bool = True) -> Path:
     inputs = {
         "observation.state": PolicyFeature(FeatureType.STATE, (16,)),
         **{
-            f"observation.images.{camera}": PolicyFeature(FeatureType.VISUAL, (3, 240, 320))
+            f"observation.images.{camera}": PolicyFeature(
+                FeatureType.VISUAL, (3, CAMERA_HEIGHT, CAMERA_WIDTH)
+            )
             for camera in CAMERAS
         },
     }
@@ -110,8 +115,8 @@ def make_act_model(root: Path, *, synthetic: bool = True) -> Path:
         "state_names": [],
         "state_units": [],
         "cameras": list(CAMERAS),
-        "image_height": 240,
-        "image_width": 320,
+        "image_height": CAMERA_HEIGHT,
+        "image_width": CAMERA_WIDTH,
         "channels": 3,
     }
     action = {
@@ -144,7 +149,7 @@ def make_act_model(root: Path, *, synthetic: bool = True) -> Path:
 def observation_payloads() -> dict[str, np.ndarray]:
     images = {}
     for index, camera in enumerate(CAMERAS):
-        array = np.zeros((240, 320, 3), dtype=np.uint8)
+        array = np.zeros((CAMERA_HEIGHT, CAMERA_WIDTH, 3), dtype=np.uint8)
         array[:, :, 0] = 10 + index * 40
         array[:, :, 1] = 20 + index * 10
         array[:, :, 2] = 30

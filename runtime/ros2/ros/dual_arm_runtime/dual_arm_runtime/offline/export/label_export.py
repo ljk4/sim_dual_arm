@@ -4,12 +4,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from robot_contracts.capture_clock import is_adjacent_capture
 from robot_contracts.models import ContractError, RobotProfile
 from robot_trajectory.follower_reference import applied_follower_sample
 
 LABEL_LEAD_NS = 50_000_000
 EXPECTED_OBSERVATION_PERIOD_NS = 50_000_000
-DEFAULT_MAX_LABELS = 700
+DEFAULT_MAX_LABELS = 1050
 MAX_LABELS_HARD = 4096
 MAX_RAW_POINTS = 60
 
@@ -126,6 +127,7 @@ def build_labels(
     profile: RobotProfile,
     lead_ns: int = LABEL_LEAD_NS,
     expected_period_ns: int = EXPECTED_OBSERVATION_PERIOD_NS,
+    control_grid_ns: int = 1,
     max_labels: int = DEFAULT_MAX_LABELS,
 ) -> tuple[list[dict[str, object]], dict[str, object]]:
     """Return bounded label rows plus an explicit rejection summary."""
@@ -142,7 +144,13 @@ def build_labels(
         "unknown": 0,
     }
     for index, observation in enumerate(ordered):
-        label_time = observation.backend_time_ns + lead_ns
+        following = ordered[index + 1] if index + 1 < len(ordered) else None
+        period_ns = (
+            0 if following is None else following.backend_time_ns - observation.backend_time_ns
+        )
+        label_time = observation.backend_time_ns + (
+            period_ns if following is not None and lead_ns == expected_period_ns else lead_ns
+        )
         block = _block_at(blocks, label_time)
         if block is None:
             rejected["no_started_block"] += 1
@@ -165,11 +173,7 @@ def build_labels(
         except ContractError:
             rejected["not_executed_interval"] += 1
             continue
-        if index + 1 >= len(ordered):
-            rejected["non_uniform_observation_period"] += 1
-            continue
-        period_ns = ordered[index + 1].backend_time_ns - observation.backend_time_ns
-        if period_ns != expected_period_ns:
+        if not is_adjacent_capture(period_ns, expected_period_ns, control_grid_ns):
             rejected["non_uniform_observation_period"] += 1
             continue
         rows.append(
@@ -183,6 +187,7 @@ def build_labels(
         "rejected": rejected,
         "lead_ns": lead_ns,
         "expected_period_ns": expected_period_ns,
+        "control_grid_ns": control_grid_ns,
         "max_labels": max_labels,
     }
     return rows, summary

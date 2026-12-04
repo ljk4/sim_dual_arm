@@ -10,6 +10,8 @@ import pytest
 
 pytest.importorskip("mujoco")
 np = pytest.importorskip("numpy")
+from robot_contracts.models import RunContext  # noqa: E402
+from robot_contracts.profiles import load_profile  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "simulation/mujoco/src"))
@@ -19,11 +21,19 @@ from robot_backend_sim.marvin.kinematics import relative_block_pose  # noqa: E40
 from robot_backend_sim.marvin.handover.scene import build_marvin_scene  # noqa: E402
 from robot_backend_sim.common.physics.robot_geometry import ArmChain  # noqa: E402
 from robot_backend_sim.marvin.handover.config import load_handover_plan_config  # noqa: E402
+from robot_backend_sim.marvin.handover.plugin import HandoverTaskPlugin  # noqa: E402
 from robot_backend_sim.marvin.handover.plan import (  # noqa: E402
     HandoverLayout,
     build_handover_targets,
     layout_from_scene,
 )
+from robot_backend_sim.marvin.handover import teacher  # noqa: E402
+from robot_backend_sim.marvin.scene_base import (  # noqa: E402
+    DomainGeometryConfig,
+    DomainRandomizationConfig,
+)
+
+SCENARIO = ROOT / "shared/scenarios/marvin/mujoco/handover"
 
 
 def _pose(position, rotation):
@@ -55,6 +65,79 @@ def test_layout_block_yaw_includes_the_robot_base_yaw():
     compiled_yaw = 2.0 * math.atan2(float(quaternion[3]), float(quaternion[0]))
     assert layout.block_initial_yaw_rad == pytest.approx(math.radians(30.0))
     assert layout.block_initial_yaw_rad == pytest.approx(compiled_yaw)
+
+
+def test_randomized_table_height_is_refreshed_and_frozen_for_teacher(monkeypatch):
+    scene_path = SCENARIO / "configs/simulation/scene/marvin_handover.yaml"
+    config = load_marvin_scene_config(scene_path)
+    config = config.model_copy(update={
+        "domain_randomization": DomainRandomizationConfig(
+            enabled=True, geometry=DomainGeometryConfig(table_top_z_jitter_m=0.005)
+        )
+    })
+    scene = build_marvin_scene(config)
+    plugin = HandoverTaskPlugin.from_path(
+        SCENARIO / "configs/simulation/scene/marvin_handover_task.yaml",
+        task_mode="teacher",
+        scene_config=config,
+    )
+
+    def measured_surface():
+        return float(scene.data.geom("table_top").xpos[2] + scene.model.geom("table_top").size[2])
+
+    first_height = measured_surface()
+    assert abs(first_height - config.task.table.top_z) > 0.002
+    plugin.bind_scene(scene)
+    assert plugin.binding.table_top_z_m == pytest.approx(first_height)
+    epoch = plugin.state.task_epoch
+    profile = load_profile(
+        SCENARIO / "profiles/robot/profile.json", ROOT / "shared/common/interfaces/schemas"
+    )
+    snapshot = plugin._build_prepare_snapshot(
+        context=RunContext(profile.robot_id, profile.digest, "backend", "sim", 1, "episode", 1),
+        task_epoch=epoch + 1,
+        sim_time_ns=0,
+        capture_seq=0,
+        qpos=tuple(float(value) for value in scene.data.qpos),
+        seed=0,
+        controller_command_id="",
+    )
+
+    scene.reset(5)
+    assert plugin.reset("EPISODE_RESET").task_epoch == epoch + 1
+    next_height = measured_surface()
+    assert abs(next_height - first_height) > 0.002
+    assert plugin.binding.table_top_z_m == pytest.approx(next_height)
+    assert plugin.binding.box_inner_bottom_z_m == pytest.approx(
+        next_height + config.task.box.bottom_thickness
+    )
+    assert plugin.capture_observation(scene).block_height_above_initial_m == pytest.approx(0.0)
+    assert plugin._runtime.layout.table_top_z == pytest.approx(next_height)
+
+    class LayoutChecked(Exception):
+        pass
+
+    def check_frozen_layout(frozen_scene, planning, *, layout, **kwargs):
+        del frozen_scene, planning, kwargs
+        assert layout.table_top_z == pytest.approx(first_height)
+        assert layout.box_center[2] == pytest.approx(first_height)
+        assert layout.box_rim_z == pytest.approx(first_height + config.task.box.height)
+        raise LayoutChecked
+
+    monkeypatch.setattr(teacher, "plan_handover", check_frozen_layout)
+    with pytest.raises(LayoutChecked):
+        teacher.build_handover_plan(
+            scene.model,
+            snapshot,
+            profile,
+            None,
+            plugin.config,
+            scene_config=config,
+            robot=scene.indices.robot,
+            robot_geometry=scene.robot_geometry,
+            object_free_joint_qpos=dict(scene.object_free_joint_qpos),
+            support_body_names=scene.support_body_names,
+        )
 
 
 def test_relative_block_pose_preserves_full_world_rotation():
@@ -107,16 +190,17 @@ def test_handover_and_place_keep_the_edge_grasp_and_distinct_lift_height():
         pytest.approx(config.handover.block_center_offset_m[2])
     )
     grasp = targets["right_handover_grasp"]
-    expected_offset = _yaw(layout.block_initial_yaw_rad) @ np.array(
+    held_yaw = layout.block_initial_yaw_rad + math.radians(config.handover.held_block_yaw_correction_deg)
+    expected_offset = _yaw(held_yaw) @ np.array(
         [0.0, config.grasp.right_cohold.along_block_y_m, config.grasp.tcp_above_block_center_m]
     )
     np.testing.assert_allclose(
-        np.asarray(grasp.position) - context["handover_block_center"], expected_offset
+        np.asarray(grasp.position) - context["held_block_center"], expected_offset
     )
     block_in_tcp = np.linalg.inv(_pose(grasp.position, grasp.rotation)) @ _pose(
-        context["handover_block_center"], _yaw(layout.block_initial_yaw_rad)
+        context["held_block_center"], _yaw(held_yaw)
     )
-    place_yaw = layout.block_initial_yaw_rad + math.radians(config.transport.place_yaw_deg)
+    place_yaw = held_yaw + math.radians(config.transport.place_yaw_deg)
     for name, center in (
         ("right_preplace", "preplace_block_center"), ("right_place", "place_block_center")
     ):

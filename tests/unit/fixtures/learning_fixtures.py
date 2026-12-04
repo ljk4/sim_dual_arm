@@ -17,7 +17,16 @@ import numpy as np
 from dual_arm_learning.config import DatasetConfig
 from PIL import Image
 
-LEAD_NS = 50_000_000
+CONTROL_GRID_NS = 2_000_000
+
+
+def capture_times_ns(start_ns: int, *, count: int, fps: int) -> list[int]:
+    """Generate capture timestamps on the simulated control grid."""
+    ticks_per_second = 1_000_000_000 // CONTROL_GRID_NS
+    return [
+        start_ns + ((index * ticks_per_second + fps - 1) // fps) * CONTROL_GRID_NS
+        for index in range(count)
+    ]
 
 
 def sha256_bytes(payload: bytes) -> str:
@@ -49,8 +58,9 @@ def make_export(
     export = attempt_dir / "export"
     export.mkdir(parents=True)
     rows: list[dict[str, Any]] = []
+    capture_times = capture_times_ns(start_ns, count=frames + 6, fps=config.fps)
     for index in range(frames):
-        observation_ns = start_ns + index * LEAD_NS
+        observation_ns, label_ns = capture_times[index : index + 2]
         rgb: dict[str, dict[str, Any]] = {}
         for camera_index, camera in enumerate(config.camera_names):
             array = np.zeros((config.camera_height, config.camera_width, 3), dtype=np.uint8)
@@ -75,12 +85,12 @@ def make_export(
                 "state_seq": index + 1,
                 "capture_source": "observation_index",
                 "observation_backend_time_ns": observation_ns,
-                "label_backend_time_ns": observation_ns + LEAD_NS,
-                "observation_period_ns": LEAD_NS,
+                "label_backend_time_ns": label_ns,
+                "observation_period_ns": label_ns - observation_ns,
                 "chunk_seq": 1,
                 "command_id": "command",
                 "started_backend_time_ns": start_ns,
-                "block_end_backend_time_ns": start_ns + (frames + 5) * LEAD_NS,
+                "block_end_backend_time_ns": capture_times[-1],
                 "applied_positions": [value] * config.state_dim,
                 "sampled_positions": [value] * config.state_dim,
                 "applied_velocities": [0.0] * config.state_dim,
@@ -110,8 +120,9 @@ def make_export(
                 "labels": frames,
                 "observations": frames,
                 "rejected": {},
-                "lead_ns": LEAD_NS,
-                "expected_period_ns": LEAD_NS,
+                "lead_ns": config.action_lead_ns,
+                "expected_period_ns": round(1_000_000_000 / config.fps),
+                "control_grid_ns": CONTROL_GRID_NS,
                 "max_labels": 700,
             },
             "labels": rows,
@@ -126,8 +137,10 @@ def make_export(
                     "command_id": "command",
                     "source_observation_id": 1,
                     "source_observation_time_ns": start_ns,
-                    "times_from_observation_ns": [(offset + 1) * LEAD_NS for offset in range(60)],
-                    "positions": [[value] * config.state_dim for _ in range(60)],
+                    "times_from_observation_ns": [
+                        (offset + 1) * config.action_lead_ns for offset in range(config.chunk_size)
+                    ],
+                    "positions": [[value] * config.state_dim for _ in range(config.chunk_size)],
                 }
             ],
         },

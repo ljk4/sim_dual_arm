@@ -4,28 +4,32 @@ from __future__ import annotations
 
 import math
 import warnings
+from pathlib import Path
 from typing import Annotated, Any, Literal
 
 import mujoco
 import numpy as np
 from pydantic import BeforeValidator, Field, StrictBool, StrictInt, model_validator
 from robot_contracts.validation import (
+    NonEmptyStr,
     PositiveFloat,
     StrictFloat,
     StrictMappingModel,
     as_tuple,
     contract_error,
+    read_unique_yaml,
 )
 
-from robot_backend_sim.common.config.camera_config import Unit, Vec3
+from robot_backend_sim.common.config.camera_config import CameraConfig, Unit, Vec3
 from robot_backend_sim.common.physics.robot_geometry import ArmChain, RobotGeometry
 from robot_backend_sim.common.physics.scene_container import (
     CompiledScene,
     SceneBuildError,
     compile_spec,
 )
-from robot_backend_sim.marvin.assembly import SIDES, add_marvin_robot
-from robot_backend_sim.marvin.robot_config import MarvinRobotConfig
+from robot_backend_sim.common.render.background import SceneBackground
+from robot_backend_sim.marvin.assembly import ARM_JOINT_COUNT, SIDES, add_marvin_robot
+from robot_backend_sim.marvin.robot_config import MARVIN_CAMERA_NAMES, MarvinRobotConfig
 
 __all__ = [
     "CAMERA_PARENTS",
@@ -50,6 +54,9 @@ __all__ = [
     "compile_marvin_spec",
     "create_marvin_spec",
     "marvin_robot_geometry",
+    "resolve_marvin_camera_entries",
+    "table_surface_z",
+    "validate_marvin_camera_entries",
     "validate_marvin_cameras",
     "yaw_quaternion",
 ]
@@ -59,6 +66,39 @@ CAMERA_PARENTS = {
     "cam_left_wrist": "Arm_L_gripper_base",
     "cam_right_wrist": "Arm_R_gripper_base",
 }
+
+
+def resolve_marvin_camera_entries(data: object) -> object:
+    """Resolve the named YAML camera mapping in profile order."""
+    if not isinstance(data, dict) or not isinstance(data.get("cameras"), dict):
+        return data
+    cameras = data["cameras"]
+    for name in cameras:
+        if name not in MARVIN_CAMERA_NAMES:
+            raise contract_error(f"cameras.{name}", "unknown camera")
+    entries = []
+    for name in MARVIN_CAMERA_NAMES:
+        if name not in cameras:
+            raise contract_error(f"cameras.{name}", "field is required")
+        entries.append({**cameras[name], "name": name})
+    return {**data, "cameras": entries}
+
+
+def validate_marvin_camera_entries(cameras: tuple[CameraConfig, ...]) -> None:
+    """Check the camera topology and framebuffer dimensions shared by Marvin scenes."""
+    if tuple(camera.name for camera in cameras) != MARVIN_CAMERA_NAMES:
+        raise contract_error("cameras", f"must be exactly {MARVIN_CAMERA_NAMES}")
+    for index, camera in enumerate(cameras):
+        expected = CAMERA_PARENTS[camera.name]
+        if camera.parent != expected:
+            raise contract_error(f"cameras[{index}].parent", f"must be {expected!r}")
+    if len({(camera.width, camera.height) for camera in cameras}) != 1:
+        raise contract_error("cameras", "all cameras must share one resolution")
+
+
+_TABLE_MATERIAL = "marvin_table_wood"
+_BACKGROUND_FLOOR = "background_floor"
+_BACKGROUND_WALL = "background_wall"
 
 MARVIN_INTEGRATORS = {
     "euler": mujoco.mjtIntegrator.mjINT_EULER,
@@ -82,6 +122,10 @@ class DomainDynamicsConfig(StrictMappingModel):
     friction_scale_range: ScaleRange = (1.0, 1.0)
     object_mass_scale_range: ScaleRange = (1.0, 1.0)
     joint_damping_scale_range: ScaleRange = (1.0, 1.0)
+    initial_joint_jitter_deg: Annotated[StrictFloat, Field(ge=0.0, le=5.0)] = 0.0
+    arm_delay_jitter_steps: Annotated[StrictInt, Field(ge=0, le=10)] = 0
+    gripper_delay_jitter_steps: Annotated[StrictInt, Field(ge=0, le=10)] = 0
+    observation_joint_noise_std_rad: Annotated[StrictFloat, Field(ge=0.0, le=0.02)] = 0.0
 
     @model_validator(mode="after")
     def _ranges(self) -> DomainDynamicsConfig:
@@ -99,6 +143,12 @@ class DomainDynamicsConfig(StrictMappingModel):
 class DomainVisualConfig(StrictMappingModel):
     light_diffuse_jitter: Annotated[StrictFloat, Field(ge=0.0, le=0.5)] = 0.0
     object_rgba_jitter: Annotated[StrictFloat, Field(ge=0.0, le=0.3)] = 0.0
+    light_direction_jitter_deg: Annotated[StrictFloat, Field(ge=0.0, le=25.0)] = 0.0
+    light_color_jitter: Annotated[StrictFloat, Field(ge=0.0, le=0.5)] = 0.0
+    key_light_shadow_probability: Unit = 1.0
+    table_reflectance_jitter: Annotated[StrictFloat, Field(ge=0.0, le=0.5)] = 0.0
+    table_textures: Annotated[tuple[NonEmptyStr, ...], BeforeValidator(as_tuple)] = ()
+    distractor_count: Annotated[StrictInt, Field(ge=0, le=4)] = 0
 
 
 class DomainRandomizationConfig(StrictMappingModel):
@@ -108,6 +158,14 @@ class DomainRandomizationConfig(StrictMappingModel):
     geometry: DomainGeometryConfig = Field(default_factory=DomainGeometryConfig)
     dynamics: DomainDynamicsConfig = Field(default_factory=DomainDynamicsConfig)
     visual: DomainVisualConfig = Field(default_factory=DomainVisualConfig)
+
+
+def resolve_marvin_domain_randomization(document: dict, source: Path) -> dict:
+    """Resolve a scene's optional reference to a reusable DR profile."""
+    profile = document.get("domain_randomization")
+    if isinstance(profile, str):
+        return {**document, "domain_randomization": read_unique_yaml(source.parent / profile)}
+    return document
 
 
 class PhysicsConfig(StrictMappingModel):
@@ -137,7 +195,7 @@ class TableConfig(StrictMappingModel):
     size_xy: Vec2
     top_z: Annotated[PositiveFloat, Field(ge=0.01, le=3.0)]
     thickness: Annotated[PositiveFloat, Field(ge=0.001, le=0.5)]
-    rgba: Rgba
+    rgba: Rgba = (1.0, 1.0, 1.0, 1.0)
 
     @model_validator(mode="after")
     def _table(self) -> TableConfig:
@@ -197,13 +255,17 @@ def combined_yaw_quaternion(
 
 
 def add_marvin_lights(spec: mujoco.MjSpec) -> None:
+    """Use diffuse overhead lighting with a single weak shadow caster."""
+    spec.visual.headlight.ambient = [0.30, 0.30, 0.30]
+    spec.visual.headlight.diffuse = [0.28, 0.28, 0.28]
+    spec.visual.headlight.specular = [0.05, 0.05, 0.05]
     spec.worldbody.add_light(
         name="key_light",
         pos=[0.55, 0.35, 2.4],
-        dir=[-0.15, -0.25, -1.0],
+        dir=[-0.08, -0.12, -1.0],
         type=mujoco.mjtLightType.mjLIGHT_DIRECTIONAL,
-        diffuse=[0.8, 0.8, 0.8],
-        specular=[0.2, 0.2, 0.2],
+        diffuse=[0.40, 0.40, 0.40],
+        specular=[0.07, 0.07, 0.07],
         castshadow=True,
     )
     spec.worldbody.add_light(
@@ -211,7 +273,9 @@ def add_marvin_lights(spec: mujoco.MjSpec) -> None:
         pos=[-0.20, 0.90, 1.80],
         dir=[0.30, -0.35, -1.0],
         type=mujoco.mjtLightType.mjLIGHT_DIRECTIONAL,
-        diffuse=[0.35, 0.35, 0.35],
+        diffuse=[0.30, 0.30, 0.30],
+        specular=[0.0, 0.0, 0.0],
+        castshadow=False,
     )
 
 
@@ -236,11 +300,19 @@ def add_marvin_table(
         name="table_top",
         type=mujoco.mjtGeom.mjGEOM_BOX,
         size=[table.size_xy[0] / 2.0, table.size_xy[1] / 2.0, table.thickness / 2.0],
+        material=_TABLE_MATERIAL,
         rgba=list(table.rgba),
         contype=1,
         conaffinity=1,
         friction=list(friction),
     )
+
+
+def table_surface_z(model: mujoco.MjModel) -> float:
+    """Top of the compiled horizontal table, including its reset displacement."""
+    top = model.geom("table_top")
+    body_id = int(model.geom_bodyid[top.id])
+    return float(model.body_pos[body_id, 2] + top.pos[2] + top.size[2])
 
 
 def add_marvin_camera_mount(
@@ -342,8 +414,59 @@ def marvin_robot_geometry() -> RobotGeometry:
     )
 
 
+def _add_marvin_visual_assets(
+    spec: mujoco.MjSpec, robot: MarvinRobotConfig, visual_root: Path, textures: tuple[str, ...]
+) -> None:
+    texture = spec.add_texture(
+        name="marvin_wood_grain",
+        type=mujoco.mjtTexture.mjTEXTURE_2D,
+        file=str(visual_root / "wood_grain.png"),
+    )
+    material = spec.add_material(
+        name=_TABLE_MATERIAL,
+        texrepeat=[2.0, 2.0],
+        rgba=[1.0, 1.0, 1.0, 1.0],
+        specular=0.10,
+        shininess=0.15,
+    )
+    material.textures[mujoco.mjtTextureRole.mjTEXROLE_RGB] = texture.name
+    for index, filename in enumerate(textures):
+        spec.add_texture(
+            name=f"table_dr_{index}",
+            type=mujoco.mjtTexture.mjTEXTURE_2D,
+            file=str(visual_root / filename),
+        )
+
+    base_position = robot.base_position
+    base_yaw = robot.base_yaw_deg
+    orientation = list(yaw_quaternion(base_yaw))
+    spec.worldbody.add_geom(
+        name=_BACKGROUND_FLOOR,
+        type=mujoco.mjtGeom.mjGEOM_BOX,
+        pos=list(base_world_point((0.20, 0.0, -0.035), base_position, base_yaw)),
+        quat=orientation,
+        size=[1.65, 1.60, 0.025],
+        rgba=[0.62, 0.63, 0.64, 1.0],
+        contype=0,
+        conaffinity=0,
+        mass=0.0,
+    )
+    spec.worldbody.add_geom(
+        name=_BACKGROUND_WALL,
+        type=mujoco.mjtGeom.mjGEOM_BOX,
+        pos=list(base_world_point((1.25, 0.0, 1.15), base_position, base_yaw)),
+        quat=orientation,
+        size=[0.03, 1.60, 1.16],
+        rgba=[0.78, 0.79, 0.80, 1.0],
+        contype=0,
+        conaffinity=0,
+        mass=0.0,
+    )
+
+
 def create_marvin_spec(
-    physics: PhysicsConfig, robot: MarvinRobotConfig, urdf_path: Any
+    physics: PhysicsConfig, robot: MarvinRobotConfig, urdf_path: Path,
+    *, dr: DomainRandomizationConfig,
 ) -> mujoco.MjSpec:
     spec = mujoco.MjSpec()
     spec.option.timestep = physics.timestep
@@ -357,12 +480,31 @@ def create_marvin_spec(
     spec.option.impratio = physics.impratio
     spec.option.noslip_iterations = physics.noslip_iterations
     add_marvin_robot(spec, robot, urdf_path)
+    textures = dr.visual.table_textures if dr.enabled else ()
+    _add_marvin_visual_assets(spec, robot, urdf_path.parent.parent / "visual", textures)
     return spec
 
 
 def compile_marvin_spec(
-    spec: mujoco.MjSpec, cameras: tuple[Any, ...], *, modelname: str
+    spec: mujoco.MjSpec, cameras: tuple[Any, ...], *, modelname: str,
+    dr: DomainRandomizationConfig,
 ) -> tuple[mujoco.MjModel, mujoco.MjData]:
+    if dr.enabled and dr.visual.distractor_count:
+        table = spec.body("table")
+        half_x, half_y, half_z = spec.geom("table_top").size
+        for index in range(dr.visual.distractor_count):
+            x_sign = -1 if index < 2 else 1
+            y_sign = -1 if index % 2 else 1
+            table.add_geom(
+                name=f"table_distractor_{index}",
+                type=mujoco.mjtGeom.mjGEOM_BOX,
+                pos=[x_sign * (half_x - .045), y_sign * (half_y - .045), half_z + .012],
+                size=[.016, .023, .012],
+                rgba=[.45, .53, .65, 1.0],
+                contype=0,
+                conaffinity=0,
+                mass=0,
+            )
     with warnings.catch_warnings():
         warnings.filterwarnings(
             "ignore",
@@ -383,17 +525,36 @@ class MarvinSceneBase(CompiledScene):
         indices: Any,
     ) -> None:
         super().__init__(model, data)
+        if config.background is not None:
+            background_geoms = (_BACKGROUND_FLOOR, _BACKGROUND_WALL)
+            self.render_background = SceneBackground(
+                config.background,
+                source=Path(config.source),
+                geom_ids=tuple(int(model.geom(name).id) for name in background_geoms),
+                camera_names=tuple(camera.name for camera in config.cameras),
+            )
         self.config = config
         self.indices = indices
+        dr = config.domain_randomization
+        self.use_measured_initial_reference = dr.enabled and dr.dynamics.initial_joint_jitter_deg > 0
         self._reset_epoch = 0
         self._nominal_cam_pos = model.cam_pos.copy()
         self._nominal_cam_quat = model.cam_quat.copy()
         self._nominal_body_pos = model.body_pos.copy()
         self._nominal_body_mass = model.body_mass.copy()
+        self._nominal_body_inertia = model.body_inertia.copy()
         self._nominal_geom_friction = model.geom_friction.copy()
         self._nominal_geom_rgba = model.geom_rgba.copy()
         self._nominal_dof_damping = model.dof_damping.copy()
         self._nominal_light_diffuse = model.light_diffuse.copy()
+        self._nominal_light_direction = model.light_dir.copy()
+        self._nominal_light_castshadow = model.light_castshadow.copy()
+        self._nominal_material_specular = model.mat_specular.copy()
+        self._nominal_material_shininess = model.mat_shininess.copy()
+        self._nominal_material_textures = model.mat_texid.copy()
+        self._nominal_geom_pos = model.geom_pos.copy()
+        self.servo_delay_offsets = (0, 0)
+        self._observation_seed = 0
 
     @property
     def reset_epoch(self) -> int:
@@ -423,6 +584,18 @@ class MarvinSceneBase(CompiledScene):
             )
         return self.gripper_open_total - opening
 
+    def capture_positions(self, positions: tuple[float, ...], capture_seq: int) -> tuple[float, ...]:
+        dr = self.config.domain_randomization
+        scale = dr.dynamics.observation_joint_noise_std_rad
+        if not dr.enabled or scale == 0.0:
+            return positions
+        rng = np.random.default_rng(np.random.SeedSequence([self._observation_seed, capture_seq]))
+        return tuple(
+            position if index % (ARM_JOINT_COUNT + 1) == ARM_JOINT_COUNT
+            else position + float(rng.normal(0.0, scale))
+            for index, position in enumerate(positions)
+        )
+
     def _reset_robot_joints(self) -> None:
         data = self.data
         robot = self.indices.robot
@@ -449,19 +622,31 @@ class MarvinSceneBase(CompiledScene):
         model.cam_quat[:] = self._nominal_cam_quat
         model.body_pos[:] = self._nominal_body_pos
         model.body_mass[:] = self._nominal_body_mass
+        model.body_inertia[:] = self._nominal_body_inertia
         model.geom_friction[:] = self._nominal_geom_friction
         model.geom_rgba[:] = self._nominal_geom_rgba
         model.dof_damping[:] = self._nominal_dof_damping
         model.light_diffuse[:] = self._nominal_light_diffuse
+        model.light_dir[:] = self._nominal_light_direction
+        model.light_castshadow[:] = self._nominal_light_castshadow
+        model.mat_specular[:] = self._nominal_material_specular
+        model.mat_shininess[:] = self._nominal_material_shininess
+        model.mat_texid[:] = self._nominal_material_textures
+        model.geom_pos[:] = self._nominal_geom_pos
+        self.servo_delay_offsets = (0, 0)
 
     def _apply_domain_randomization(self, seed: int) -> None:
         """Restore nominal model arrays and apply deterministic 3-layer DR when enabled."""
         self._restore_nominal_model()
-        dr: DomainRandomizationConfig | None = getattr(self.config, "domain_randomization", None)
-        if dr is None or not dr.enabled:
+        dr = self.config.domain_randomization
+        self.background_seed = None
+        if not dr.enabled:
             return
 
-        rng = np.random.Generator(np.random.PCG64(int(seed)))
+        self._observation_seed = seed
+        self.background_seed = seed
+        geometry_seed, dynamics_seed, visual_seed = np.random.SeedSequence(seed).spawn(3)
+        rng = np.random.default_rng(geometry_seed)
         model = self.model
         data = self.data
 
@@ -487,15 +672,15 @@ class MarvinSceneBase(CompiledScene):
         table_j = float(dr.geometry.table_top_z_jitter_m)
         if table_j > 0.0:
             dz = float(rng.uniform(-table_j, table_j))
-            try:
-                table_id = int(model.body("table").id)
-                model.body_pos[table_id, 2] += dz
-                for qpos_addr in self.object_free_joint_qpos.values():
-                    data.qpos[int(qpos_addr) + 2] += dz
-            except KeyError:
-                pass
+            free_objects = self.object_free_joint_qpos
+            for name in self.support_body_names:
+                if name not in free_objects:
+                    model.body(name).pos[2] += dz
+            for qpos_addr in free_objects.values():
+                data.qpos[int(qpos_addr) + 2] += dz
 
         # 2. Dynamics layer: friction, object masses, and arm joint damping.
+        rng = np.random.default_rng(dynamics_seed)
         fric_lo, fric_hi = dr.dynamics.friction_scale_range
         if fric_lo != 1.0 or fric_hi != 1.0:
             scale = float(rng.uniform(fric_lo, fric_hi))
@@ -504,12 +689,12 @@ class MarvinSceneBase(CompiledScene):
         mass_lo, mass_hi = dr.dynamics.object_mass_scale_range
         if mass_lo != 1.0 or mass_hi != 1.0:
             for obj_name in self.contact_object_names:
-                try:
-                    bid = int(model.body(obj_name).id)
-                    model.body_mass[bid] *= float(rng.uniform(mass_lo, mass_hi))
-                except KeyError:
-                    pass
-            mujoco.mj_setConst(model, data)
+                body = model.body(obj_name)
+                scale = float(rng.uniform(mass_lo, mass_hi))
+                body.mass[:] *= scale
+                body.inertia[:] *= scale
+            # Updating derived constants uses qpos0 internally. Preserve the episode pose.
+            mujoco.mj_setConst(model, mujoco.MjData(model))
 
         damp_lo, damp_hi = dr.dynamics.joint_damping_scale_range
         if damp_lo != 1.0 or damp_hi != 1.0:
@@ -518,7 +703,27 @@ class MarvinSceneBase(CompiledScene):
                 for dof_addr in robot.arm_joint_dof[side]:
                     model.dof_damping[dof_addr] *= float(rng.uniform(damp_lo, damp_hi))
 
+        angle = math.radians(dr.dynamics.initial_joint_jitter_deg)
+        if angle > 0.0:
+            robot = self.indices.robot
+            ranges = {int(address): bounds for address, bounds in zip(
+                model.jnt_qposadr, model.jnt_range, strict=True
+            )}
+            for side, _ in SIDES:
+                for address, actuator in zip(
+                    robot.arm_joint_qpos[side], robot.arm_actuator_ids[side], strict=True
+                ):
+                    value = np.clip(data.qpos[address] + rng.uniform(-angle, angle), *ranges[address])
+                    data.qpos[address] = data.ctrl[actuator] = value
+        arm_jitter = dr.dynamics.arm_delay_jitter_steps
+        gripper_jitter = dr.dynamics.gripper_delay_jitter_steps
+        self.servo_delay_offsets = (
+            int(rng.integers(-arm_jitter, arm_jitter + 1)),
+            int(rng.integers(-gripper_jitter, gripper_jitter + 1)),
+        )
+
         # 3. Visual layer: directional light intensity and free object albedo.
+        rng = np.random.default_rng(visual_seed)
         light_j = float(dr.visual.light_diffuse_jitter)
         if light_j > 0.0:
             for lid in range(int(model.nlight)):
@@ -526,6 +731,35 @@ class MarvinSceneBase(CompiledScene):
                 model.light_diffuse[lid] = np.clip(
                     model.light_diffuse[lid] + delta, 0.05, 1.0
                 )
+        direction_jitter = math.tan(math.radians(dr.visual.light_direction_jitter_deg))
+        if direction_jitter > 0.0:
+            for direction in model.light_dir:
+                offset = rng.uniform(-direction_jitter, direction_jitter, size=3)
+                offset -= np.dot(offset, direction) * direction
+                changed = direction + offset / math.sqrt(3.0)
+                direction[:] = changed / np.linalg.norm(changed)
+        color_jitter = dr.visual.light_color_jitter
+        if color_jitter > 0.0:
+            for light in model.light_diffuse:
+                temperature = rng.uniform(-color_jitter, color_jitter)
+                light[:] = np.clip(light * (1.0 + np.array([temperature, 0.0, -temperature])), 0.0, 1.0)
+        if dr.visual.key_light_shadow_probability < 1.0:
+            model.light_castshadow[model.light("key_light").id] = (
+                rng.random() < dr.visual.key_light_shadow_probability
+            )
+        reflectance = dr.visual.table_reflectance_jitter
+        if reflectance > 0.0:
+            table = model.material(_TABLE_MATERIAL).id
+            model.mat_specular[table] = np.clip(model.mat_specular[table] + rng.uniform(-reflectance, reflectance), 0, 1)
+            model.mat_shininess[table] = np.clip(model.mat_shininess[table] + rng.uniform(-reflectance, reflectance), 0, 1)
+        if dr.visual.table_textures:
+            texture_index = int(rng.integers(len(dr.visual.table_textures)))
+            texture = model.texture(f"table_dr_{texture_index}").id
+            model.mat_texid[model.material(_TABLE_MATERIAL).id, mujoco.mjtTextureRole.mjTEXROLE_RGB] = texture
+        for index in range(dr.visual.distractor_count):
+            geom = model.geom(f"table_distractor_{index}")
+            geom.pos[:2] += rng.uniform(-.01, .01, size=2)
+            geom.rgba[:3] = rng.uniform(.2, .75, size=3)
 
         rgba_j = float(dr.visual.object_rgba_jitter)
         if rgba_j > 0.0:

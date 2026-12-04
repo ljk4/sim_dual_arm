@@ -91,6 +91,7 @@ class MarvinBinding:
     tcp_site_ids: Mapping[str, int]
     pad_site_ids: Mapping[str, Mapping[str, int]]
     finger_pad_body_ids: Mapping[str, tuple[int, int]]
+    finger_pad_geom_ids: Mapping[str, tuple[int, int]]
     arm_collision_body_ids: Mapping[str, tuple[int, ...]]
     hand_body_ids: Mapping[str, int]
     base_body_id: int
@@ -652,6 +653,7 @@ def bind_marvin_robot(
     tcp_sites: dict[str, int] = {}
     pad_sites: dict[str, dict[str, int]] = {}
     finger_pad_bodies: dict[str, tuple[int, int]] = {}
+    finger_pad_geoms: dict[str, tuple[int, int]] = {}
     arm_collision_bodies: dict[str, tuple[int, ...]] = {}
     hand_bodies: dict[str, int] = {}
     for public_side, prefix in SIDES:
@@ -719,6 +721,10 @@ def bind_marvin_robot(
             int(model.body(f"Arm_{prefix}_finger1").id),
             int(model.body(f"Arm_{prefix}_finger2").id),
         )
+        finger_pad_geoms[public_side] = (
+            int(model.geom(f"Arm_{prefix}_finger1_pad").id),
+            int(model.geom(f"Arm_{prefix}_finger2_pad").id),
+        )
         arm_collision_bodies[public_side] = tuple(
             int(model.body(f"Arm_{prefix}{i}_Link").id) for i in range(1, ARM_JOINT_COUNT + 1)
         ) + (
@@ -739,6 +745,7 @@ def bind_marvin_robot(
         tcp_site_ids=MappingProxyType(tcp_sites),
         pad_site_ids=MappingProxyType(pad_sites),
         finger_pad_body_ids=MappingProxyType(finger_pad_bodies),
+        finger_pad_geom_ids=MappingProxyType(finger_pad_geoms),
         arm_collision_body_ids=MappingProxyType(arm_collision_bodies),
         hand_body_ids=MappingProxyType(hand_bodies),
         base_body_id=base_id,

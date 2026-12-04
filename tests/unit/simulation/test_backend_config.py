@@ -65,7 +65,7 @@ def test_valid_config_resolves_every_path_against_the_config_file(tmp_path):
     assert config.stream_path == (path.parent / "marvin_stream.yaml").resolve()
     assert config.follower_path == (path.parent / "marvin_follower.yaml").resolve()
     assert config.namespace == "/robot"
-    assert config.capture_hz == 20.0
+    assert config.capture_hz == 30.0
     assert config.owner_queue_capacity == 64
 
 
@@ -81,7 +81,7 @@ def test_visualization_can_be_disabled_without_disabling_cameras(tmp_path):
     document["robot"]["visualization_enabled"] = False
     config = load_backend_config(write_document(tmp_path, document))
     assert config.visualization_enabled is False
-    assert config.capture_hz == 20.0
+    assert config.capture_hz == 30.0
 
 
 def test_unknown_key_is_rejected(tmp_path):
@@ -103,7 +103,7 @@ def test_unknown_nested_key_is_rejected(tmp_path):
 def test_duplicate_key_is_rejected(tmp_path):
     path = write_document(tmp_path, document_with_paths())
     text = path.read_text(encoding="utf-8").replace(
-        "  capture_hz: 20.0\n", "  capture_hz: 20.0\n  capture_hz: 10.0\n"
+        "  capture_hz: 30.0\n", "  capture_hz: 30.0\n  capture_hz: 10.0\n"
     )
     path.write_text(text, encoding="utf-8")
     with pytest.raises(BackendConfigError) as caught:

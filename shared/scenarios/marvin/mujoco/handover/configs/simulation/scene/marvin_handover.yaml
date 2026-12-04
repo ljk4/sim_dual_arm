@@ -59,7 +59,6 @@ task:
     size_xy: [0.60, 1.00]
     top_z: 0.725
     thickness: 0.05
-    rgba: [0.55, 0.45, 0.32, 1.0]
   block:
     name: block
     half_extents: [0.03, 0.10, 0.03]
@@ -81,7 +80,7 @@ task:
     yaw_deg: 0.0
     rgba: [0.18, 0.38, 0.82, 1.0]
   camera_mount:
-    position: [0.106239, 0.042154, 1.211288]
+    position: [0.106347, 0.040486, 1.211666]
 
 cameras:
   # Camera looks along its local -Z axis with local +Y up.  All poses are
@@ -89,21 +88,21 @@ cameras:
   cam_high:
     parent: camera_mount
     position: [0.0, 0.0, 0.0]
-    quaternion_wxyz: [0.623173, 0.326587, -0.350394, -0.61824]
+    quaternion_wxyz: [0.622968, 0.327451, -0.349322, -0.618596]
     fovy: 42.0
-    width: 320
-    height: 240
+    width: 640
+    height: 480
   cam_left_wrist:
     parent: Arm_L_gripper_base
-    position: [0.022592, -0.124541, 0.08071]
-    quaternion_wxyz: [0.001718, 0.015836, 0.503093, 0.864085]
+    position: [0.021865, -0.124958, 0.081202]
+    quaternion_wxyz: [0.000915, 0.015489, 0.502597, 0.864381]
     fovy: 60.0
-    width: 320
-    height: 240
+    width: 640
+    height: 480
   cam_right_wrist:
     parent: Arm_R_gripper_base
-    position: [-0.007821, -0.114612, -0.087427]
-    quaternion_wxyz: [0.493511, -0.868816, -0.023273, -0.032611]
+    position: [-0.007971, -0.114229, -0.087297]
+    quaternion_wxyz: [0.493805, -0.868649, -0.023478, -0.032484]
     fovy: 60.0
-    width: 320
-    height: 240
+    width: 640
+    height: 480

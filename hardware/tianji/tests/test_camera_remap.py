@@ -22,13 +22,13 @@ from robot_backend_hardware.tianji.calibration.handeye_charuco import (
 
 
 def test_pinhole_matrix_matches_mujoco_convention() -> None:
-    K = build_pinhole_matrix(320, 240, 55.0)
-    expected_fy = 240.0 / (2.0 * math.tan(math.radians(55.0) / 2.0))
+    K = build_pinhole_matrix(640, 480, 55.0)
+    expected_fy = 480.0 / (2.0 * math.tan(math.radians(55.0) / 2.0))
     assert K.shape == (3, 3)
     assert K[0, 0] == pytest.approx(expected_fy)
     assert K[1, 1] == pytest.approx(expected_fy)
-    assert K[0, 2] == pytest.approx(160.0)
-    assert K[1, 2] == pytest.approx(120.0)
+    assert K[0, 2] == pytest.approx(320.0)
+    assert K[1, 2] == pytest.approx(240.0)
 
 
 def test_undistort_and_fov_remap_restores_ideal_pinhole() -> None:

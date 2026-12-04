@@ -15,8 +15,8 @@ class PinholeRemapConfig(DeviceSettings):
     """Configuration for undistorting and resampling camera frames to simulation pinhole."""
 
     enabled: bool = True
-    target_width: int = Field(default=320, gt=0)
-    target_height: int = Field(default=240, gt=0)
+    target_width: int = Field(default=640, gt=0)
+    target_height: int = Field(default=480, gt=0)
     target_fovy_deg: float = Field(gt=1.0, lt=179.0)
 
 

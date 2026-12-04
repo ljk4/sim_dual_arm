@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, cast
 
 from robot_contracts.io import canonical_sha256
-from robot_contracts.models import ContractError, RobotProfile
+from robot_contracts.models import ContractError, RobotProfile, RunContext
+from robot_contracts.task_state import TaskState
 
 from robot_backend_sim.common.tasks.base import (
     CAPTURE_HISTORY_LIMIT,
@@ -22,7 +23,8 @@ from robot_backend_sim.marvin.handover.observation import (
     capture_handover_observation,
     make_handover_binding,
 )
-from robot_backend_sim.marvin.handover.plan import HandoverLayout, layout_from_config
+from robot_backend_sim.marvin.handover.plan import HandoverLayout, layout_from_scene
+from robot_backend_sim.marvin.handover.scene import MarvinScene
 from robot_backend_sim.marvin.handover.task_config import (
     HandoverTaskConfig,
     load_handover_task_config,
@@ -55,6 +57,7 @@ class HandoverTaskPlugin(BaseTeacherTaskPlugin):
         self._binding: HandoverBinding | None = None
         self._layout: HandoverLayout | None = None
         self._runtime: HandoverTaskRuntime | None = None
+        self._bound_scene: MarvinScene | None = None
         self._robot: Any = None
         self._robot_geometry: Any = None
         self._object_addresses: dict[str, int] = {}
@@ -91,24 +94,54 @@ class HandoverTaskPlugin(BaseTeacherTaskPlugin):
         return None
 
     def bind_scene(self, scene: object) -> None:
-        config = self._scene_config
-        if config is None:
+        if self._scene_config is None:
             raise _error("SCENE_NOT_READY", "handover plugin has no scene recipe")
-        address = int(scene.object_free_joint_qpos[config.task.block.name])  # type: ignore[attr-defined]
-        layout = layout_from_config(config, scene.data.qpos, address)  # type: ignore[attr-defined]
-        binding = make_handover_binding(
-            scene, scene.indices.robot, layout=layout  # type: ignore[attr-defined]
-        )
+        handover_scene = cast(MarvinScene, scene)
+        layout = layout_from_scene(handover_scene)
+        binding = make_handover_binding(handover_scene, handover_scene.indices.robot, layout=layout)
+        self._bound_scene = handover_scene
         self._binding = binding
         self._layout = layout
-        self._robot = scene.indices.robot  # type: ignore[attr-defined]
-        self._robot_geometry = scene.robot_geometry  # type: ignore[attr-defined]
+        self._robot = handover_scene.indices.robot
+        self._robot_geometry = handover_scene.robot_geometry
         self._object_addresses = {
             name: int(value)
-            for name, value in scene.object_free_joint_qpos.items()  # type: ignore[attr-defined]
+            for name, value in handover_scene.object_free_joint_qpos.items()
         }
-        self._support_body_names = tuple(scene.support_body_names)  # type: ignore[attr-defined]
-        self._runtime = HandoverTaskRuntime(self.config, binding, layout)
+        self._support_body_names = handover_scene.support_body_names
+        if self._runtime is None:
+            self._runtime = HandoverTaskRuntime(self.config, binding, layout)
+        else:
+            self._runtime.binding = binding
+            self._runtime.layout = layout
+
+    def reset(self, reason: str) -> TaskState:
+        if self._bound_scene is not None:
+            self.bind_scene(self._bound_scene)
+        return super().reset(reason)
+
+    def _build_prepare_snapshot(
+        self,
+        *,
+        context: RunContext,
+        task_epoch: int,
+        sim_time_ns: int,
+        capture_seq: int,
+        qpos: tuple[float, ...],
+        seed: int,
+        controller_command_id: str,
+    ) -> HandoverSnapshot:
+        assert self._layout is not None
+        return HandoverSnapshot(
+            context=context,
+            task_epoch=task_epoch,
+            sim_time_ns=sim_time_ns,
+            capture_seq=capture_seq,
+            qpos=qpos,
+            seed=seed,
+            controller_command_id=controller_command_id,
+            table_top_z=self._layout.table_top_z,
+        )
 
     def _cached_prepare_duration_s(self, fact: Any) -> float:
         return float(fact.plan_duration_s)

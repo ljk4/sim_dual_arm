@@ -28,6 +28,7 @@ from dual_arm_runtime.offline.export.export_quality import (  # noqa: E402
 from dual_arm_runtime.offline.export.label_export import (  # noqa: E402
     AppliedBlock,
     BrakeInterval,
+    EXPECTED_OBSERVATION_PERIOD_NS,
     ObservationFact,
     RawPrediction,
     build_labels,
@@ -152,6 +153,8 @@ def _consume_message(
         metadata.setdefault("activities", []).append((int(value["backend_time_ns"]), value))
     elif topic == "/runtime/observation_index":
         _consume_index(message, metadata)
+    elif topic == f"{root}/info":
+        metadata["control_grid_ns"] = int(message.control_grid_ns)
     elif topic == f"{root}/state":
         _consume_state(message, metadata)
     elif topic.startswith(f"{root}/cameras/") and topic.endswith("/frame"):
@@ -183,6 +186,7 @@ def _read_metadata(recording: Path, root: str) -> dict[str, Any]:
     try:
         required = {
             "/runtime/teleop_state",
+            f"{root}/info",
             f"{root}/state",
             f"{root}/follower_references",
             f"{root}/control_events",
@@ -358,6 +362,7 @@ def _build(
     max_labels: int,
     profile: RobotProfile,
     phases: list[str] | None = None,
+    period_ns: int = EXPECTED_OBSERVATION_PERIOD_NS,
 ) -> tuple[
     list[dict[str, Any]],
     list[RawPrediction],
@@ -379,6 +384,9 @@ def _build(
         raw_by_chunk,
         max_labels=max_labels,
         profile=profile,
+        lead_ns=period_ns,
+        expected_period_ns=period_ns,
+        control_grid_ns=metadata.get("control_grid_ns") or 1,
     )
     gate_by_chunk = chunk_gate_metadata(runtime_events)
     if gate_by_chunk:
@@ -487,7 +495,8 @@ def _trajectory_flags(
     quality: dict[str, Any],
 ) -> None:
     continuous = bool(rows) and all(
-        right["observation_backend_time_ns"] - left["observation_backend_time_ns"] == 50_000_000
+        right["observation_backend_time_ns"] - left["observation_backend_time_ns"]
+        == left["observation_period_ns"]
         for left, right in zip(rows, rows[1:], strict=False)
     )
     complete_rgb = bool(rows) and all(set(row["rgb"]) == set(camera_names) for row in rows)
@@ -496,7 +505,7 @@ def _trajectory_flags(
     quality["qualified"] = quality["qualified"] and quality["trajectory_qualified"]
     if not quality["trajectory_qualified"]:
         quality["failure_reasons"].append(
-            "training labels or RGB do not form a continuous 20 Hz segment"
+            "training labels or RGB do not form a continuous capture segment"
         )
 
 
@@ -635,6 +644,10 @@ def main(argv: list[str] | None = None) -> int:
             metadata["activities"],
             profile=profile,
             max_labels=max_labels,
+            period_ns=int(recipe.get("observation", {}).get(
+                "capture_period_ns", EXPECTED_OBSERVATION_PERIOD_NS
+            )),
+            control_grid_ns=metadata.get("control_grid_ns") or 1,
         )
         add_ee_pose_columns(rows, configuration["teleop_settings"], profile.joint_names)
     else:
@@ -645,6 +658,9 @@ def main(argv: list[str] | None = None) -> int:
             max_labels,
             profile,
             phases,
+            period_ns=int(recipe.get(action_source, {}).get(
+                "action_period_ns", EXPECTED_OBSERVATION_PERIOD_NS
+            )),
         )
     rgb_index = write_images(
         metadata["frames"],

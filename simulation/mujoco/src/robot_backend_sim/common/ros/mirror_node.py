@@ -17,6 +17,7 @@ import sys
 import threading
 import time
 import uuid
+from array import array
 from pathlib import Path
 from typing import Any
 
@@ -80,8 +81,8 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--rate",
         type=float,
-        default=20.0,
-        help="mirror render/publish rate in Hz (default: 20.0)",
+        default=30.0,
+        help="mirror render/publish rate in Hz (default: 30.0)",
     )
     parser.add_argument(
         "--no-visualization",
@@ -149,6 +150,8 @@ class MuJoCoMirrorNode(Node):
                 profile.camera_names,
                 width=int(first_cam.width),
                 height=int(first_cam.height),
+                background=scene.render_background,
+                copy_model=scene.background_seed is not None,
             )
 
         self._info_pub = self.create_publisher(BackendInfo, f"{self._root}/info", INFO_QOS)
@@ -229,7 +232,9 @@ class MuJoCoMirrorNode(Node):
         else:
             synced = self._io.measure().positions
 
-        snapshot = capture_snapshot(self._scene.model, self._scene.data)
+        snapshot = capture_snapshot(
+            self._scene.model, self._scene.data, background_seed=self._scene.background_seed
+        )
         if self._visual_pub is not None:
             self._visual_pub.publish(Float64MultiArray(data=snapshot.state.tolist()))
 
@@ -265,6 +270,8 @@ class MuJoCoMirrorNode(Node):
         for camera in self._profile.cameras:
             frame = frames[camera.name]
             header = Header(stamp=stamp_msg, frame_id=camera.frame_id)
+            payload = array("B")
+            payload.frombytes(frame.data)
             image = Image(
                 header=header,
                 height=camera.height,
@@ -272,7 +279,7 @@ class MuJoCoMirrorNode(Node):
                 encoding="rgb8",
                 is_bigendian=0,
                 step=camera.width * 3,
-                data=frame.tobytes(order="C"),
+                data=payload,
             )
             fx, fy, cx, cy = self._calibrations[camera.name]
             info = CameraInfo(

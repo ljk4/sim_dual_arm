@@ -44,42 +44,42 @@ quality:
       object: source
       phases: [pregrasp, grasp, close, lift, open, retreat, stable]
       mode: required
-      min_pixels: 32
+      min_pixels: 128
     - camera: cam_high
       object: source
       phases: [transport, lower]
       mode: record_only
-      min_pixels: 32
+      min_pixels: 128
     - camera: cam_high
       object: target
       phases: *stack_phases
       mode: required
-      min_pixels: 64
+      min_pixels: 256
     - camera: cam_right_wrist
       object: source
       phases: [grasp, close, lift, transport, lower, open]
       mode: required
-      min_pixels: 64
+      min_pixels: 256
     - camera: cam_right_wrist
       object: source
       phases: [pregrasp, retreat, stable]
       mode: record_only
-      min_pixels: 16
+      min_pixels: 64
     - camera: cam_right_wrist
       object: target
       phases: [transport, lower]
       mode: required
-      min_pixels: 32
+      min_pixels: 128
     - camera: cam_right_wrist
       object: target
       phases: [pregrasp, grasp, close, lift, open, retreat, stable]
       mode: record_only
-      min_pixels: 16
+      min_pixels: 64
     - camera: cam_high
       object: table
       phases: *stack_phases
       mode: record_only
-      min_pixels: 4096
+      min_pixels: 16384
 
 export:
   max_labels: 1400

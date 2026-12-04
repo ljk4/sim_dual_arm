@@ -13,8 +13,10 @@ from dual_arm_runtime.runtime_config import follower_limits, load_runtime_config
 from dual_arm_runtime.simulation.teacher_source import TeacherStreamRunner, TeacherTargetSource
 from dual_arm_runtime.target_source import Prediction
 from robot_contracts.action_chunks import ChunkAnchor
-from robot_contracts.models import ContractError, RunContext, Target
+from robot_contracts.capture_clock import sample_duration_ns
+from robot_contracts.models import ContractError, RunContext
 from robot_contracts.trajectory.spline import ReferenceSample
+from robot_trajectory.trajectory_generation import generate_follower_plan
 from scenario_fixtures import MARVIN_SHARED_PROFILES
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -25,11 +27,11 @@ MODEL_DIGEST = "a" * 64
 
 class _Image:
     def __init__(self, camera):
-        self.width = 320
-        self.height = 240
+        self.width = camera.width
+        self.height = camera.height
         self.encoding = "rgb8"
-        self.step = 960
-        self.data = b"\x01" * (320 * 240 * 3)
+        self.step = self.width * 3
+        self.data = b"\x01" * (self.step * self.height)
         self.header = SimpleNamespace(frame_id=camera.frame_id)
 
 
@@ -42,9 +44,10 @@ class _Payload:
 
 
 class _IO:
-    def __init__(self, profile, context=None):
+    def __init__(self, profile, context=None, *, period_ns=50_000_000):
         self.profile = profile
         self.context = context
+        self.period_ns = period_ns
         self.count = 0
         self.commands = []
         self.references = []
@@ -55,7 +58,7 @@ class _IO:
 
     def wait_observation(self, after, timeout, stop):
         self.count += 1
-        stamp = 1_000_000_000 + (self.count - 1) * 50_000_000
+        stamp = 1_000_000_000 + sample_duration_ns(self.period_ns, self.count - 1)
         state = SimpleNamespace(
             joints=SimpleNamespace(
                 name=list(self.profile.joint_names),
@@ -222,6 +225,15 @@ def policy_configuration(tmp_path, *, settle_ns, startup_timeout_s=None):
     return load_runtime_configuration(path, ROOT)
 
 
+def _one_second_follower_config(tmp_path):
+    source = MARVIN_SHARED_PROFILES / "control/marvin_follower_inference.yaml"
+    document = yaml.safe_load(source.read_text(encoding="utf-8"))
+    document["target_count"] = 20
+    path = tmp_path / "follower.yaml"
+    path.write_text(yaml.safe_dump(document), encoding="utf-8")
+    return path
+
+
 def _runner(configuration, io, control, log=None, *, stop=None, clock=None):
     profile = configuration.profile
     context = RunContext("marvin", profile.digest, "backend", "sim", 1, "episode", 1)
@@ -301,6 +313,40 @@ def test_eight_chunks_use_fresh_captures_keep_raw_60_and_settle_only_last(tmp_pa
         for command in io.commands
     )
     assert all(command.trajectory.targets[0].time_ns == 50_000_000 for command in io.commands)
+
+
+@pytest.mark.parametrize("grid_ns", [2_000_000, 10_000_000])
+@pytest.mark.parametrize(("count", "duration_ns"), [(15, 500_000_000), (30, 1_000_000_000)])
+def test_30hz_policy_window_ends_on_the_control_grid(tmp_path, grid_ns, count, duration_ns):
+    configuration = policy_configuration(tmp_path, settle_ns=0)
+    recipe = configuration.recipe
+    policy = recipe.policy.model_copy(update={"action_period_ns": 33_333_333})
+    follower = recipe.follower.model_copy(update={"target_count": count, "duration_grid_ns": grid_ns})
+    configuration = configuration.model_copy(update={
+        "recipe": recipe.model_copy(update={"policy": policy, "follower": follower}),
+    })
+    profile = configuration.profile
+    io = _IO(profile)
+    control = _Control(profile)
+    runner = _runner(configuration, io, control)
+    observation = io.wait_observation(0, 2.0, threading.Event())
+    anchor = control.get_anchor(observation.context).model_copy(update={
+        "start_backend_time_ns": observation.stamp_ns + 70_000_000,
+    })
+    prediction = Prediction(
+        context=observation.context,
+        observation_id=observation.observation_id,
+        joint_names=profile.joint_names,
+        times_from_observation_ns=tuple((index + 1) * 33_333_333 for index in range(60)),
+        positions=(profile.initial_positions,) * 60,
+        target_count=60,
+        chunk_digest="test-prediction",
+    )
+    request, _ = runner._request(observation, anchor, prediction, 1, "request", final=False)
+    plan = generate_follower_plan(request, profile, follower_limits(configuration, [1.0] * 16))
+    assert len(request.trajectory.targets) == 60
+    assert request.window.selected_indices[0] == 2
+    assert request.window.end_time_ns == plan.duration_ns == duration_ns
 
 
 @pytest.mark.parametrize("task_start_ns", [999_999_999, 1_000_000_000, 1_050_000_000])
@@ -619,9 +665,13 @@ def test_gripper_transition_is_retimed_before_submission(tmp_path):
 def test_teacher_targets_are_not_rewritten_by_policy_adaptation():
     configuration = load_runtime_configuration(TEACHER_CONFIG, ROOT)
     assert configuration.recipe.action_source == "teacher"
+    teacher = configuration.recipe.teacher
+    follower = configuration.recipe.follower
+    assert teacher.action_period_ns == 33_333_333
+    assert follower.target_count == 15
     profile = configuration.profile
     context = RunContext(profile.robot_id, profile.digest, "backend", "sim", 1, "episode", 1)
-    io = _IO(profile, context)
+    io = _IO(profile, context, period_ns=teacher.action_period_ns)
     control = _Control(profile)
     observation = io.wait_observation(0, 1.0, threading.Event())
     anchor = control.get_anchor(context)
@@ -639,7 +689,7 @@ def test_teacher_targets_are_not_rewritten_by_policy_adaptation():
         anchor.robot_profile_hash,
     )
     points = []
-    for _ in range(60):
+    for _ in range(teacher.chunk_size):
         point = list(profile.initial_positions)
         point[axis] = 0.079865
         points.append(tuple(point))
@@ -647,9 +697,11 @@ def test_teacher_targets_are_not_rewritten_by_policy_adaptation():
         context=context,
         observation_id=observation.observation_id,
         joint_names=profile.joint_names,
-        times_from_observation_ns=tuple((index + 1) * 50_000_000 for index in range(60)),
+        times_from_observation_ns=tuple(
+            step * teacher.action_period_ns for step in range(1, teacher.chunk_size + 1)
+        ),
         positions=tuple(points),
-        target_count=configuration.recipe.follower.target_count,
+        target_count=follower.target_count,
         chunk_digest="teacher-original-chunk",
     )
 
@@ -660,9 +712,9 @@ def test_teacher_targets_are_not_rewritten_by_policy_adaptation():
 
     source = _StaticTeacherSource(
         object(),
-        configuration.recipe.teacher,
+        teacher,
         profile,
-        target_count=configuration.recipe.follower.target_count,
+        target_count=follower.target_count,
         task_seed=10000,
     )
     log = _Log()
@@ -682,13 +734,10 @@ def test_teacher_targets_are_not_rewritten_by_policy_adaptation():
     assert runner._kind() == "teacher"
     runner._run_chunk(1, observation, anchor, prediction)
 
-    original = tuple(
-        Target(time_ns, positions)
-        for time_ns, positions in zip(
-            prediction.times_from_observation_ns, prediction.positions, strict=True)
-    )
     submitted = io.commands[-1]
-    assert submitted.trajectory.targets == original
+    assert tuple(target.positions for target in submitted.trajectory.targets) == prediction.positions
+    assert submitted.window.end_time_ns == sample_duration_ns(teacher.action_period_ns, 15)
+    assert submitted.window.end_time_ns == 500_000_000
     assert submitted.trajectory.joint_names == prediction.joint_names
     assert submitted.anchor == anchor
     assert submitted.trajectory.command_id == "episode-teacher"
@@ -719,7 +768,7 @@ def test_teacher_targets_are_not_rewritten_by_policy_adaptation():
     with pytest.raises(ContractError) as error:
         rejecting._run_chunk(1, observation, anchor, prediction)
     assert error.value.reason == "FOLLOWER_DEVIATION_EXCEEDED"
-    assert io.commands[-1].trajectory.targets == original
+    assert io.commands[-1].trajectory.targets == submitted.trajectory.targets
     assert not [event for event, _ in rejecting_log.events
                 if event == "follower.chunk_retimed"]
 
@@ -935,9 +984,7 @@ def test_wait_advance_preserves_timestamps_and_prefers_newest_active_prediction(
         "control_constraints",
     ):
         value[field] = str((POLICY_CONFIG.parent / value[field]).resolve())
-    value["follower_config"] = str(
-        MARVIN_SHARED_PROFILES / "control/marvin_follower_inference.yaml"
-    )
+    value["follower_config"] = str(_one_second_follower_config(tmp_path))
     value["policy"]["startup_settle_sim_ns"] = 0
     value["policy"]["async_inference"] = False
     value["policy"]["prefetch_lead_ns"] = 200_000_000
@@ -1120,9 +1167,7 @@ def test_async_inference_bridges_from_cached_horizon_when_first_chunk_rpc_stalls
         "control_constraints",
     ):
         value[field] = str((POLICY_CONFIG.parent / value[field]).resolve())
-    value["follower_config"] = str(
-        MARVIN_SHARED_PROFILES / "control/marvin_follower_inference.yaml"
-    )
+    value["follower_config"] = str(_one_second_follower_config(tmp_path))
     value["policy"]["startup_settle_sim_ns"] = 0
     value["policy"]["async_inference"] = True
     value["policy"]["prefetch_lead_ns"] = 200_000_000

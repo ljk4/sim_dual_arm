@@ -59,13 +59,13 @@ def _simulation_recipe(scenario, shared: Path) -> Path:
     return path
 
 
-def _follower_document(profile: dict) -> dict:
+def _follower_document(profile: dict, target_count: int) -> dict:
     names = [joint["name"] for joint in profile["joints"]]
     return {
         "joint_names": names,
-        "target_count": 10,
+        "target_count": target_count,
         "max_target_deviations": [0.1] * len(names),
-        "max_terminal_tail_duration_s": 0.5,
+        "max_terminal_tail_duration_s": 1.0,
     }
 
 
@@ -73,7 +73,8 @@ def _runtime_recipe(scenario, action_source: str, *, budget_ns: int = 30_000_000
     profile = json.loads((scenario.root / "profiles/robot.json").read_text())
     control = _touch(scenario.root / "profiles/control.yaml")
     follower = scenario.root / "profiles/follower.yaml"
-    follower.write_text(yaml.safe_dump(_follower_document(profile)))
+    target_count = 15 if action_source == "teacher" else 30
+    follower.write_text(yaml.safe_dump(_follower_document(profile, target_count)))
     template = RUNTIME_TEACHER if action_source == "teacher" else RUNTIME_POLICY
     document = yaml.safe_load(template.read_text())
     document["robot_profile"] = str(scenario.root / "profiles/robot.json")
@@ -95,7 +96,7 @@ def _teacher_task(scenario, *, duration_s: float = 30.0) -> None:
         yaml.safe_dump(
             {
                 "success": {"max_task_sim_duration_s": duration_s},
-                "teacher": {"chunk_size": 60, "action_period_ns": 50_000_000},
+                "teacher": {"chunk_size": 60, "action_period_ns": 33_333_333},
             }
         )
     )

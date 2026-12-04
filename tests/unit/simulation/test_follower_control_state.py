@@ -33,7 +33,10 @@ PROFILE = load_profile(
     ROOT / "shared/common/interfaces/schemas",
 )
 CONTROL = load_control_config(MARVIN_SHARED_PROFILES / "control/marvin_control.yaml")
-FOLLOWER = load_follower_config(MARVIN_SHARED_PROFILES / "control/marvin_follower.yaml")
+FOLLOWER = replace(
+    load_follower_config(MARVIN_SHARED_PROFILES / "control/marvin_follower.yaml"),
+    target_count=10,
+)
 BASE = PROFILE.initial_positions
 JOINT_COUNT = len(BASE)
 GRID_NS = 2_000_000

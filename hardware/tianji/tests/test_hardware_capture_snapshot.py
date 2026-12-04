@@ -44,7 +44,7 @@ def test_capture_queues_atomic_context_and_feedback_without_nested_locks():
     node = object.__new__(HardwareBackendNode)
     node.execution = execution
     node.port = SimpleNamespace(read=lambda: ((0.0,), (0.0,)), apply=lambda _q: None,
-                                capture=lambda: {})
+                                capture_hz=30, capture=lambda **_options: {})
     node._closing = closing
     node._capture_lock = CaptureLock()
     node._captures = deque()

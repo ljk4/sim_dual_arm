@@ -33,7 +33,6 @@ service:
   max_sessions: 8
   max_open_requests: 128
   max_request_cache: 128
-  # 60 x 50 ms targets span 50 ms .. 3000 ms.
   predict_deadline_s: 3.0
   open_deadline_s: 5.0
   close_deadline_s: 5.0

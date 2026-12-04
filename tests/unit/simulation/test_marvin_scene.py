@@ -255,10 +255,17 @@ def test_domain_randomization_is_deterministic_per_seed_and_non_cumulative(confi
                     friction_scale_range=(0.8, 1.2),
                     object_mass_scale_range=(0.9, 1.1),
                     joint_damping_scale_range=(0.85, 1.15),
+                    initial_joint_jitter_deg=3.0,
+                    arm_delay_jitter_steps=2,
+                    gripper_delay_jitter_steps=3,
                 ),
                 visual=DomainVisualConfig(
                     light_diffuse_jitter=0.1,
                     object_rgba_jitter=0.05,
+                    light_direction_jitter_deg=5.0,
+                    light_color_jitter=0.12,
+                    key_light_shadow_probability=0.0,
+                    table_reflectance_jitter=0.03,
                 ),
             )
         }
@@ -267,8 +274,21 @@ def test_domain_randomization_is_deterministic_per_seed_and_non_cumulative(confi
     dr_scene.reset(42)
     cam_pos_42 = dr_scene.model.cam_pos.copy()
     fric_42 = dr_scene.model.geom_friction.copy()
+    qpos_42 = dr_scene.data.qpos.copy()
+    delay_42 = dr_scene.servo_delay_offsets
+    direction_42 = dr_scene.model.light_dir.copy()
+    block_id = dr_scene.model.body(dr_scene.contact_object_names[0]).id
+    nominal = build_marvin_scene(config)
+    mass_ratio = dr_scene.model.body_mass[block_id] / nominal.model.body_mass[block_id]
+    np.testing.assert_allclose(dr_scene.model.body_inertia[block_id], nominal.model.body_inertia[block_id] * mass_ratio)
+    assert 0.9 <= mass_ratio <= 1.1
+    assert not np.array_equal(qpos_42, nominal.data.qpos)
+    assert not dr_scene.model.light_castshadow.any()
     dr_scene.reset(43)
     assert not np.allclose(dr_scene.model.cam_pos, cam_pos_42)
     dr_scene.reset(42)
     np.testing.assert_allclose(dr_scene.model.cam_pos, cam_pos_42)
     np.testing.assert_allclose(dr_scene.model.geom_friction, fric_42)
+    np.testing.assert_array_equal(dr_scene.data.qpos, qpos_42)
+    np.testing.assert_array_equal(dr_scene.model.light_dir, direction_42)
+    assert dr_scene.servo_delay_offsets == delay_42

@@ -481,22 +481,29 @@ def solve_eye_in_hand(
 
 
 def default_eval_remap(cam_name: str) -> dict[str, Any]:
-    """Return the default 320x240 simulation pinhole remap parameters for a camera."""
+    """Return the nominal centered simulation pinhole for a camera."""
     return {
-        "target_width": 320,
-        "target_height": 240,
+        "target_width": 640,
+        "target_height": 480,
         "target_fovy_deg": 42.0 if cam_name == "cam_high" else 60.0,
     }
 
 
+def _eval_remap(cam_name: str, cam_intr: Mapping[str, Any] | None) -> dict[str, Any]:
+    return {**default_eval_remap(cam_name), **((cam_intr or {}).get("eval_remap") or {})}
+
+
+def _eval_size(cam_name: str, cam_intr: Mapping[str, Any] | None) -> str:
+    remap = _eval_remap(cam_name, cam_intr)
+    return f"{int(remap['target_width'])}x{int(remap['target_height'])}"
+
+
 def _eval_camera_matrix(cam_name: str, cam_intr: Mapping[str, Any] | None) -> np.ndarray:
-    """Resolve the ideal centered 320x240 pinhole K matrix used for Real2Sim pixel metrics."""
-    defaults = default_eval_remap(cam_name)
-    remap = (cam_intr or {}).get("eval_remap") or {}
-    w = int(remap.get("target_width", defaults["target_width"]))
-    h = int(remap.get("target_height", defaults["target_height"]))
-    fovy = float(remap.get("target_fovy_deg", defaults["target_fovy_deg"]))
-    return build_pinhole_matrix(w, h, fovy)
+    """Resolve the centered pinhole matrix used for Real2Sim pixel metrics."""
+    remap = _eval_remap(cam_name, cam_intr)
+    return build_pinhole_matrix(
+        int(remap["target_width"]), int(remap["target_height"]), float(remap["target_fovy_deg"])
+    )
 
 
 def _sample_eval_observations(
@@ -1128,6 +1135,7 @@ def solve_captures_document(
             if side not in solved_wrists:
                 continue
             cam_name = f"cam_{side}_wrist"
+            size = _eval_size(cam_name, wrist_intr[side])
             gripper_link = f"Arm_{'L' if side == 'left' else 'R'}_gripper_base"
             T_gc = solved_wrists[side]
             T_bb_indep, indep_spread_mm = wrist_indep_boards[side]
@@ -1150,7 +1158,7 @@ def solve_captures_document(
                 "T_gripper_cam_cv": T_gc.tolist(),
                 "T_base_board_independent": T_bb_indep.tolist(),
                 "mujoco": mujoco_camera_pose(T_gc),
-                "reproj_320x240_in_sample": in_sample_summary,
+                f"reproj_{size}_in_sample": in_sample_summary,
                 "excitation": _compute_excitation_metrics(wrist_T_bgs[side], wrist_samples[side]),
             }
             intr_diag = _check_intrinsics_diagnostic(wrist_samples[side], all_corners, wrist_intr[side])
@@ -1167,6 +1175,7 @@ def solve_captures_document(
         T_cb_high = [np.asarray(s["T_cam_board"], dtype=np.float64) for s in high_samples]
         T_bc_init, spread_mm = solve_eye_to_hand_from_board(T_base_board, T_cb_high)
         high_intr = cam_intr_map.get("cam_high")
+        high_size = _eval_size("cam_high", high_intr)
         K_eval_high = _eval_camera_matrix("cam_high", high_intr)
         high_packed = _pack_observations(
             high_samples,
@@ -1198,10 +1207,10 @@ def solve_captures_document(
             "spread_mm": round(spread_mm, 3),
             "T_base_cam_cv": T_base_cam.tolist(),
             "mujoco": mujoco_camera_pose(T_base_cam),
-            "reproj_320x240_in_sample": high_in_sample,
+            f"reproj_{high_size}_in_sample": high_in_sample,
         }
         if high_holdout is not None:
-            out["cam_high"]["reproj_320x240_holdout_interleaved"] = high_holdout
+            out["cam_high"][f"reproj_{high_size}_holdout_interleaved"] = high_holdout
 
     # 4. Holdout cross-validation (3-fold interleaved + contiguous) on wrist cameras
     wrist_holdout = _evaluate_wrist_holdout(
@@ -1216,7 +1225,8 @@ def solve_captures_document(
     for split_kind, per_cam in wrist_holdout.items():
         for cam_name, metrics in per_cam.items():
             if cam_name in out:
-                out[cam_name][f"reproj_320x240_holdout_{split_kind}"] = metrics
+                size = _eval_size(cam_name, cam_intr_map.get(cam_name))
+                out[cam_name][f"reproj_{size}_holdout_{split_kind}"] = metrics
 
     # 5. Independent verification samples (e.g. from simultaneous dual_check recording)
     verif_summary: dict[str, Any] = {}
@@ -1227,6 +1237,7 @@ def solve_captures_document(
             if not v_samples or cam_name not in out:
                 continue
             v_intr = verif_intr_map.get(cam_name) or cam_intr_map.get(cam_name)
+            size = _eval_size(cam_name, v_intr)
             K_eval = _eval_camera_matrix(cam_name, v_intr)
             if cam_name == "cam_high":
                 T_local_cam = np.asarray(out[cam_name]["T_base_cam_cv"], dtype=np.float64)
@@ -1241,8 +1252,7 @@ def solve_captures_document(
             verif_summary[cam_name] = _summarize_pixel_errors(
                 v_res, v_pack.pose_idx, v_pack.n_poses, v_pack.pixel_source, max_reproj_px=max_reproj_px
             )
-    if verif_summary:
-        out["independent_verification_320x240"] = verif_summary
+            out.setdefault(f"independent_verification_{size}", {})[cam_name] = verif_summary[cam_name]
 
     # 6. Physical tabletop & dual-arm common-point touch checks
     if document.get("table_plane_touches"):
@@ -1277,13 +1287,8 @@ def solve_captures_document(
     if not calibrated_cameras:
         failures.append("no calibration cameras solved (record high/left/right into the same --session-dir)")
     for cam_name in calibrated_cameras:
-        for key_label in (
-            "reproj_320x240_in_sample",
-            "reproj_320x240_holdout_interleaved",
-            "reproj_320x240_holdout_contiguous",
-        ):
-            m = out[cam_name].get(key_label)
-            if m is None:
+        for key_label, m in out[cam_name].items():
+            if not key_label.startswith("reproj_"):
                 continue
             if not m["passed"]:
                 failures.append(
@@ -1806,7 +1811,7 @@ def solve_session(
 
 
 def _print_result_summary(result: Mapping[str, Any]) -> None:
-    print("\n=== Joint Common-Board Calibration Summary (320x240 remapped px) ===")
+    print("\n=== Joint Common-Board Calibration Summary (remapped pixels) ===")
     if "table" in result:
         t = result["table"]
         print(
@@ -1832,15 +1837,11 @@ def _print_result_summary(result: Mapping[str, Any]) -> None:
             continue
         info = result[cam]
         parts = [f"n={info['sample_count']}"]
-        for tag, key in (
-            ("in", "reproj_320x240_in_sample"),
-            ("interleaved", "reproj_320x240_holdout_interleaved"),
-            ("contiguous", "reproj_320x240_holdout_contiguous"),
-        ):
-            m = info.get(key)
-            if m is not None:
+        for key, m in info.items():
+            if key.startswith("reproj_"):
+                _, size, tag = key.split("_", 2)
                 parts.append(
-                    f"{tag}: rms={m['rms_px']:.2f} max={m['max_px']:.2f} "
+                    f"{tag} {size}: rms={m['rms_px']:.2f} max={m['max_px']:.2f} "
                     f"(>={thresh:g}px:{m['n_at_or_above_3px']}/{m['n_points']})"
                 )
         if "excitation" in info:
@@ -1851,10 +1852,13 @@ def _print_result_summary(result: Mapping[str, Any]) -> None:
             parts.append(f"dfocal={idg['focal_diff_pct']}%")
         print(f"  {cam:16s}: " + " | ".join(parts))
 
-    if "independent_verification_320x240" in result:
-        for cam, vm in result["independent_verification_320x240"].items():
+    for key, verification in result.items():
+        if not key.startswith("independent_verification_"):
+            continue
+        size = key.removeprefix("independent_verification_")
+        for cam, vm in verification.items():
             print(
-                f"  verify {cam:10s}: rms={vm['rms_px']:.2f} max={vm['max_px']:.2f} "
+                f"  verify {cam} {size}: rms={vm['rms_px']:.2f} max={vm['max_px']:.2f} "
                 f"(>={thresh:g}px:{vm['n_at_or_above_3px']}/{vm['n_points']}, src={vm['pixel_source']})"
             )
 
@@ -1909,6 +1913,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=None,
         help="Step 2 (JSON only): solve directly from an existing captures JSON",
     )
+    parser.add_argument(
+        "--eval-current-remap",
+        action="store_true",
+        help="Evaluate recorded corners at the target geometry from --config",
+    )
     parser.add_argument("--settle-window-s", type=float, default=0.6)
     parser.add_argument("--max-settle-ptp-deg", type=float, default=0.15)
     parser.add_argument("--time-offset-s", type=float, default=0.0)
@@ -1932,6 +1941,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     ]
     if len(selected_actions) > 1:
         parser.error(f"mutually exclusive options cannot be combined: {', '.join(selected_actions)}")
+    if args.eval_current_remap and args.solve_captures is None:
+        parser.error("--eval-current-remap requires --solve-captures")
 
     spec = CharucoBoardSpec(
         squares_x=args.squares_x,
@@ -2004,6 +2015,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"output={output_path} gate<{args.max_reproj_px}px"
         )
         doc = json.loads(args.solve_captures.read_text(encoding="utf-8"))
+        if args.eval_current_remap:
+            from robot_backend_hardware.tianji.config import load_config
+
+            remaps = {
+                camera.name: camera.remap.model_dump(exclude={"enabled"})
+                for camera in load_config(args.config).cameras
+                if camera.remap is not None and camera.remap.enabled
+            }
+            for metadata_key in ("camera_intrinsics", "verification_intrinsics"):
+                for camera, metadata in (doc.get(metadata_key) or {}).items():
+                    if camera in remaps:
+                        metadata["eval_remap"] = remaps[camera]
+            print(f"[calibrate_handeye] evaluation remap: {args.config}")
         result = solve_captures_document(doc, urdf_path=args.urdf, max_reproj_px=args.max_reproj_px)
     else:
         raise SystemExit(

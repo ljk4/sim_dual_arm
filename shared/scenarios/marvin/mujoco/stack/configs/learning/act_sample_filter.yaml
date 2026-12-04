@@ -1,5 +1,5 @@
 # In-memory static sample filter applied during full ACT training.
-fps: 20
+fps: 30
 chunk_size: 60
 arms:
   joint_indices: [0, 1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14]

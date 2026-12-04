@@ -43,12 +43,14 @@ from dual_arm_runtime.runtime_node import RuntimeNode  # noqa: E402
 from dual_arm_runtime.scenario_runtime import resolve_scenario_runtime  # noqa: E402
 from dual_arm_runtime.teleop.export import export_teleop_episode  # noqa: E402
 from robot_backend_hardware.common.execution import HardwareExecution  # noqa: E402
-from robot_backend_hardware.common.ros_backend import HardwareBackendNode  # noqa: E402
+from robot_backend_hardware.common.ros_backend import CONTROL_GRID_NS, HardwareBackendNode  # noqa: E402
 from robot_contracts.models import RunContext  # noqa: E402
 
 
 class FakePort:
     """Immediate reference tracking; it proves transport, never physical response."""
+
+    capture_hz = 30
 
     def __init__(self, profile):
         self.profile = profile
@@ -69,16 +71,22 @@ class FakePort:
         with self.lock:
             self.q = np.array(q)
 
-    def capture(self):
-        return {
-            camera.name: (
+    def capture(self, *, allow_wait=False):
+        frames = {}
+        for camera in self.profile.cameras:
+            focal = camera.width * 0.625
+            camera_matrix = [
+                [focal, 0.0, camera.width / 2.0],
+                [0.0, focal, camera.height / 2.0],
+                [0.0, 0.0, 1.0],
+            ]
+            frames[camera.name] = (
                 np.full((camera.height, camera.width, 3), 80, dtype=np.uint8),
-                {"camera_matrix": [[200.0, 0.0, 159.5], [0.0, 200.0, 119.5], [0.0, 0.0, 1.0]]},
+                {"camera_matrix": camera_matrix},
                 time.monotonic(),
                 round(time.monotonic() * 1000),
             )
-            for camera in self.profile.cameras
-        }
+        return frames
 
     def emergency_stop(self):
         self.stopped = True
@@ -131,7 +139,9 @@ def run_fake_hardware_backend(namespace, ready, stop, results):
         execution = HardwareExecution(
             profile,
             context,
-            follower_limits(configuration, control_limits(configuration)),
+            follower_limits(configuration, control_limits(configuration)).model_copy(
+                update={"duration_grid_ns": CONTROL_GRID_NS}
+            ),
             configuration.control_document,
             profile.initial_positions,
             stream=yaml.safe_load(stream_path.read_text()),
@@ -254,9 +264,10 @@ def test_fake_hardware_teleop_pause_resume_and_human_acceptance(tmp_path, pause_
         assert any(not row["is_active"] for row in labels)
         assert len({row["command_id"] for row in labels}) == 2
         assert all(
-            right["observation_backend_time_ns"] - left["observation_backend_time_ns"] == 50_000_000
+            right["observation_backend_time_ns"] == left["label_backend_time_ns"]
             for left, right in zip(labels, labels[1:], strict=False)
         )
+        assert {row["observation_period_ns"] for row in labels} == {30_000_000, 40_000_000}
     finally:
         if runtime is not None:
             runtime.request_shutdown("TEST_END")

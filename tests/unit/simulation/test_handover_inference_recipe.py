@@ -113,8 +113,8 @@ def test_inference_following_budget_covers_measured_model_output_only():
     budgets = inference["max_target_deviations"]
     assert len(budgets) == 16
     assert inference["joint_names"] == teacher["joint_names"]
-    assert inference["target_count"] == 20
-    assert teacher["target_count"] == 10
+    assert inference["target_count"] == 30
+    assert teacher["target_count"] == 15
     assert all(budget >= value for budget, value in zip(budgets, measured, strict=True))
     # The Teacher profile keeps its own measured following budget.
     assert teacher["max_target_deviations"][:7] == [0.05] * 7

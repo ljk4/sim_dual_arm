@@ -8,6 +8,7 @@ import yaml
 from dual_arm_runtime.runtime_config import load_runtime_configuration
 from robot_backend_sim.common.config.backend_config import load_backend_config
 from robot_backend_sim.common.config.follower_config import load_follower_config
+from robot_contracts.capture_clock import sample_duration_ns
 from scenario_fixtures import MARVIN_SHARED_PROFILES
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -45,11 +46,15 @@ def load_runtime(template: Path, directory: Path):
 
 def test_single_follower_source_owns_target_count_and_deviation_budget():
     teacher = load_follower_config(TEACHER_FOLLOWER)
-    assert teacher.target_count == 10
-    assert teacher.target_count * 50_000_000 == 500_000_000
+    teacher_period = yaml.safe_load(RUNTIME_TEACHER.read_text())["teacher"]["action_period_ns"]
+    assert teacher.target_count == 15
+    assert teacher_period == 33_333_333
+    assert sample_duration_ns(teacher_period, teacher.target_count) == 500_000_000
     inference = load_follower_config(INFERENCE_FOLLOWER)
-    assert inference.target_count == 20
-    assert inference.target_count * 50_000_000 == 1_000_000_000
+    policy_period = yaml.safe_load(RUNTIME_CHUNKED.read_text())["policy"]["action_period_ns"]
+    assert inference.target_count == 30
+    assert policy_period == 33_333_333
+    assert sample_duration_ns(policy_period, inference.target_count) == 1_000_000_000
     assert all(
         inference_deviation >= teacher_deviation
         for inference_deviation, teacher_deviation in zip(
@@ -88,12 +93,12 @@ def test_chunked_runtime_keeps_the_60x16_interface_and_covers_the_task(tmp_path)
     assert runtime.recipe.teacher is None
 
     loaded_follower = load_follower_config(INFERENCE_FOLLOWER)
-    assert follower.target_count == loaded_follower.target_count == 20
+    assert follower.target_count == loaded_follower.target_count == 30
     assert policy.chunk_size == 60
-    assert policy.action_period_ns == 50_000_000
+    assert policy.action_period_ns == 33_333_333
     assert follower.duration_grid_ns == 2_000_000
 
-    window_ns = follower.target_count * policy.action_period_ns
+    window_ns = sample_duration_ns(policy.action_period_ns, follower.target_count)
     assert window_ns == 1_000_000_000
     assert policy.max_chunks == 256
     assert policy.max_chunks * window_ns == 256_000_000_000

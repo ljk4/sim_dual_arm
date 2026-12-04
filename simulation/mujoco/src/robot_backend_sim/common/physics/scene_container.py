@@ -10,10 +10,14 @@ task.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING
 
 import mujoco
 
 from robot_backend_sim.common.physics.robot_geometry import RobotGeometry
+
+if TYPE_CHECKING:
+    from robot_backend_sim.common.render.background import SceneBackground
 
 
 class SceneBuildError(RuntimeError):
@@ -23,9 +27,13 @@ class SceneBuildError(RuntimeError):
 class CompiledScene:
     """One compiled model and its writable data."""
 
+    use_measured_initial_reference = False
+    background_seed: int | None = None
+
     def __init__(self, model: mujoco.MjModel, data: mujoco.MjData) -> None:
         self.model = model
         self.data = data
+        self.render_background: SceneBackground | None = None
         # The compiled model is immutable, so resolve the body-name table once
         # instead of rebuilding it on every 500 Hz contact-snapshot capture.
         self.body_names: tuple[str, ...] = tuple(
@@ -79,6 +87,10 @@ class CompiledScene:
         data.qfrc_applied[:] = 0.0
         data.xfrc_applied[:] = 0.0
         data.qacc_warmstart[:] = 0.0
+
+    def capture_positions(self, positions: tuple[float, ...], capture_seq: int) -> tuple[float, ...]:
+        """Provide the observed state for a capture; physical feedback uses the measured state."""
+        return positions
 
 
 def compile_spec(

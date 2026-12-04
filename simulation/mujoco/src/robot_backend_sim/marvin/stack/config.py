@@ -140,8 +140,8 @@ class GatesConfig(StrictMappingModel):
 class TeacherConfig(StrictMappingModel):
     enabled: bool
     plan_wall_timeout_s: Annotated[PositiveFloat, Field(gt=0.5, le=60.0)]
-    chunk_size: Annotated[int, Field(strict=True, ge=60, le=60)]
-    action_period_ns: Annotated[int, Field(strict=True, ge=50_000_000, le=50_000_000)]
+    chunk_size: Annotated[PositiveInt, Field(ge=2, le=128)]
+    action_period_ns: Annotated[PositiveInt, Field(le=1_000_000_000)]
     max_plan_duration_s: Annotated[PositiveFloat, Field(gt=1.0, le=300.0)]
     max_joint_velocity_fraction: Annotated[PositiveFloat, Field(gt=0.05, le=1.0)]
     max_joint_acceleration_fraction: Annotated[PositiveFloat, Field(gt=0.05, le=1.0)]

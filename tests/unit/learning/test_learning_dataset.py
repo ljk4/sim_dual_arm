@@ -92,18 +92,21 @@ def test_validate_export_accepts_capture_labels_and_checks_png_pixels(config, tm
         config=config,
         episode_id="synthetic-ok",
         seed=1,
-        frames=2,
+        frames=3,
         value=0.01,
         start_ns=1_000_000_000,
     )
     export = tmp_path / "attempt" / "export"
     rows, raw, document, quality, facts = _validate_export(export, config, profile_hash(config))
-    assert len(rows) == 2
+    assert len(rows) == 3
     assert len(raw) == 1
     assert quality["qualified"] is True
     assert facts["quality_qualified"] is True
     assert document["action_source"] == "teacher"
-    assert rows[0]["label_backend_time_ns"] - rows[0]["observation_backend_time_ns"] == 50_000_000
+    assert facts["control_grid_ns"] == 2_000_000
+    assert [
+        row["label_backend_time_ns"] - row["observation_backend_time_ns"] for row in rows
+    ] == [34_000_000, 34_000_000, 32_000_000]
 
 
 @pytest.mark.parametrize("source", ("teleop_gamepad", "policy"))
@@ -142,7 +145,7 @@ def test_wrong_label_clock_png_hash_and_raw_times_are_rejected(config, tmp_path)
     labels = json.loads((export / "labels.json").read_text())
     labels["labels"][1]["label_backend_time_ns"] += 1
     (export / "labels.json").write_text(json.dumps(labels))
-    with pytest.raises(ExportError, match="50 ms"):
+    with pytest.raises(ExportError, match="label time differs from the next capture"):
         _validate_export(export, config, profile_hash(config))
 
     labels["labels"][1]["label_backend_time_ns"] -= 1
@@ -168,7 +171,7 @@ def test_wrong_label_clock_png_hash_and_raw_times_are_rejected(config, tmp_path)
     raw = json.loads((export / "raw_predictions.json").read_text())
     raw["predictions"][0]["times_from_observation_ns"][0] = 0
     (export / "raw_predictions.json").write_text(json.dumps(raw))
-    with pytest.raises(ExportError, match="1..60"):
+    with pytest.raises(ExportError, match="future times differ from the configured action grid"):
         _validate_export(export, config, profile_hash(config))
 
 

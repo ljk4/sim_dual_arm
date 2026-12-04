@@ -519,7 +519,7 @@ class PolicyService:
             )
         for index, target in enumerate(targets):
             if target.time_from_observation_ns != (index + 1) * cfg.action_period_ns:
-                raise _bad("INVALID_PREDICTION", f"target[{index}] is off the 50 ms grid")
+                raise _bad("INVALID_PREDICTION", f"target[{index}] is off the configured action grid")
             positions = tuple(target.positions)
             if len(positions) != len(cfg.action_joint_names):
                 raise _bad(

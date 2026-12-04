@@ -18,6 +18,7 @@ from __future__ import annotations
 import math
 import threading
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 
 import mujoco
 from robot_contracts.models import ContractError, JointSpec, RobotProfile
@@ -78,13 +79,14 @@ class MarvinIO(RobotIO):
         self.velocity_feedforward = velocity_feedforward
         self._velocity_gains = self._servo_velocity_gains() if velocity_feedforward else ()
         servo_cfg = scene.config.robot.servo_dynamics
+        self._nominal_servo_params = ServoDynamicsParams(
+            arm_delay_steps=servo_cfg.arm_delay_steps,
+            max_joint_step_rad=servo_cfg.max_joint_step_rad,
+            gripper_delay_steps=servo_cfg.gripper_delay_steps,
+            gripper_deadband_m=servo_cfg.gripper_deadband_m,
+        )
         self._servo_filter = ServoDynamicsFilter(
-            ServoDynamicsParams(
-                arm_delay_steps=servo_cfg.arm_delay_steps,
-                max_joint_step_rad=servo_cfg.max_joint_step_rad,
-                gripper_delay_steps=servo_cfg.gripper_delay_steps,
-                gripper_deadband_m=servo_cfg.gripper_deadband_m,
-            ),
+            self._nominal_servo_params,
             len(JOINT_NAMES),
             self._gripper_axes,
             gripper_bounds=(
@@ -172,7 +174,13 @@ class MarvinIO(RobotIO):
                 float(gripper_opening(model, data, self._binding, "left")),
                 float(gripper_opening(model, data, self._binding, "right")),
             )
-            self._servo_filter.reset(initial)
+            arm_offset, gripper_offset = self._scene.servo_delay_offsets
+            nominal = self._nominal_servo_params
+            self._servo_filter.reset(initial, params=replace(
+                nominal,
+                arm_delay_steps=max(0, nominal.arm_delay_steps + arm_offset),
+                gripper_delay_steps=max(0, nominal.gripper_delay_steps + gripper_offset),
+            ))
             self._seen_reset_epoch = epoch
 
     def sync_positions(self, positions: Sequence[float]) -> tuple[float, ...]:

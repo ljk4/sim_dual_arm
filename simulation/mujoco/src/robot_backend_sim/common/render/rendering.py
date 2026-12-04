@@ -9,12 +9,17 @@ rendering cannot write the physics data.
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Mapping, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
+from copy import copy
 from dataclasses import dataclass
 from types import MappingProxyType
 
 import mujoco
 import numpy as np
+
+from robot_backend_sim.common.render.background import SceneBackground
 
 __all__ = [
     "GLInfo",
@@ -27,6 +32,11 @@ __all__ = [
 ]
 
 STATE_SIGNATURE = mujoco.mjtState.mjSTATE_FULLPHYSICS
+_MAX_PENDING_MASK_WRITES = 4
+_RANDOMIZED_RENDER_FIELDS = (
+    "cam_pos", "cam_quat", "body_pos", "geom_pos", "geom_rgba",
+    "light_diffuse", "light_dir", "light_castshadow", "mat_texid", "mat_specular", "mat_shininess",
+)
 
 
 class SceneRenderError(RuntimeError):
@@ -52,6 +62,8 @@ class Snapshot:
 
     state: np.ndarray
     sim_time: float
+    background_seed: int | None = None
+    model_state: tuple[np.ndarray, ...] = ()
 
     def __post_init__(self) -> None:
         state = np.array(self.state, dtype=np.float64, copy=True)
@@ -77,12 +89,19 @@ def _state_size(model: mujoco.MjModel) -> int:
     return int(mujoco.mj_stateSize(model, STATE_SIGNATURE))
 
 
-def capture_snapshot(model: mujoco.MjModel, data: mujoco.MjData) -> Snapshot:
+def capture_snapshot(
+    model: mujoco.MjModel, data: mujoco.MjData, *, background_seed: int | None = None
+) -> Snapshot:
     """Copy the full physics state out of one MjData without retaining it."""
     size = _state_size(model)
     state = np.empty(size, dtype=np.float64)
     mujoco.mj_getState(model, data, state, STATE_SIGNATURE)
-    return Snapshot(state=state, sim_time=float(data.time))
+    model_state = ()
+    if background_seed is not None:
+        model_state = tuple(getattr(model, field).copy() for field in _RANDOMIZED_RENDER_FIELDS)
+        for array in model_state:
+            array.flags.writeable = False
+    return Snapshot(state=state, sim_time=float(data.time), background_seed=background_seed, model_state=model_state)
 
 
 def _check_snapshot(model: mujoco.MjModel, snapshot: Snapshot) -> None:
@@ -161,7 +180,7 @@ def _freeze_rgb(image: object, camera: str, width: int, height: int) -> np.ndarr
             f"camera {camera!r} RGB frame is {array.dtype} {array.shape}, "
             f"expected uint8 {(height, width, 3)}",
         )
-    frozen = np.array(array, copy=True)
+    frozen = array if array.flags.owndata else array.copy()
     frozen.flags.writeable = False
     return frozen
 
@@ -193,6 +212,8 @@ class SceneRenderer:
         *,
         width: int,
         height: int,
+        background: SceneBackground | None = None,
+        copy_model: bool = False,
     ) -> None:
         if isinstance(width, bool) or not isinstance(width, int) or width <= 0:
             raise SceneRenderError("render_size_invalid", "width must be a positive integer")
@@ -225,20 +246,29 @@ class SceneRenderer:
                     "camera_resolution_mismatch",
                     f"camera {name!r} resolution is {resolution}, expected {(width, height)}",
                 )
-        self._model = model
+        self._model = copy(model) if copy_model else model
+        self._owns_model = copy_model
         self._camera_ids = MappingProxyType(camera_ids)
         self._width = width
         self._height = height
-        self._data = mujoco.MjData(model)
+        self._background = background
+        self._background_seed: int | None = None
+        self._background_images = {} if background is None else background.load_images(width, height)
+        self._mask_writer = (
+            ThreadPoolExecutor(max_workers=1, thread_name_prefix="background-masks")
+            if background is not None and background.mask_directory is not None else None
+        )
+        self._mask_writes: deque[Future[None]] = deque()
+        self._data = mujoco.MjData(self._model)
         self._renderer: mujoco.Renderer | None = None
         self._closed = False
         try:
-            self._renderer = mujoco.Renderer(model, height=height, width=width)
+            self._renderer = mujoco.Renderer(self._model, height=height, width=width)
             # Bind the EGL context and exercise the real render path once so
             # the GL vendor query is not a context-free guess.  The frame is
             # discarded; snapshot rendering below still owns every reported
             # view.
-            mujoco.mj_forward(model, self._data)
+            mujoco.mj_forward(self._model, self._data)
             self._renderer.update_scene(self._data, camera=next(iter(camera_ids.values())))
             self._renderer.render()
             self._gl = read_gl_info()
@@ -273,40 +303,134 @@ class SceneRenderer:
         return capture_snapshot(self._model, data)
 
     def render_rgb(self, snapshot: Snapshot) -> Mapping[str, np.ndarray]:
-        return self._render(snapshot, segmentation=False)
+        frames, _ = self.render_capture(snapshot)
+        return frames
+
+    def _refresh_background(self, snapshot: Snapshot) -> None:
+        if self._background is not None and self._background_seed != snapshot.background_seed:
+            self._background_images = self._background.load_images(
+                self._width, self._height, seed=snapshot.background_seed
+            )
+            self._background_seed = snapshot.background_seed
 
     def render_segmentation(self, snapshot: Snapshot) -> Mapping[str, np.ndarray]:
-        return self._render(snapshot, segmentation=True)
+        _, segmentations = self._render(snapshot, rgb=False, segmentation=True)
+        return segmentations
 
-    def _render(self, snapshot: Snapshot, *, segmentation: bool) -> Mapping[str, np.ndarray]:
+    def render_capture(
+        self,
+        snapshot: Snapshot,
+        targets: Mapping[str, tuple[int, int]] | None = None,
+        *,
+        mask_identity: tuple[str, ...] | None = None,
+    ) -> tuple[Mapping[str, np.ndarray], dict[str, dict[str, int]]]:
+        """Render a capture using one segmentation-ID read for masks and visibility."""
+        self._refresh_background(snapshot)
+        background = self._background
+        export_masks = self._mask_writer is not None and mask_identity is not None
+        masks: dict[str, np.ndarray] = {}
+        counts: dict[str, dict[str, int]] = {}
+        frames, _ = self._render(
+            snapshot,
+            rgb=True,
+            segmentation=False,
+            visibility=(targets, counts) if targets else None,
+            background_masks=(masks, export_masks) if background is not None else None,
+        )
+        if background is not None:
+            if self._background_images:
+                frames = background.composite(frames, masks, self._background_images)
+            if self._mask_writer is not None and mask_identity is not None:
+                # Propagate writer errors and bound queued frames without losing masks.
+                while self._mask_writes and self._mask_writes[0].done():
+                    self._mask_writes.popleft().result()
+                if len(self._mask_writes) >= _MAX_PENDING_MASK_WRITES:
+                    self._mask_writes.popleft().result()
+                self._mask_writes.append(
+                    self._mask_writer.submit(background.write_masks, masks, identity=mask_identity)
+                )
+        return frames, counts
+
+    @staticmethod
+    def _render_segment_ids(renderer: mujoco.Renderer) -> np.ndarray:
+        scene = renderer.scene
+        flags = scene.flags.copy()
+        try:
+            scene.flags[mujoco.mjtRndFlag.mjRND_SEGMENT] = True
+            scene.flags[mujoco.mjtRndFlag.mjRND_IDCOLOR] = True
+            encoded = renderer.render()
+        finally:
+            scene.flags[:] = flags
+        # MuJoCo writes the one-based segmentation ID as three little-endian bytes.
+        ids = encoded[..., 0]
+        if scene.ngeom >= 256:
+            ids = ids.astype(np.uint32)
+            ids |= encoded[..., 1].astype(np.uint32) << 8
+            ids |= encoded[..., 2].astype(np.uint32) << 16
+        return ids
+
+    @staticmethod
+    def _count_visibility(
+        scene: mujoco.MjvScene, ids: np.ndarray, targets: Mapping[str, tuple[int, int]]
+    ) -> dict[str, int]:
+        counts = np.bincount(ids.ravel(), minlength=scene.ngeom + 1)
+        by_object = dict.fromkeys(targets.values(), 0)
+        for geom in scene.geoms[:scene.ngeom]:
+            key = (geom.objid, geom.objtype)
+            if geom.segid >= 0 and key in by_object:
+                by_object[key] += int(counts[geom.segid + 1])
+        return {name: by_object[key] for name, key in targets.items()}
+
+    def _render(
+        self,
+        snapshot: Snapshot,
+        *,
+        rgb: bool,
+        segmentation: bool,
+        visibility: tuple[Mapping[str, tuple[int, int]], dict[str, dict[str, int]]] | None = None,
+        background_masks: tuple[dict[str, np.ndarray], bool] | None = None,
+    ) -> tuple[Mapping[str, np.ndarray], Mapping[str, np.ndarray]]:
         if self._closed or self._renderer is None:
             raise SceneRenderError("renderer_closed", "render called after close")
+        if self._owns_model and snapshot.model_state:
+            for field, values in zip(_RANDOMIZED_RENDER_FIELDS, snapshot.model_state, strict=True):
+                getattr(self._model, field)[:] = values
         apply_snapshot(self._model, self._data, snapshot)
-        views: dict[str, np.ndarray] = {}
+        frames: dict[str, np.ndarray] = {}
+        masks: dict[str, np.ndarray] = {}
         for name, camera_id in self._camera_ids.items():
             try:
                 self._renderer.update_scene(self._data, camera=camera_id)
+                if rgb:
+                    raw = self._renderer.render()
+                    frames[name] = _freeze_rgb(raw, name, self._width, self._height)
                 if segmentation:
                     self._renderer.enable_segmentation_rendering()
                     try:
                         raw = self._renderer.render()
                     finally:
                         self._renderer.disable_segmentation_rendering()
-                    views[name] = _freeze_segmentation(raw, name, self._width, self._height)
-                else:
-                    # Never inherit a segmentation flag from an earlier view.
-                    self._renderer.disable_segmentation_rendering()
-                    raw = self._renderer.render()
-                    views[name] = _freeze_rgb(raw, name, self._width, self._height)
+                    masks[name] = _freeze_segmentation(raw, name, self._width, self._height)
+                needs_mask = background_masks is not None and (
+                    background_masks[1] or name in self._background_images
+                )
+                if visibility is None and not needs_mask:
+                    continue
+                ids = self._render_segment_ids(self._renderer)
+                scene = self._renderer.scene
+                if visibility is not None:
+                    targets, counts = visibility
+                    counts[name] = self._count_visibility(scene, ids, targets)
+                if needs_mask and background_masks is not None and self._background is not None:
+                    background_masks[0][name] = self._background.mask_from_ids(scene, ids)
             except SceneRenderError:
                 raise
             except Exception as error:
                 raise SceneRenderError(
                     "render_failed",
-                    f"camera {name!r} ({'segmentation' if segmentation else 'rgb'}): "
-                    f"{type(error).__name__}: {error}",
+                    f"camera {name!r}: {type(error).__name__}: {error}",
                 ) from error
-        return MappingProxyType(views)
+        return MappingProxyType(frames), MappingProxyType(masks)
 
     def close(self) -> None:
         if self._closed:
@@ -321,3 +445,8 @@ class SceneRenderer:
                 raise SceneRenderError(
                     "renderer_close_failed", f"{type(error).__name__}: {error}"
                 ) from error
+            finally:
+                if self._mask_writer is not None:
+                    self._mask_writer.shutdown(wait=True)
+                    while self._mask_writes:
+                        self._mask_writes.popleft().result()

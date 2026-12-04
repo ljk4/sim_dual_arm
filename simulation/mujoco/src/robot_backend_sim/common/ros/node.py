@@ -12,6 +12,7 @@ from __future__ import annotations
 import math
 import threading
 import time
+from array import array
 from concurrent.futures import Future
 from dataclasses import replace
 from typing import Any
@@ -525,6 +526,8 @@ class BackendNode(Node):
                 )
                 continue
             header = Header(stamp=stamp_msg, frame_id=camera.frame_id)
+            payload = array("B")
+            payload.frombytes(frame.data)
             image = Image(
                 header=header,
                 height=camera.height,
@@ -532,7 +535,7 @@ class BackendNode(Node):
                 encoding="rgb8",
                 is_bigendian=0,
                 step=camera.width * 3,
-                data=frame.tobytes(order="C"),
+                data=payload,
             )
             fx, fy, cx, cy = self._calibrations[camera.name]
             info = CameraInfo(

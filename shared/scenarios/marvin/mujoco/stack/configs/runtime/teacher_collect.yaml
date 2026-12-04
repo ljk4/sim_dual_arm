@@ -33,7 +33,7 @@ control:
 
 teacher:
   chunk_size: 60
-  action_period_ns: 50000000
+  action_period_ns: 33333333
   initial_lead_ns: 250000000
   max_chunks: 256
   total_sim_deadline_ns: 90000000000

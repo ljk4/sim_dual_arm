@@ -29,6 +29,7 @@ from robot_api_msgs.srv import (
     Stop,
     SubmitFollower,
 )
+from robot_contracts.capture_clock import CaptureClock
 from robot_contracts.models import ContractError
 from robot_ros_support.conversions import (
     context_from_message,
@@ -50,6 +51,8 @@ from robot_ros_support.stream_conversions import (
 )
 from sensor_msgs.msg import CameraInfo, Image, JointState
 from std_msgs.msg import Header
+
+CONTROL_GRID_NS = 10_000_000
 
 CAPABILITIES = [
     "continuous_chunks",
@@ -245,9 +248,10 @@ class HardwareBackendNode(Node):
 
     def _run(self):
         origin, tick, sequence = time.monotonic_ns(), 0, 0
+        capture_clock = CaptureClock(self.port.capture_hz, first_index=0)
         try:
             while not self._closing.is_set():
-                scheduled = origin + tick * 10_000_000
+                scheduled = origin + tick * CONTROL_GRID_NS
                 delay = (scheduled - time.monotonic_ns()) / 1e9
                 if delay > 0:
                     self._closing.wait(delay)
@@ -259,7 +263,7 @@ class HardwareBackendNode(Node):
                         "hardware owner missed its command deadline by "
                         f"{(wall - scheduled) / 1e6:.1f} ms"
                     )
-                now = tick * 10_000_000
+                now = tick * CONTROL_GRID_NS
                 q, v = self.port.read()
                 if self._read_only:
                     with self.execution.lock:
@@ -267,8 +271,9 @@ class HardwareBackendNode(Node):
                 else:
                     target = self.execution.tick(now, wall, q, v)
                     self.port.apply(target)
-                if tick % 5 == 0:
-                    frames = self.port.capture()
+                frames = self.port.capture(allow_wait=True) if capture_clock.due(now) else None
+                if frames is not None:
+                    capture_clock.advance(now)
                     sequence += 1
                     with self.execution.lock:
                         self.execution.capture(sequence, now)

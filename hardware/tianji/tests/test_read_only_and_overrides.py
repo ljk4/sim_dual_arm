@@ -8,7 +8,7 @@ from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
-from robot_contracts.models import ContractError
+from robot_contracts.models import ContractError, RobotProfile
 from robot_contracts.profiles import load_profile
 from robot_contracts.project_paths import resolve_shared_root
 
@@ -17,7 +17,7 @@ from robot_backend_hardware.tianji.grippers.serial_ports import list_serial_port
 from robot_backend_hardware.tianji.robot_io import TianJiRobotIO
 
 
-def _make_fake_devices() -> SimpleNamespace:
+def _make_fake_devices(profile: RobotProfile) -> SimpleNamespace:
     arms = MagicMock()
     arms.is_healthy.return_value = True
     arms.poll_state.return_value = {
@@ -31,16 +31,16 @@ def _make_fake_devices() -> SimpleNamespace:
         grippers[side] = g
 
     streams = []
-    for name in ("cam_high", "cam_left_wrist", "cam_right_wrist"):
+    for camera in profile.cameras:
         stream = MagicMock()
-        stream.name = name
+        stream.name = camera.name
         seq = {"n": 0}
 
-        def _get(s=seq):
+        def _get(s=seq, shape=(camera.height, camera.width, 3)):
             import time
 
             s["n"] += 1
-            return np.zeros((240, 320, 3), dtype=np.uint8), s["n"], time.monotonic()
+            return np.zeros(shape, dtype=np.uint8), s["n"], time.monotonic()
 
         stream.get_frame_with_meta.side_effect = _get
         stream.get_intrinsics.return_value = {"camera_matrix": np.eye(3).tolist()}
@@ -59,7 +59,7 @@ def test_read_only_robot_io_never_enables_or_sends_commands(monkeypatch: pytest.
         shared / "common/interfaces/schemas",
     )
     settings = load_config(Path(__file__).resolve().parents[1] / "configs/devices.yaml")
-    fake = _make_fake_devices()
+    fake = _make_fake_devices(profile)
     monkeypatch.setattr(
         "robot_backend_hardware.tianji.robot_io.build_devices", lambda _cfg: fake
     )

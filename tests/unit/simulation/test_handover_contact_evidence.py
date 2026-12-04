@@ -145,6 +145,10 @@ class _Scene:
                 "left": int(model.body("Arm_L_hand").id),
                 "right": int(model.body("Arm_R_hand").id),
             },
+            finger_pad_geom_ids={
+                "left": (model.geom("Arm_L10_geom").id, model.geom("Arm_L11_geom").id),
+                "right": (model.geom("Arm_R10_geom").id, model.geom("Arm_R11_geom").id),
+            },
             arm_joint_qpos={"left": tuple(range(7)), "right": tuple(range(7))},
             arm_joint_dof={"left": tuple(range(6)), "right": tuple(range(6))},
         )

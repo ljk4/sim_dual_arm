@@ -76,12 +76,16 @@ class ServoDynamicsFilter:
         }
         self._initialized = False
 
-    def reset(self, initial_positions: Sequence[float]) -> None:
+    def reset(
+        self, initial_positions: Sequence[float], *, params: ServoDynamicsParams | None = None
+    ) -> None:
         """Reset delay queues and rate/deadband latches to the initial state."""
         if len(initial_positions) != self._axis_count:
             raise ValueError(
                 f"expected {self._axis_count} initial positions, got {len(initial_positions)}"
             )
+        if params is not None:
+            self._params = params
         arm_depth = self._params.arm_delay_steps
         gripper_depth = self._params.gripper_delay_steps
         for axis, value in enumerate(initial_positions):

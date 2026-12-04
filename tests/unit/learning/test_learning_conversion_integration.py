@@ -75,30 +75,30 @@ def test_two_independent_datasets_train_only_processors_and_padding(tmp_path):
     with pytest.raises(ExportError, match="already exists"):
         convert(select_path=select, config=config, synthetic=True)
 
+    delta_timestamps = {"action": [index / config.fps for index in range(config.chunk_size)]}
     train = LeRobotDataset(
         repo_id="local/conversion-train",
         root=tmp_path / "data/train",
-        delta_timestamps={"action": [index / 20 for index in range(60)]},
+        delta_timestamps=delta_timestamps,
         video_backend=config.video_backend,
     )
     validation = LeRobotDataset(
         repo_id="local/conversion-validation",
         root=tmp_path / "data/validation",
-        delta_timestamps={"action": [index / 20 for index in range(60)]},
+        delta_timestamps=delta_timestamps,
         video_backend=config.video_backend,
     )
     first = train[0]
-    assert tuple(first["action"].shape) == (60, 16)
+    assert tuple(first["action"].shape) == (config.chunk_size, config.state_dim)
     assert not bool(first["action_is_pad"].any())
     last = train[60]
     assert int((~last["action_is_pad"]).sum()) == 1
     assert torch.allclose(last["action"][-1], last["action"][0])
     for camera in config.camera_names:
         image = first[f"observation.images.{camera}"]
-        assert tuple(image.shape) == (3, 240, 320)
-    red = float(first["observation.images.global"][0].mean())
-    green = float(first["observation.images.global"][1].mean())
-    blue = float(first["observation.images.global"][2].mean())
+        assert tuple(image.shape) == (3, config.camera_height, config.camera_width)
+    pixels = first[f"observation.images.{config.camera_names[0]}"]
+    red, green, blue = (float(channel.mean()) for channel in pixels)
     assert red < green < blue
     assert abs(red - 10 / 255) < 0.03
     assert abs(green - 20 / 255) < 0.03

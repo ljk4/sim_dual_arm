@@ -13,6 +13,7 @@ from pathlib import Path
 import rclpy
 from rclpy.executors import SingleThreadedExecutor
 from robot_contracts.binding import load_binding, resolve_binding_path
+from robot_contracts.capture_clock import NANOSECONDS_PER_SECOND
 from robot_contracts.io import read_yaml_unique_mapping
 from robot_contracts.models import RunContext
 from robot_contracts.profiles import load_profile
@@ -26,7 +27,7 @@ from robot_contracts.trajectory.follower_reference import FollowerValidationLimi
 from robot_contracts.trajectory.spline import ReferenceSample
 
 from robot_backend_hardware.common.execution import HardwareExecution
-from robot_backend_hardware.common.ros_backend import HardwareBackendNode
+from robot_backend_hardware.common.ros_backend import CONTROL_GRID_NS, HardwareBackendNode
 from robot_backend_hardware.tianji.config import load_config
 from robot_backend_hardware.tianji.robot_io import TianJiRobotIO
 
@@ -125,7 +126,7 @@ def main() -> None:
         max_target_deviations=tuple(follower["max_target_deviations"]),
         target_count=follower["target_count"],
         max_terminal_tail_duration_ns=round(follower["max_terminal_tail_duration_s"] * 1e9),
-        duration_grid_ns=2_000_000,
+        duration_grid_ns=CONTROL_GRID_NS,
     )
     device_path = Path(args.devices) if args.devices is not None else Path(recipe["devices"])
     if not device_path.is_absolute():
@@ -157,8 +158,7 @@ def main() -> None:
     print(
         f"Binding/recipe: {recipe_path}\nProfile: {profile_path}\nDevices: {device_path}\n"
         f"Mode: {mode_label}{gripper_summary}\n"
-        f"Namespace: {args.namespace} | command=100Hz | capture=20Hz | "
-        f"SI joint vector={profile.joint_names}",
+        f"Namespace: {args.namespace} | SI joint vector={profile.joint_names}",
         flush=True,
     )
     if not args.enable_motion and not args.read_only:
@@ -210,6 +210,11 @@ def main() -> None:
     )
     node = executor = None
     try:
+        print(
+            f"Timing: command={NANOSECONDS_PER_SECOND / CONTROL_GRID_NS:g}Hz | "
+            f"capture={port.capture_hz:g}Hz",
+            flush=True,
+        )
         port.start()
         q, v = port.read()
         execution.reference = ReferenceSample(q, (0.0,) * len(q), (0.0,) * len(q))

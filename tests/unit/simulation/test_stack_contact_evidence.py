@@ -197,6 +197,7 @@ def _stack_scene(finger_offset: float):
                     }
                 },
                 hand_body_ids={"right": int(model.body("Arm_R_gripper_base").id)},
+                finger_pad_geom_ids={"right": (model.geom("fl").id, model.geom("fr").id)},
                 finger_joint_qpos={
                     "right": tuple(
                         int(model.jnt_qposadr[model.joint(f"Arm_R_finger{i}_Joint").id])
@@ -220,7 +221,6 @@ def _stack_scene(finger_offset: float):
         right_tcp_site_id=int(model.site("Arm_R_tcp").id),
         source_half_extents_m=(0.02, 0.02, 0.02),
         target_half_extents_m=(0.03, 0.03, 0.03),
-        table_top_z_m=0.0,
         right_finger_dof_addresses=(
             int(model.jnt_dofadr[model.joint("Arm_R_finger1_Joint").id]),
             int(model.jnt_dofadr[model.joint("Arm_R_finger2_Joint").id]),

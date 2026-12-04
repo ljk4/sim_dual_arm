@@ -1170,6 +1170,9 @@ class HandoverTaskRuntime:
             "right_finger_contacts": 0 if observation is None else len(observation.right_contacts),
             "left_min_force_n": _min_force(observation, _LEFT),
             "right_min_force_n": _min_force(observation, _RIGHT),
+            "max_pad_normal_force_n": 0.0 if observation is None else max(
+                (abs(force.normal_n) for force in observation.finger_pad_forces), default=0.0
+            ),
             "left_finger_speed_m_s": (
                 0.0 if observation is None else observation.left_finger_speed_m_s
             ),

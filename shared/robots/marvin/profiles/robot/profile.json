@@ -135,24 +135,24 @@
   "cameras": [
     {
       "name": "cam_high",
-      "width": 320,
-      "height": 240,
+      "width": 640,
+      "height": 480,
       "frame_id": "cam_high_optical_frame",
-      "calibration_digest": "dff1c806c1cb40c832e84d7c26746cf88328a9bfaa511223d9b561638e082ec5"
+      "calibration_digest": "99523ad7f0657f598a22d92cf68116a16ea66b60170eb8414d6554e6fd923af9"
     },
     {
       "name": "cam_left_wrist",
-      "width": 320,
-      "height": 240,
+      "width": 640,
+      "height": 480,
       "frame_id": "cam_left_wrist_optical_frame",
-      "calibration_digest": "f30c048dab60f7ba12bd7627f18671d3fdfe1d2d7ce03f71869bce5e16fc5205"
+      "calibration_digest": "12ae04e32cda6b571ae3a5fe6a782e1879eb8200b430400e7b28585bc5dfeebb"
     },
     {
       "name": "cam_right_wrist",
-      "width": 320,
-      "height": 240,
+      "width": 640,
+      "height": 480,
       "frame_id": "cam_right_wrist_optical_frame",
-      "calibration_digest": "407ad39f6ece7c3cadf9d8f5535c7232aa0220594ed45ced727930a64b810439"
+      "calibration_digest": "9fd62a9ee81d116cddfdd9c5e29190ad45816f49eae919b1ae1aac0a17b5516b"
     }
   ]
 }

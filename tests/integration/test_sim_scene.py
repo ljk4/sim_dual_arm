@@ -85,7 +85,7 @@ def test_model_has_dual_marvin_names_dof_and_cameras(scene):
         "cam_left_wrist",
         "cam_right_wrist",
     ]
-    assert all(camera.width == 320 and camera.height == 240 for camera in scene.config.cameras)
+    assert all(camera.width == 640 and camera.height == 480 for camera in scene.config.cameras)
 
 
 def test_joint_ranges_and_initial_values_match_fixed_upstream(scene):

@@ -21,8 +21,8 @@ joint_names:
   - right_joint7
   - right_gripper_width
 
-# Twenty selected predictions per window (1.0 s at 50 ms per point).
-target_count: 20
+# Thirty selected predictions per 1.0 s window.
+target_count: 30
 
 # Per-axis fidelity limits in the joint_names order above.
 max_target_deviations:

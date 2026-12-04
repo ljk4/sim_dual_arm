@@ -121,6 +121,7 @@ def prepare_backend_main(
         return (0.01,)
 
     port = SimpleNamespace(
+        capture_hz=30,
         position_hold_axes=(0,),
         stop_velocity_limits=stop_limits,
         start=action(calls, "port-start", start_error),
@@ -144,13 +145,14 @@ def prepare_backend_main(
     )
 
 
-def test_main_keeps_startup_error_and_closes_port_and_ros(monkeypatch, tmp_path):
+def test_main_keeps_startup_error_and_closes_port_and_ros(monkeypatch, tmp_path, capsys):
     calls = []
     original = RuntimeError("camera startup failed")
     prepare_backend_main(monkeypatch, tmp_path, calls, start_error=original)
     with pytest.raises(RuntimeError) as caught:
         backend.main()
     assert caught.value is original
+    assert "Timing: command=100Hz | capture=30Hz" in capsys.readouterr().out
     assert calls == ["stop-velocity-limits", "port-start", "port-close", "ros-shutdown"]
 
 

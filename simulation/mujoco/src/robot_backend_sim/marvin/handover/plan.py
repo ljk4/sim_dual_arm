@@ -42,7 +42,7 @@ from robot_backend_sim.marvin.kinematics import (
     solve_targets,
     tcp_matrix,
 )
-from robot_backend_sim.marvin.scene_base import base_world_point
+from robot_backend_sim.marvin.scene_base import base_world_point, table_surface_z
 
 __all__ = [
     "CoordinationPoint",
@@ -131,6 +131,7 @@ class HandoverPlan:
     coordination_summary: dict[str, object] = field(default_factory=dict)
     failures: tuple[str, ...] = field(default_factory=tuple)
     teacher_waypoints: dict[str, tuple[float, ...]] = field(default_factory=dict)
+    teacher_retreat: tuple[tuple[float, ...], ...] = ()
 
     @property
     def passed(self) -> bool:
@@ -153,7 +154,9 @@ def layout_from_scene(scene: MarvinScene) -> HandoverLayout:
     """Read one immutable task layout from the compiled handover scene."""
     config = scene.config
     address = int(scene.object_free_joint_qpos[config.task.block.name])
-    return layout_from_config(config, scene.data.qpos, address)
+    return layout_from_config(
+        config, scene.data.qpos, address, table_top_z=table_surface_z(scene.model)
+    )
 
 
 def layout_from_config(
@@ -162,25 +165,26 @@ def layout_from_config(
     block_qpos_address: int,
     *,
     center_tolerance_m: float = 0.002,
+    table_top_z: float | None = None,
 ) -> HandoverLayout:
     """Read the same layout from a frozen snapshot instead of live ``MjData``.
 
-    The declared geometry is the single source for targets.  The live block
-    pose is only checked against it within a settle tolerance, because a reset
-    followed by a few physics steps lets the free block seat on the table.
+    The compiled table height tracks reset randomization. The measured block
+    center can settle slightly from its declared position above that surface.
     """
     base = config.robot
     table = config.task.table
     block = config.task.block
     box = config.task.box
-    table_top = base.base_position[2] + table.top_z
-    block_center = base_world_point(
-        (block.initial_xy[0], block.initial_xy[1], table.top_z + block.half_extents[2]),
+    table_top = base.base_position[2] + table.top_z if table_top_z is None else table_top_z
+    block_x, block_y, _ = base_world_point(
+        (*block.initial_xy, 0.0),
         base.base_position,
         base.base_yaw_deg,
     )
-    box_center = base_world_point(
-        (box.center_xy[0], box.center_xy[1], table.top_z),
+    expected_block_center = (block_x, block_y, table_top + block.half_extents[2])
+    box_x, box_y, _ = base_world_point(
+        (*box.center_xy, 0.0),
         base.base_position,
         base.base_yaw_deg,
     )
@@ -190,7 +194,7 @@ def layout_from_config(
     ]
     if any(
         abs(a - b) > center_tolerance_m
-        for a, b in zip(actual[:3], block_center, strict=True)
+        for a, b in zip(actual[:3], expected_block_center, strict=True)
     ):
         raise KinematicsError(
             "layout_mismatch", "scene block qpos does not match the declared initial layout"
@@ -207,7 +211,7 @@ def layout_from_config(
         block_initial_center=block_center,
         block_initial_yaw_rad=math.radians(base.base_yaw_deg + block.initial_yaw_deg),
         box_name=box.name,
-        box_center=box_center,
+        box_center=(box_x, box_y, table_top),
         box_inner_xy=tuple(float(value) for value in box.inner_xy),
         box_inner_bottom_z=table_top + box.bottom_thickness,
         box_rim_z=table_top + box.height,
@@ -246,6 +250,11 @@ def build_handover_targets(
     above = grasp.tcp_above_block_center_m
     block_center = np.asarray(layout.block_initial_center, dtype=np.float64)
     handover_center = _handover_center(layout, config)
+    held_center = handover_center + _rotation_z(math.radians(layout.base_yaw_deg)) @ np.asarray(
+        config.handover.held_block_center_correction_m
+    )
+    held_yaw_delta = math.radians(config.handover.held_block_yaw_correction_deg)
+    held_rotation = _rotation_z(layout.block_initial_yaw_rad + held_yaw_delta)
     left_rotation = _side_grasp_rotation(
         layout, grasp.left.approach_tilt_deg, grasp.left.approach_yaw_deg
     )
@@ -258,6 +267,7 @@ def build_handover_targets(
     right_cohold_rotation = _side_grasp_rotation(
         layout, grasp.right_cohold.approach_tilt_deg, grasp.right_cohold.approach_yaw_deg
     )
+    right_handover_rotation = _rotation_z(held_yaw_delta) @ right_cohold_rotation
     block_offset = _rotation_z(layout.block_initial_yaw_rad)
     left_offset = block_offset @ np.array(
         [0.0, grasp.left.along_block_y_m, above], dtype=np.float64
@@ -265,15 +275,15 @@ def build_handover_targets(
     right_center_offset = block_offset @ np.array(
         [0.0, grasp.right_center.along_block_y_m, above], dtype=np.float64
     )
-    right_handover_offset = block_offset @ np.array(
+    right_handover_offset = held_rotation @ np.array(
         [0.0, grasp.right_cohold.along_block_y_m, above], dtype=np.float64
     )
 
     # Rigid block pose in the right TCP frame at any grasp with this
     # orientation.  The place pose rotates that hand about the block z axis.
-    right_local_offset = right_cohold_rotation.T @ (-right_handover_offset)
+    right_local_offset = right_handover_rotation.T @ (-right_handover_offset)
     place_rotation = (
-        _rotation_z(math.radians(config.transport.place_yaw_deg)) @ right_cohold_rotation
+        _rotation_z(math.radians(config.transport.place_yaw_deg)) @ right_handover_rotation
     )
     place_world_offset = place_rotation @ right_local_offset
     place_xy_delta = _rotation_z(math.radians(layout.base_yaw_deg)) @ np.array(
@@ -357,10 +367,10 @@ def build_handover_targets(
         )
 
     def right_handover_target(name: str, lift: float) -> KeyTarget:
-        position = handover_center + right_handover_offset + np.array([0.0, 0.0, lift])
+        position = held_center + right_handover_offset + np.array([0.0, 0.0, lift])
         return KeyTarget(
             name, _RIGHT, tuple(float(value) for value in position),
-            _as_tuple(right_cohold_rotation),
+            _as_tuple(right_handover_rotation),
         )
 
     targets = (
@@ -406,6 +416,8 @@ def build_handover_targets(
     context = {
         "initial_block_center": tuple(float(value) for value in block_center),
         "handover_block_center": tuple(float(value) for value in handover_center),
+        "held_block_center": tuple(float(value) for value in held_center),
+        "held_block_rotation": _as_tuple(held_rotation),
         "place_block_center": tuple(float(value) for value in place_center),
         "preplace_block_center": tuple(float(value) for value in preplace_center),
         "left_grasp_offset_world": tuple(float(value) for value in left_offset),
@@ -484,7 +496,7 @@ def perturb_handover_plan_config(
             "along_block_y_m": min(
                 0.072,
                 max(
-                    0.048,
+                    0.035,
                     float(grasp.left.along_block_y_m)
                     + alpha * u[10] * diversity.grasp_along_y_range_m,
                 ),
@@ -780,14 +792,15 @@ def plan_handover(
     scene: MarvinScene,
     config: HandoverPlanConfig,
     *,
+    layout: HandoverLayout | None = None,
     max_velocities: dict[str, tuple[float, ...]] | None = None,
     deadline: float | None = None,
     teacher_only: bool = False,
 ) -> HandoverPlan:
     """Build and check every candidate target and connecting path."""
     started = time.perf_counter()
-    address = int(scene.object_free_joint_qpos[scene.config.task.block.name])
-    layout = layout_from_config(scene.config, scene.data.qpos, address)
+    if layout is None:
+        layout = layout_from_scene(scene)
     model = scene.model
     geometry = scene.robot_geometry
     chains = geometry.chains
@@ -816,9 +829,17 @@ def plan_handover(
     )
     initial_qpos = tuple(float(value) for value in scene.data.qpos)
     by_name = {target.name: target for target in targets}
-    sequence_a = tuple(
-        by_name[name]
-        for name in (
+    sequence_a_names = (
+        "left_pregrasp",
+        "left_grasp",
+        "left_handover",
+        "right_handover_pregrasp",
+        "right_handover_grasp",
+        "right_preplace",
+        "right_place",
+    )
+    if not teacher_only:
+        sequence_a_names = (
             "left_ready",
             "right_handover_wait",
             "left_pregrasp",
@@ -831,7 +852,7 @@ def plan_handover(
             "right_preplace",
             "right_place",
         )
-    )
+    sequence_a = tuple(by_name[name] for name in sequence_a_names)
     sequence_b = tuple(
         by_name[name]
         for name in (
@@ -856,11 +877,30 @@ def plan_handover(
             "left_air_retreat",
         )
     )
-    solved = _plan_targets(
-        solve_targets(
-            model, initial_qpos, sequence_a, chains, ik, clearance, None, deadline=deadline
+    if teacher_only:
+        by_side = {chain.side: chain for chain in chains}
+        qpos = np.array(initial_qpos)
+        solutions = []
+        for target in sequence_a:
+            seed = config.teacher_path.ik_seeds_rad.get(target.name)
+            if seed is not None:
+                chain = by_side[target.side]
+                addresses = [
+                    int(model.jnt_qposadr[model.joint(name).id]) for name in chain.joint_names
+                ]
+                qpos[addresses] = seed
+            solution, = solve_targets(
+                model, qpos, (target,), chains, ik, clearance, deadline=deadline
+            )
+            solutions.append(solution)
+            if not solution.converged:
+                break
+            qpos[:] = solution.qpos
+        solved = _plan_targets(tuple(solutions))
+    else:
+        solved = _plan_targets(
+            solve_targets(model, initial_qpos, sequence_a, chains, ik, clearance, deadline=deadline)
         )
-    )
     solved_b: dict[str, PlanTarget] = {}
     solved_c: dict[str, PlanTarget] = {}
     if not teacher_only:
@@ -932,8 +972,7 @@ def plan_handover(
         relative_pose=relative_block_pose(
             right_handover_grasp.position,
             right_handover_grasp.rotation,
-            context["handover_block_center"],
-            block_rotation,
+            context["held_block_center"], context["held_block_rotation"],
         ),
     )
     right_center_envelope: BlockEnvelope | None = None
@@ -1055,7 +1094,18 @@ def plan_handover(
         )
 
     left_carry = CarriedBlock(left_envelope, left_grasp.qpos, True)
-    left_static = CarriedBlock(left_envelope, solved["left_handover"].qpos, False)
+    handover = solved["left_handover"]
+    left_static = CarriedBlock(
+        BlockEnvelope(
+            object_name=layout.block_name, body_id=body_id, geom_id=geom_id,
+            qpos_address=qpos_address, holder_tcp_site=left_site,
+            relative_pose=relative_block_pose(
+                handover.position, handover.rotation,
+                context["held_block_center"], context["held_block_rotation"],
+            ),
+        ),
+        handover.qpos, False,
+    )
     right_handover_carry = CarriedBlock(right_handover_envelope, right_handover_grasp.qpos, True)
     left_chain = next(chain for chain in chains if chain.side == _LEFT)
     right_chain = next(chain for chain in chains if chain.side == _RIGHT)
@@ -1090,37 +1140,42 @@ def plan_handover(
                 )
         return tuple(values)
 
-    q_ready_wait70 = _mix_arms(
-        initial_qpos,
-        left_source=solved["left_ready"].qpos,
-        right_source=solved["right_handover_wait"].qpos,
-        right_fraction=0.70,
+    q_ready_wait70 = initial_qpos if teacher_only else _mix_arms(
+        initial_qpos, left_source=solved["left_ready"].qpos,
+        right_source=solved["right_handover_wait"].qpos, right_fraction=0.70,
     )
     q_pregrasp_wait100 = solved["left_pregrasp"].qpos
     q_grasp_wait100 = solved["left_grasp"].qpos
     q_handover_wait100 = solved["left_handover"].qpos
     q_right_pregrasp = solved["right_handover_pregrasp"].qpos
     q_right_grasp = solved["right_handover_grasp"].qpos
-    q_retreat35 = _mix_arms(
-        q_right_grasp,
-        left_source=solved["left_retreat"].qpos,
-        left_fraction=0.35,
-    )
-    q_retreat100_preplace = solved["right_preplace"].qpos
-    q_retreat100_place = solved["right_place"].qpos
+    if teacher_only:
+        escape = []
+        for offsets in config.teacher_path.left_escape_offsets_rad:
+            qpos = list(q_right_grasp)
+            for address, offset in zip(left_addresses, offsets, strict=True):
+                qpos[address] += offset
+            escape.append(tuple(qpos))
+        retreat = tuple(escape)
+        q_preplace = _mix_arms(solved["right_preplace"].qpos, left_source=initial_qpos)
+        q_place = _mix_arms(solved["right_place"].qpos, left_source=initial_qpos)
+    else:
+        retreat = (_mix_arms(
+            q_right_grasp, left_source=solved["left_retreat"].qpos, left_fraction=0.35
+        ),)
+        q_preplace = solved["right_preplace"].qpos
+        q_place = solved["right_place"].qpos
     teacher_waypoints = {
-        "ready_wait70": q_ready_wait70,
-        "pregrasp_wait100": q_pregrasp_wait100,
-        "grasp_wait100": q_grasp_wait100,
-        "handover_wait100": q_handover_wait100,
+        "left_pregrasp": q_pregrasp_wait100,
+        "left_grasp": q_grasp_wait100,
+        "left_handover": q_handover_wait100,
         "right_pregrasp": q_right_pregrasp,
         "right_grasp": q_right_grasp,
-        "retreat35": q_retreat35,
-        "retreat100_preplace": q_retreat100_preplace,
-        "retreat100_place": q_retreat100_place,
+        "right_preplace": q_preplace,
+        "right_place": q_place,
     }
 
-    segments: list[PlanSegment] = [
+    segments: list[PlanSegment] = [] if teacher_only else [
         check(
             "left_approach",
             "initial",
@@ -1130,10 +1185,12 @@ def plan_handover(
             active_side="both",
             excluded=(),
             carried=None,
-        ),
+        )
+    ]
+    segments.extend([
         check(
             "left_pregrasp_path",
-            "left_ready",
+            "initial" if teacher_only else "left_ready",
             "left_pregrasp",
             q_ready_wait70,
             q_pregrasp_wait100,
@@ -1182,22 +1239,29 @@ def plan_handover(
             excluded=left_fingers,
             carried=left_static,
         ),
-        check(
-            "left_retreat",
-            "right_handover_grasp",
-            "left_retreat",
-            q_right_grasp,
-            q_retreat35,
+    ])
+    retreat_names = ("right_handover_grasp", *(
+        f"left_escape_{index + 1}" for index in range(len(retreat) - 1)
+    ), "left_retreat")
+    retreat_points = (q_right_grasp, *retreat)
+    for index, (start_q, end_q) in enumerate(zip(retreat_points[:-1], retreat, strict=True)):
+        segments.append(check(
+            retreat_names[index + 1],
+            retreat_names[index],
+            retreat_names[index + 1],
+            start_q,
+            end_q,
             active_side=_LEFT,
             excluded=right_fingers,
             carried=CarriedBlock(right_handover_envelope, q_right_grasp, False),
-        ),
+        ))
+    segments.extend([
         check(
             "right_transport",
             "left_retreat",
             "right_preplace",
-            q_retreat35,
-            q_retreat100_preplace,
+            retreat[-1],
+            q_preplace,
             active_side="both",
             excluded=right_fingers,
             carried=right_handover_carry,
@@ -1206,14 +1270,14 @@ def plan_handover(
             "right_place",
             "right_preplace",
             "right_place",
-            q_retreat100_preplace,
-            q_retreat100_place,
+            q_preplace,
+            q_place,
             active_side=_RIGHT,
             excluded=right_fingers,
             carried=right_handover_carry,
             allowed_end=(layout.box_name,),
         ),
-    ]
+    ])
     if not teacher_only:
         right_initial_carry = CarriedBlock(
             right_center_envelope, right_center_initial.qpos, True
@@ -1408,6 +1472,7 @@ def plan_handover(
             planning_elapsed_s=time.perf_counter() - started,
             failures=tuple(failures),
             teacher_waypoints=teacher_waypoints,
+            teacher_retreat=retreat,
         )
 
     # Dual-hold coordination: both TCPs are compared with the same nominal

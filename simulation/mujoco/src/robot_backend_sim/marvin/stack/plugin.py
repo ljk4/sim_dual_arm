@@ -87,12 +87,11 @@ class StackTaskPlugin(BaseTeacherTaskPlugin):
         return load_kinematics_config(self.config.planning_config, scene_config)  # type: ignore[arg-type]
 
     def bind_scene(self, scene: object) -> None:
-        config = self._scene_config
-        if config is None:
+        if self._scene_config is None:
             raise _error("SCENE_NOT_READY", "stack plugin has no scene config")
-        table_top_z_m = float(config.robot.base_position[2] + config.task.table.top_z)
         binding = make_task_binding(
-            scene.model, self.config, table_top_z_m=table_top_z_m  # type: ignore[attr-defined]
+            scene.model,  # type: ignore[attr-defined]
+            scene.indices.robot,  # type: ignore[attr-defined]
         )
         self._binding = binding
         self._runtime = StackTaskRuntime(self.config, binding)

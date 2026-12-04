@@ -45,7 +45,7 @@ def test_repository_task_config_has_all_thresholds_and_capacity():
     assert config.success.support_xy_margin_m == 0.002
     assert config.success.support_height_tolerance_m == 0.005
     assert config.teacher.chunk_size == 60
-    assert config.teacher.action_period_ns == 50_000_000
+    assert config.teacher.action_period_ns == 33_333_333
     assert config.capacity.expected_chunks >= 120
     assert config.capacity.max_episode_chunks >= config.capacity.expected_chunks
     assert config.capacity.backend_chunk_history >= config.capacity.max_episode_chunks

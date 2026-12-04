@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Annotated, Any, Literal
 
 from pydantic import BeforeValidator, Field, model_validator
+from robot_contracts.capture_clock import sample_duration_ns
 from robot_contracts.models import ContractError, RobotProfile
 from robot_contracts.profiles import load_profile, semantic_hash, validate_bindings
 from robot_contracts.project_paths import project_path
@@ -79,6 +80,7 @@ class ObservationConfig(StrictMappingModel):
     wall_arrival_timeout_s: PositiveFloat
     capacity: Annotated[PositiveInt, Field(le=4096)]
     reliable: bool = False
+    capture_period_ns: Annotated[PositiveInt, Field(le=1_000_000_000)] = STREAM_PERIOD_NS
 
 
 class ControlConfig(StrictMappingModel):
@@ -123,12 +125,8 @@ class PolicyConfig(StrictMappingModel):
     expected_test_only: bool
     task_id: NonEmptyStr
     task_text: NonEmptyStr
-    chunk_size: Annotated[int, Field(strict=True, ge=STREAM_CHUNK_SIZE, le=STREAM_CHUNK_SIZE)] = (
-        STREAM_CHUNK_SIZE
-    )
-    action_period_ns: Annotated[
-        int, Field(strict=True, ge=STREAM_PERIOD_NS, le=STREAM_PERIOD_NS)
-    ] = STREAM_PERIOD_NS
+    chunk_size: Annotated[PositiveInt, Field(ge=2, le=128)] = STREAM_CHUNK_SIZE
+    action_period_ns: Annotated[PositiveInt, Field(le=1_000_000_000)] = STREAM_PERIOD_NS
     initial_lead_ns: PositiveInt = 250_000_000
     max_chunks: Annotated[PositiveInt, Field(le=MAX_CHUNKS)] = 8
     total_sim_deadline_ns: PositiveInt = 8_000_000_000
@@ -248,17 +246,22 @@ class RuntimeRecipe(StrictMappingModel):
         for name, stream in (("policy", self.policy), ("teacher", self.teacher)):
             if stream is None:
                 continue
+            assert self.follower is not None
+            if stream.chunk_size < self.follower.target_count:
+                raise contract_error(f"{name}.chunk_size", "must cover the follower window")
+            duration_ns = sample_duration_ns(stream.action_period_ns, self.follower.target_count)
+            if duration_ns % self.follower.duration_grid_ns:
+                raise contract_error(
+                    "follower_config", "target window duration must lie on the control grid"
+                )
             if stream.termination_mode == "task":
                 if stream.task_stop_margin_s * 1_000_000_000 >= stream.task_sim_budget_ns:
                     raise contract_error(
                         f"{name}.task_stop_margin_s", "must leave a positive task budget"
                     )
-                assert self.follower is not None
-                covered = stream.max_chunks * self.follower.target_count * stream.action_period_ns
+                covered = stream.max_chunks * duration_ns
                 if covered < stream.task_sim_budget_ns:
-                    required = stream.task_sim_budget_ns // (
-                        self.follower.target_count * stream.action_period_ns
-                    )
+                    required = (stream.task_sim_budget_ns + duration_ns - 1) // duration_ns
                     raise contract_error(
                         f"{name}.max_chunks", f"task mode needs at least {required} chunks"
                     )

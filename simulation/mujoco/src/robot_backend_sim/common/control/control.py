@@ -108,13 +108,13 @@ class ControlSession:
         self._chunks = ChunkHistory(max_chunk_history)
         self._journal = CommandJournal(self._chunks)
         self._leases = LeaseBook()
+        if initial_positions is None:
+            initial_positions = self._initial_reference()
         self._motion = MotionController(
             scene,
             io,
             control_config,
-            initial_reference=(
-                io.profile.initial_positions if initial_positions is None else initial_positions
-            ),
+            initial_reference=initial_positions,
             stream_config=stream_config,
         )
         self._context = RunContext(
@@ -128,6 +128,11 @@ class ControlSession:
         self._highest_sequence = 0
         self._last_wall_ns: int | None = None
         self._deferred = DeferredEvents()
+
+    def _initial_reference(self) -> tuple[float, ...]:
+        if self._scene.use_measured_initial_reference:
+            return self._io.measure().positions
+        return self._io.profile.initial_positions
 
     # ------------------------------------------------------------- public API
 
@@ -527,7 +532,7 @@ class ControlSession:
             self._scene,
             self._io,
             self._control_config,
-            initial_reference=self._io.profile.initial_positions,
+            initial_reference=self._initial_reference(),
             stream_config=self._stream_config,
         )
         self._leases.clear()

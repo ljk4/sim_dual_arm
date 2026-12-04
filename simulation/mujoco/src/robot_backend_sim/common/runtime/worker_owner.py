@@ -11,6 +11,7 @@ from concurrent.futures import TimeoutError as FutureTimeout
 from dataclasses import dataclass
 from typing import Protocol
 
+from robot_contracts.capture_clock import CaptureClock
 from robot_contracts.models import ContractError, RobotProfile, RunContext
 from robot_contracts.stream_request import REQUEST_STREAM_NEXT, StreamRequest
 from robot_contracts.trajectory.follower_reference import FollowerReference
@@ -139,7 +140,8 @@ class _Owner:
         self._dropped_captures = self._stale_outputs = 0
         self._capture_seq = self._capture_count = 0
         self._capture_times: deque[tuple[int, int]] = deque(maxlen=CAPTURE_HISTORY_LIMIT)
-        self._next_capture_sim_ns = self._accepted_commands = self._events_emitted = 0
+        self._capture_clock = CaptureClock(config.capture_hz)
+        self._accepted_commands = self._events_emitted = 0
         self._feedback_key: tuple[str, str] | None = None
         self._thread = threading.Thread(target=self._run, name="backend-physics", daemon=True)
 
@@ -257,9 +259,7 @@ class _Owner:
             if self._task_plugin is not None:
                 self._task_plugin.bind_scene(scene)
             self._owner_context = controller.context
-            self._next_capture_sim_ns = self._sim_ns() + round(
-                1_000_000_000 / self._config.capture_hz
-            )
+            self._capture_clock = CaptureClock(self._config.capture_hz, origin_ns=self._sim_ns())
             self._ready.set_result((scene, self._profile, self._scene_config))
         except BaseException as error:  # noqa: BLE001 - startup must reach main
             self._ready.set_exception(error)
@@ -389,9 +389,7 @@ class _Owner:
             self._owner_context = new_context
             self._capture_seq = 0
             self._capture_times.clear()
-            self._next_capture_sim_ns = self._sim_ns() + round(
-                1_000_000_000 / self._config.capture_hz
-            )
+            self._capture_clock = CaptureClock(self._config.capture_hz, origin_ns=self._sim_ns())
             self._clear_queues()
             return new_context
         if name == "sync_positions":
@@ -407,9 +405,7 @@ class _Owner:
             self._owner_context = new_context
             self._capture_seq = 0
             self._capture_times.clear()
-            self._next_capture_sim_ns = self._sim_ns() + round(
-                1_000_000_000 / self._config.capture_hz
-            )
+            self._capture_clock = CaptureClock(self._config.capture_hz, origin_ns=self._sim_ns())
             self._clear_queues()
             return new_context
         if name == "identity":
@@ -579,13 +575,12 @@ class _Owner:
                 self._begin_fault_stop(self.fault)
                 return
         sim_ns = reply.snapshot.measurement_sim_time_ns
-        if sim_ns < self._next_capture_sim_ns:
+        if not self._capture_clock.due(sim_ns):
             return
         status = controller.current_status()
         if status is not None and status.phase not in ("COMPLETED", "CANCELED", "FAILED"):
             self._offer(self._feedback, status, "feedback")
-        period_ns = round(1_000_000_000 / self._config.capture_hz)
-        self._next_capture_sim_ns = max(self._next_capture_sim_ns + period_ns, sim_ns)
+        self._capture_clock.advance(sim_ns)
         try:
             self._capture(controller, reply, now)
         except BaseException as error:  # noqa: BLE001 - capture failure is fatal
@@ -597,17 +592,20 @@ class _Owner:
         if renderer is None or renderer.failure is not None:
             self._dropped_captures += 1
             return
-        snapshot = capture_snapshot(self._scene.model, self._scene.data)  # type: ignore[union-attr]
+        snapshot = capture_snapshot(
+            self._scene.model, self._scene.data, background_seed=self._scene.background_seed
+        )
         context = controller.context
         status = controller.current_status()
         self._capture_seq += 1
         self._capture_count += 1
+        positions = self._scene.capture_positions(reply.snapshot.measured_positions, self._capture_seq)
         self._capture_times.append((self._capture_seq, reply.snapshot.measurement_sim_time_ns))
         capture = Capture(
             context=context, capture_seq=self._capture_seq,
             sim_time_ns=reply.snapshot.measurement_sim_time_ns,
             joint_names=reply.snapshot.joint_names,
-            positions=reply.snapshot.measured_positions,
+            positions=positions,
             velocities=reply.snapshot.measured_velocities,
             phase=reply.snapshot.phase.value,
             command_id=None if status is None else status.command_id, snapshot=snapshot,

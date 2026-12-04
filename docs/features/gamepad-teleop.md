@@ -130,8 +130,8 @@ scripts/record.sh status --robot marvin --backend tianji --task stack
 
 标签从第一条有后端执行参考的观测开始，随后保留制动、锁位和恢复之间的完整时间线；准备阶段的原始观测保存在 MCAP。正式采集的合格结果会更新现有 `formal-select.json`，供 `convert.sh` 选择；标记 `test_only=true` 的 Fake 后端数据不能作为遥操训练来源。
 
-`export/labels.json` 消费后端实际执行参考，动作对齐观测后的下一个 50 ms 采样点。`export/raw_predictions.json` 在现有 60 点容器中存放实际执行的未来参考及末端填充，来源语义为 `executed_teleop_reference`。场景的 LeRobot 数据转换和 ACT 训练配方继续消费现有导出结构。
+`export/labels.json` 读取后端实际执行参考，将动作对齐到下一组 `30 Hz` 观测的后端时间戳。`observation_period_ns` 记录相邻观测的实际间隔。`export/raw_predictions.json` 在 60 点容器中存放实际执行的未来参考及末端填充，来源语义为 `executed_teleop_reference`。场景的 LeRobot 数据转换和 ACT 训练配方消费这套导出结构。
 
-标签还包含每臂的 `measured_ee_pose_6d` 与 `action_ee_pose_6d`：由同一 URDF/TCP 定义计算的 root 系 `[x,y,z,rx,ry,rz]`，后三项为旋转向量、单位 rad。当前 ACT 仍消费绝对 16 轴关节动作。真机三路图像按 20 Hz 软件采样成束，要求源帧更新且读取年龄不超过 100 ms；共同采样时间戳表示软件快照时刻。
+标签还包含每臂的 `measured_ee_pose_6d` 与 `action_ee_pose_6d`，由同一 URDF/TCP 定义计算的 root 系 `[x,y,z,rx,ry,rz]`，后三项为旋转向量、单位 rad。ACT 消费绝对 16 轴关节动作。真机三路 `640×480` 图像按 `30 Hz` 软件采样成束，要求源帧更新且读取年龄不超过 100 ms。共同采样时间戳表示软件快照时刻。遥操控制仍以 `50 ms` 为目标间隔，每块两个目标。
 
 已有外部输入节点或测试发布器时，为采集入口增加 `--external-joy`，由该发布器向配置的 Joy 话题提供完整标准输入。默认话题为 `/teleop/joy`，录制端仍执行输入新鲜度、归中和使能检查。

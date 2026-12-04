@@ -28,7 +28,10 @@ def _manifest(config: TrainingConfig, root: Path, *, episodes: int = 50) -> dict
         "observation.state": {"dtype": "float32", "shape": [16]},
     }
     for camera in config.dataset.camera_names:
-        features[f"observation.images.{camera}"] = {"dtype": "video", "shape": [240, 320, 3]}
+        features[f"observation.images.{camera}"] = {
+            "dtype": "video",
+            "shape": [config.dataset.camera_height, config.dataset.camera_width, 3],
+        }
 
     def episode(index: int) -> dict:
         facts = {

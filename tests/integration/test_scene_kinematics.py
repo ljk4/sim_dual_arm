@@ -228,11 +228,14 @@ def test_plane_with_zero_rbound_is_not_culled_and_reports_penetration():
 
 def test_collision_pair_enumeration_records_mujoco_exclusions(scene):
     pair_set = stack_plan.stack_pair_set(scene.model)
-    assert pair_set.pairs
-    assert len(pair_set.pairs) == 259
-    assert pair_set.categories.get("robot_self", 0) > 0
-    assert pair_set.categories.get("robot_cross", 0) > 0
-    assert pair_set.categories.get("robot_scene", 0) > 0
+    expected_categories = {
+        "robot_self": 130,
+        "robot_cross": 256,
+        "robot_scene": 30,
+        "robot_object": 64,
+    }
+    assert pair_set.categories == expected_categories
+    assert len(pair_set.pairs) == sum(expected_categories.values())
     assert pair_set.exclusions.get("visual_or_no_affinity", 0) > 0
     assert pair_set.exclusions.get("parent_child", 0) > 0
     assert pair_set.exclusions.get("welded_body", 0) > 0

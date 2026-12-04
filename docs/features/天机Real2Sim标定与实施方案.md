@@ -16,7 +16,7 @@
 | **1. 本体身份演进** | 按“零历史包袱”原则**原地升级 `marvin`**。将 `shared/robots/marvin/` 与 `robot_backend_sim/marvin/` 重构为实验室天机真机标定版（90C 夹爪 + 视触觉软指垫 + 实测外参），使 `marvin/mujoco/<task>` 与 `marvin/tianji/<task>` 共享 `robot_id: marvin` 与完全一致的 `RobotProfile.interface_digest`。原未标定 80 mm 夹爪（`Arm_*8~11_Link`）及旧仿真数据集退役重采。 |
 | **2. 末端与底座几何** | 法兰（`Arm_*7_Link`）之后采用**物理碰撞与视觉网格解耦设计**：碰撞与接触使用实测尺寸解析几何（指垫用 `box` 保证法向稳定，壳体与相机支架用轻量 `box`/`capsule`），视觉层预留可选 STL 网格挂载位（`contype=0, conaffinity=0`）；物理装配统一暴露语义句柄 `tcp_site_ids`、`finger_pad_body_ids`、`pad_aperture_m` 与 `arm_collision_body_ids`。 |
 | **3. 运动学与手眼标定** | 采用“**控制器 FK 对账 → 桌面 ChArUco/AprilTag 联合解算 → TCP 四角点触校验**”三步法：先后核对双臂零位/正负号/映射、一次性联立解算双臂基座残差与桌面 `top_z` 及 3 路相机外参，并通过指尖点触标定 `T_flange_tcp`。 |
-| **4. 相机契约与投影** | 全仓统一使用真机命名 **`cam_high`、`cam_left_wrist`、`cam_right_wrist`**（同步更新公共观测档案、仿真配置与测试，无名称映射中间层）；真机启动时基于 RealSense 出厂内参预计算 `cv2.initUndistortRectifyMap`，每帧单次 `cv2.remap` 同时完成去畸变、主点居中 `(160.0, 120.0)` 与 `640×480 → 320×240` 下采样，严格对齐 MuJoCo 理想中心针孔 `fovy` 投影。4 路视触觉保留在 `devices.yaml` 按可选配置开关，阶段一不进入主 `Observation` 契约。 |
+| **4. 相机契约与投影** | 公共观测使用 `cam_high`、`cam_left_wrist`、`cam_right_wrist` 三路 `640×480 @ 30 Hz` RGB。真机启动时基于 RealSense 出厂内参预计算 `cv2.initUndistortRectifyMap`，每帧通过一次 `cv2.remap` 完成去畸变与主点居中 `(320.0, 240.0)`，以 MuJoCo 理想针孔的 `fovy` 为目标。4 路视触觉由 `devices.yaml` 独立配置，供真机诊断记录。 |
 | **5. 夹爪与软指垫建模** | 跨端 `left_gripper_width` / `right_gripper_width` 统一定义为 **`[0.0, 0.090] m`**，直接对应大寰 90C 导轨行程（`invert_stroke: true`，真机零偏置换算）；MuJoCo 双侧滑块行程 `[0.0, 0.045] m`，按实测厚度挂载视触觉硅胶 `box` 碰撞体，通过 `solref`/`solimp` 与接触摩擦复现 `1~2 mm` 压缩形变与 90C `60%` 力限堵转；任务评价器通过 `pad_aperture_m(scene, side)` 读取指垫内侧物理净间隙。 |
 | **6. 动力学 Sys-ID** | 在 `hardware/tianji` 跑安全悬空无接触小幅正弦（`3°~5°`）与 90C 开合阶跃辨识，自动拟合双臂纯延迟 `τ_arm`、`OnlinePlanner` 等效带宽（映射为延迟缓冲 + `arm_kp`/`arm_kv`/`joint_damping`/`joint_armature`）及 90C 串口延迟 `τ_gripper`、`0.3 mm` 重触发死区与最大速度，封装入**零 `rclpy` 依赖**的纯 Python 伺服步进层供仿真与 Colab RL 共用。 |
 | **7. 首发对齐基准任务** | 不新增第三任务，将存量 **`stack`**（单臂精细抓放）与 **`handover`**（双臂空中协同交接）迁移适配至真机标定桌面高程、工作空间及标准实物方块，同步更新程序 Teacher 航点、抓取开度与 `reset(seed)` 三层可开关域随机化。 |
@@ -33,8 +33,8 @@
 
 ### 1.2 视觉去畸变居中对齐与触觉隔离
 
-- **单次 `cv2.remap` 对齐**：RealSense 启动时由 `pyrealsense2` 读取出厂颜色内参矩阵 `K_raw` 与畸变系数 `D_raw`。离线/启动阶段构造目标理想针孔内参 `K_target`（分辨率 `320×240`，主点严格居中 `cx = 160.0, cy = 120.0`，无畸变 `D = 0`，`fovy` 与仿真相机一致），调用 `cv2.initUndistortRectifyMap(K_raw, D_raw, R=I, K_target, (320, 240), CV_32FC1)` 预生成映射表，热路径每帧仅执行一次 `cv2.remap`，直接消除近景腕部相机桶形畸变与主点偏移。
-- **相机拓扑与视触觉边界**：阶段一部署态公共观测固定为 `(cam_high, cam_left_wrist, cam_right_wrist)` 3 路 `320×240` RGB；`devices.yaml` 中 4 路 `tactile_*` 保留配置与独立驱动，按开关决定是否记录到真机私有诊断/扩展通道，不强行写入公共主 `RobotProfile` 或在 MuJoCo 渲染光学触觉图像。
+- **单次 `cv2.remap` 对齐**。RealSense 启动时由 `pyrealsense2` 读取出厂颜色内参矩阵 `K_raw` 与畸变系数 `D_raw`。离线或启动阶段构造分辨率为 `640×480`、主点为 `(320.0, 240.0)`、`fovy` 与仿真相机一致的理想针孔内参 `K_target`。通过 `cv2.initUndistortRectifyMap` 预生成映射表，每帧执行一次 `cv2.remap`。
+- **相机拓扑与视触觉边界**。部署态公共观测包含 `cam_high`、`cam_left_wrist`、`cam_right_wrist` 三路 `640×480 @ 30 Hz` RGB。`devices.yaml` 中 4 路 `tactile_*` 由独立驱动采集，按配置记录到真机诊断通道。
 
 ### 1.3 纯 Python 伺服步进层与单手柄微分 IK 遥操
 
@@ -94,7 +94,7 @@ flowchart LR
     end
 
     subgraph HW["hardware/tianji (ROS 2 后端)"]
-        Remap["RealSense cv2.remap<br/>(去畸变+居中+320x240)"]
+        Remap["RealSense cv2.remap<br/>(去畸变、居中、640×480 @ 30 Hz)"]
         Hal["ApexRobotActuator + 90C<br/>(robot_api_msgs 节点)"]
     end
 
@@ -107,7 +107,7 @@ flowchart LR
     Calib --> Marvin & Stepping & Scenarios
     Traj --> Sim & Hal
     Marvin & Scenarios --> Sim & HW & Runtime
-    Teleop & Policy -->|"FollowCommand (100 Hz 网格)"| Sim & Hal
+    Teleop & Policy -->|"FollowCommand (仿真 2 ms，真机 10 ms 网格)"| Sim & Hal
     Sim & Hal -->|"ExactObservation (cam_high / cam_left_wrist / cam_right_wrist)"| Runtime
 ```
 
@@ -118,7 +118,7 @@ flowchart LR
 | `shared/robots/marvin/` | 原地升级后的双臂本体 URDF、90C/支架视觉网格与碰撞规格、`marvin_rgb_joint.json`（`cam_high` / `cam_left_wrist` / `cam_right_wrist`）、`marvin_joint_position.json`（`[0.0, 0.090] m` 夹爪行程）。 |
 | `shared/common/python/trajectory/` | 从 `simulation/mujoco` 上提纯 Python 轨迹连续性检查、局部拼接覆盖与 `braking` 可刹停包络验证，供仿真后端与 `hardware/tianji` 共用。 |
 | `simulation/mujoco/src/robot_backend_sim/marvin/` | 更新 `assembly.py` / `io.py` / `robot_config.py` / `scene_base.py`，暴露语义末端句柄（`tcp_site_ids`、`finger_pad_body_ids`、`pad_aperture_m`、`arm_collision_body_ids`），接入零 `rclpy` 伺服步进层，适配 `stack` / `handover` 的桌面高程、90C 抓取与三层域随机化。 |
-| `hardware/tianji/src/robot_backend_hardware/` | 新增标定与 Sys-ID 工具脚本；在相机采集模块加入预计算 `cv2.remap` 去畸变居中下采样；实现暴露 `robot_api_msgs`（含 `BackendInfo.control_grid_ns`）的 ROS 2 后端节点。 |
+| `hardware/tianji/src/robot_backend_hardware/` | 提供标定与 Sys-ID 工具、预计算映射的 `cv2.remap` 去畸变和居中采集，以及暴露 `robot_api_msgs`（含 `BackendInfo.control_grid_ns`）的 ROS 2 后端节点。 |
 | `runtime/ros2/` | 基于 `BackendInfo.capabilities` 分流真机与仿真生命周期；新增跨后端单手柄微分 IK `TargetSource` 与手柄按键交互控制；在 `offline/` 预留“边拖边录 + 脚踏板”数据导入转换接口。 |
 | `shared/scenarios/marvin/{mujoco,tianji}/{stack,handover}/` | 按三层正交坐标维护标定后仿真与真机的 `RobotProfile`（保持两端 `interface_digest` 一致）及独立运行配方。 |
 
@@ -139,7 +139,7 @@ flowchart LR
 | 验收项 | 定量判据与通过条件 |
 | :--- | :--- |
 | **1. 运动学与外参精度** | 控制器 `forward_kinematics` 与 MuJoCo 法兰位姿偏差 `< 0.5 mm` 且姿态 `< 0.05°`；桌面标定板多视角闭环与 TCP 四角点触交叉校验残差 `< 2.0 mm`。 |
-| **2. 三路相机重投影对齐** | 同关节角与桌面标定物下，真机 `cv2.remap`（`320×240`）与 MuJoCo 渲染画面半透明叠图，标定板关键角点与夹爪轮廓偏差 `< 3 px`。 |
+| **2. 三路相机重投影对齐** | 在 `640×480` 下，以相同关节角和桌面标定物对比真机去畸变图像与 MuJoCo 渲染，原定门槛为 `< 3 px`。阶段一采用留存标定数据优化后的候选，右腕独立复验最大逐点误差为 `3.204 px`，该项未达门槛。[阶段一验收记录](../todo/pi05-RL与Sim2Real实施总计划.md#12-总进度跟踪表每完成一阶段同步勾选与记录分支证据) |
 | **3. 伺服与夹爪动态对齐** | 同一安全测试轨迹在真机与仿真下执行时，双臂关节角相位延迟差 `< 10 ms`、稳态与动态跟踪 RMSE 对齐，90C 开合时机一致，全程不触发 `0xFF73` / `0xE001`。 |
 | **4. 双任务与真机闭环** | 校准后的 `marvin/mujoco/{stack,handover}` 通过 `AGENTS.md §3.5` 四步全链路审查；`marvin/tianji/{stack,handover}` 在 `runtime` 下跑通单手柄微分 IK 遥操录制与仿真训练 ACT 策略真机闭环推理。 |
 

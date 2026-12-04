@@ -17,6 +17,7 @@ from dual_arm_learning.dataset.sample_filter import (
 from dual_arm_learning.training import TrainingError
 from dual_arm_learning.training.manifest import sample_filter
 from dual_arm_learning.training.support import loader as training_loader
+from learning_fixtures import CONTROL_GRID_NS, capture_times_ns
 from model_helpers import replace
 
 pa = pytest.importorskip("pyarrow")
@@ -25,7 +26,8 @@ ROOT = Path(__file__).resolve().parents[3]
 SCENARIO = ROOT / "shared/scenarios/marvin/mujoco/stack"
 RULE = SCENARIO / "configs/learning/act_sample_filter.yaml"
 PROFILE = "a" * 64
-LEAD_NS = 50_000_000
+FPS = 30
+LEAD_NS = round(1_000_000_000 / FPS)
 
 
 def _write_json(path: Path, value: object) -> None:
@@ -90,7 +92,7 @@ def _write_split(
         phases = list(spec["phases"])
         gates = list(spec["gates"])
         start_ns = 1_000_000_000 + global_index * 10_000_000_000
-        observation_times = [start_ns + index * LEAD_NS for index in range(frames)]
+        capture_times = capture_times_ns(start_ns, count=frames + 1, fps=FPS)
         sequences: list[int] = []
         chunk_seq = 0
         previous = None
@@ -107,8 +109,8 @@ def _write_split(
             columns["observation.state"].append(measured[index].tolist())
             columns["observation.velocity"].append(measured_velocity[index].tolist())
             columns["action"].append(applied[index].tolist())
-            columns["observation.backend_time_ns"].append(observation_times[index])
-            columns["action.backend_time_ns"].append(observation_times[index] + LEAD_NS)
+            columns["observation.backend_time_ns"].append(capture_times[index])
+            columns["action.backend_time_ns"].append(capture_times[index + 1])
             next_index += 1
         manifest_episodes.append(
             {
@@ -117,6 +119,7 @@ def _write_split(
                 "attempt_id": attempt_id,
                 "seed": seed,
                 "frame_count": frames,
+                "source_facts": {"control_grid_ns": CONTROL_GRID_NS},
                 "filter_metadata": {
                     "chunk_seq": sequences,
                     "applied_velocities": applied_velocity.tolist(),
@@ -151,7 +154,7 @@ def _make_source(
         "status": "complete",
         "synthetic": False,
         "profile": {"semantic_sha256": PROFILE},
-        "lerobot": {"action_lead_ns": LEAD_NS, "fps": 20, "chunk_size": 60},
+        "lerobot": {"action_lead_ns": LEAD_NS, "fps": FPS, "chunk_size": 60},
         "splits": {"training": train_split, "validation": validation_split},
     }
     _write_json(root / "manifest.json", manifest)
@@ -171,6 +174,7 @@ def _build(
 
 def test_real_filter_rule_loads():
     rule = load_filter_rule(RULE)
+    assert rule.fps == 30
     assert rule.arm_indices == (0, 1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14)
     assert rule.gripper_indices == (7, 15)
     assert rule.min_static_run_frames == 15

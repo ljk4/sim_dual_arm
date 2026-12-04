@@ -18,11 +18,21 @@
 
 | 阶段 | 核心目标 | 建议开发分支 | 状态 |
 | :--- | :--- | :--- | :--- |
-| **阶段一** | 机器人级通用底座：光照/阴影修复 + 木纹/背景墙/分割实景背景合成 + 全仓 `30 Hz / 640×480` 升级 + 三层 DR + 通用双指接触力提取 | `dev/sim-visual-30hz-640x480` | `[ ] 未开始` |
+| **阶段一** | 机器人级通用底座：光照/阴影修复 + 木纹/背景墙/分割实景背景合成 + 全仓 `30 Hz / 640×480` 升级 + 三层 DR + 通用双指接触力提取 | `dev/sim-visual-30hz-640x480` | `[x] 开发与规范验收已确认，已合入 `main` |
 | **阶段二** | 公共 `policy_serving` 上提 + 多槽位 `binding` + 扩展无损 Parquet + 内置 LeRobot `pi05` 适配、跨机 gRPC 推理与 Sim-Real Co-training 管线 | `dev/lerobot-pi05-serving-cotrain` | `[ ] 未开始` |
 | **阶段三** | 零 ROS `rl_env` + `learning/rl/`（Colab 特权 RL-as-Teacher）+ 新双臂强接触任务建模 + 强 DR 并行 EGL 采数（500～2000 条） | `dev/rl-teacher-contact-task` | `[ ] 未开始` |
 | **阶段四** | 真机左爪复装/道具标定 + 20～50 条真机遥操采数 + 云端 $\pi_{0.5}$ Co-training + 四步漏斗真机闭环验收 | `dev/tianji-pi05-sim2real` | `[ ] 未开始` |
 | **阶段五（后续扩展）** | 独立视觉 RL 策略、宏步残差后训练器、真机 4 路视触觉转通用接触力融合、工作站“边拖边录 + 脚踏板”采集导入 | 按子主题独立立项 | `[ ] 规划预留` |
+
+**阶段一验收记录（2026-12-04）**
+
+- 实验室主机完成只读 Mirror / Compare HUD 实测。三路 `640×480` 真机图像在 10 秒内分别达到 `29.7 / 29.9 / 30.0 Hz`（高位、左腕、右腕）。296 组完整真机观测中有 290 组（`98.0%`）与仿真状态及三摄图像按同一源时间戳配对。[同步统计](../../output/_system/debug/pi05_stage1_compare/live_20261204_udp/exact_pairs/metrics.json) · [高位对比](../../output/_system/debug/pi05_stage1_compare/live_20261204_udp/exact_pairs/cam_high_side_by_side.png) · [左腕对比](../../output/_system/debug/pi05_stage1_compare/live_20261204_udp/exact_pairs/cam_left_wrist_side_by_side.png) · [右腕对比](../../output/_system/debug/pi05_stage1_compare/live_20261204_udp/exact_pairs/cam_right_wrist_side_by_side.png)
+- 用户确认接受实景背景差异，并采用留存标定数据优化后的最佳候选。右腕独立复验最大逐点重投影误差为 `3.204 px`，原定 `< 3 px` 门槛未通过。[标定复验记录](../experiments/real2sim-tianji-calibration.md#L115)
+- 仿真视觉验收留存了光照修复、三场景背景合成和 DR 确定性对比图。[光照对比](../../output/_system/debug/pi05_stage1_lighting/comparison.png) · [三场景背景](../../output/_system/debug/pi05_stage1_background/three_scenes.png) · [DR 确定性](../../output/_system/debug/pi05_stage1_dr/determinism.png)
+- Stack 和 Handover 各获两局合格试采，分别生成 ACT smoke 模型。两任务的 smoke 模型均运行闭环至超时并完成录制。以各自试采标签回放的闭环均返回 `TASK_SUCCEEDED`。[Stack 闭环产物](../../output/marvin/mujoco/stack/debug/pi05-candidate-pilot.qReuoOPw/) · [Handover 闭环产物](../../output/marvin/mujoco/handover/debug/pi05-candidate-pilot.0gs4IE3b/)
+- 12 月 4 日候选版复验中，`mujoco` 通过 659 项，跳过 1 项缺少 SDK 的协议检查。`runtime` 通过 80 项，另补验 2 项协议检查。`lerobot` 增量验证通过 4 项。`tianji` 的 109 项离线验证于 12 月 3 日通过。
+- `norm/sim-visual-30hz-640x480` 基于 `87b1740` 完成规范收敛。四端增量验证通过，MuJoCo 428 项、Runtime 367 项、LeRobot 198 项（含 50 条合成数据转换）、TianJi 离线 109 项。Stack 和 Handover 的四步闭环沿用开发阶段实测证据。
+- 同种子下，空桌、Stack、Handover、训练 DR 和 OOD 的三摄共 15 路图像逐像素一致。禁止导入 `rclpy` 后，核心场景与渲染仍可运行。两任务的 `500/1000 ms` 执行窗均为 `2 ms` 和 `10 ms` 控制网格的整数倍。[渲染对比图](../../output/_system/debug/pi05_stage1_norm/visual/render_comparison.png) · [像素对比统计](../../output/_system/debug/pi05_stage1_norm/visual/render_comparison.json)
 
 ---
 

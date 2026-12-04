@@ -1,8 +1,10 @@
 """RealSense receipt metadata tests use in-memory source frames only."""
 
 import threading
+from types import SimpleNamespace
 
 import numpy as np
+import pytest
 from robot_backend_hardware.common.camera import capture
 from robot_backend_hardware.common.camera.capture import CameraConfig, RealSenseStream
 
@@ -49,6 +51,33 @@ def test_metadata_before_first_frame_and_after_missing_source_frames():
     stream._capture_loop()
     assert stream.get_frame_with_meta() == (None, 0, None)
     assert stream.frame_count == 0
+
+
+def test_manual_color_controls_disable_auto_modes_and_check_readback():
+    names = ("enable_auto_exposure", "exposure", "enable_auto_white_balance", "white_balance")
+    rs = SimpleNamespace(
+        option=SimpleNamespace(**{name: name for name in names}),
+        stream=SimpleNamespace(color="rgb"),
+    )
+    writes = {}
+    sensor = SimpleNamespace(
+        get_stream_profiles=lambda: [
+            SimpleNamespace(stream_type=lambda: "depth"),
+            SimpleNamespace(stream_type=lambda: "rgb"),
+        ],
+        supports=lambda option: option in names,
+        set_option=writes.__setitem__,
+        get_option=writes.__getitem__,
+    )
+    profile = SimpleNamespace(get_device=lambda: SimpleNamespace(query_sensors=lambda: [sensor]))
+    stream = RealSenseStream(CameraConfig(name="fake-rgb", exposure=156, white_balance=4600))
+
+    stream._apply_color_controls(rs, profile)
+    assert tuple(writes.items()) == tuple(zip(names, (0.0, 156.0, 0.0, 4600.0), strict=True))
+
+    sensor.get_option = lambda option: writes[option] - 1
+    with pytest.raises(RuntimeError, match="readback"):
+        stream._apply_color_controls(rs, profile)
 
 
 def test_metadata_returns_an_isolated_frame_copy(monkeypatch):

@@ -30,6 +30,10 @@ class TianJiRobotIO:
         )
         if set(camera.name for camera in settings.cameras) != set(profile.camera_names):
             raise ValueError("hardware configuration must provide every profile camera")
+        rates = {camera.fps for camera in settings.cameras}
+        if len(rates) != 1:
+            raise ValueError("synchronized profile cameras must have the same frame rate")
+        self.capture_hz = rates.pop()
         self.devices = build_devices(settings)
         self._closing = threading.Event()
         self._gripper_lock = threading.Lock()
@@ -137,13 +141,14 @@ class TianJiRobotIO:
                 {f"{side}arm_gripper_cmd_pos": np.array([q[index]])}
             )
 
-    def capture(self):
+    def capture(self, *, allow_wait: bool = False):
         result = {}
         now = time.monotonic()
         # These three RealSense streams expose monotonic receipt metadata. A
         # stream without metadata is rejected rather than given a fresh stamp.
         streams = {stream.name: stream for stream in self.devices.cameras._streams}
         sequences = {}
+        waiting = False
         for camera in self.profile.cameras:
             stream = streams[camera.name]
             if not hasattr(stream, "get_frame_with_meta"):
@@ -153,13 +158,19 @@ class TianJiRobotIO:
                 frame is None
                 or received is None
                 or now - received > 0.1
-                or sequence <= self._frame_sequences.get(camera.name, -1)
             ):
+                raise RuntimeError(f"stale camera frame: {camera.name}")
+            previous = self._frame_sequences.get(camera.name, -1)
+            if allow_wait and sequence == previous:
+                waiting = True
+            elif sequence <= previous:
                 raise RuntimeError(f"stale camera frame: {camera.name}")
             if frame.shape != (camera.height, camera.width, 3) or frame.dtype != np.uint8:
                 raise RuntimeError(f"camera shape/encoding mismatch: {camera.name}")
             result[camera.name] = (frame, stream.get_intrinsics(), received, sequence)
             sequences[camera.name] = sequence
+        if waiting:
+            return None
         self._frame_sequences.update(sequences)
         return result
 

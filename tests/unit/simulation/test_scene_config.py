@@ -62,7 +62,7 @@ def test_default_config_loads_frozen_typed_values():
     assert config.robot.gripper_closed_total == pytest.approx(0.0)
     assert config.task.environment == "stack"
     assert config.task.frame == "robot_base"
-    assert config.task.camera_mount.position == (0.106239, 0.042154, 1.211288)
+    assert config.task.camera_mount.position == (0.106347, 0.040486, 1.211666)
     assert config.table.top_z == pytest.approx(0.725)
     assert [obj.name for obj in config.objects] == ["source", "target"]
     assert [camera.name for camera in config.cameras] == [
@@ -70,7 +70,7 @@ def test_default_config_loads_frozen_typed_values():
         "cam_left_wrist",
         "cam_right_wrist",
     ]
-    assert all(camera.width == 320 and camera.height == 240 for camera in config.cameras)
+    assert all(camera.width == 640 and camera.height == 480 for camera in config.cameras)
     assert config.reset.home_joint_positions.left == (
         0.088013,
         -0.561975,
@@ -291,7 +291,7 @@ def test_camera_parent_and_shared_resolution_are_enforced(tmp_path):
 
     resolution_path = config_with(
         tmp_path,
-        lambda document: document["cameras"]["cam_right_wrist"].__setitem__("width", 640),
+        set_value("cameras", "cam_right_wrist", "width", value=639),
     )
     with pytest.raises(StackSceneConfigError) as caught:
         load_marvin_stack_scene_config(resolution_path)

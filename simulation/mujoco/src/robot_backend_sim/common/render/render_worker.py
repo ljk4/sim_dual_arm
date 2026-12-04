@@ -19,6 +19,7 @@ from typing import Protocol
 import numpy as np
 from robot_contracts.models import RunContext
 
+from robot_backend_sim.common.render.background import SceneBackground
 from robot_backend_sim.common.render.rendering import SceneRenderer, SceneRenderError, Snapshot
 from robot_backend_sim.common.render.visibility import count_visible_pixels
 
@@ -118,12 +119,6 @@ class _Renderer(Protocol):
 RendererFactory = Callable[[object, tuple[str, ...], int, int], _Renderer]
 
 
-def _default_factory(
-    model: object, camera_names: tuple[str, ...], width: int, height: int
-) -> _Renderer:
-    return SceneRenderer(model, camera_names, width=width, height=height)
-
-
 class RendererThread:
     """One bounded renderer thread with a private EGL context."""
 
@@ -139,6 +134,8 @@ class RendererThread:
         health_timeout_s: float,
         renderer_factory: RendererFactory | None = None,
         segmentation_geoms: Mapping[str, tuple[int, int]] | None = None,
+        background: SceneBackground | None = None,
+        copy_model: bool = False,
     ) -> None:
         if not camera_names:
             raise ValueError("camera_names must not be empty")
@@ -150,7 +147,9 @@ class RendererThread:
         self._camera_names = tuple(camera_names)
         self._width = int(width)
         self._height = int(height)
-        self._factory = _default_factory if renderer_factory is None else renderer_factory
+        self._factory = renderer_factory
+        self._background = background
+        self._copy_model = copy_model
         self._segmentation_geoms = (
             None if segmentation_geoms is None else dict(segmentation_geoms)
         )
@@ -306,9 +305,17 @@ class RendererThread:
         renderer: _Renderer | None = None
         startup_error: BaseException | None = None
         try:
-            renderer = self._factory(
-                self._model, self._camera_names, self._width, self._height
-            )
+            if self._factory is None:
+                renderer = SceneRenderer(
+                    self._model,
+                    self._camera_names,
+                    width=self._width,
+                    height=self._height,
+                    background=self._background,
+                    copy_model=self._copy_model,
+                )
+            else:
+                renderer = self._factory(self._model, self._camera_names, self._width, self._height)
         except BaseException as error:  # noqa: BLE001 - startup fault is reported
             startup_error = error
         with self._lock:
@@ -336,13 +343,14 @@ class RendererThread:
                     self._in_flight = True
                 try:
                     assert renderer is not None
-                    frames = renderer.render_rgb(capture.snapshot)
-                    quality = self._render_quality(renderer, capture)
+                    frames, quality = self._render_capture(renderer, capture)
                     result = RenderedCapture(
                         capture=capture,
                         frames=MappingProxyType(dict(frames)),
                         rendered_wall_ns=time.monotonic_ns(),
-                        quality=quality,
+                        quality=None if quality is None else MappingProxyType({
+                            camera: MappingProxyType(values) for camera, values in quality.items()
+                        }),
                     )
                 except BaseException as error:  # noqa: BLE001 - fault must stop the backend
                     reason = (
@@ -385,16 +393,35 @@ class RendererThread:
                     failure=failure,
                 )
 
-    def _render_quality(
+    def _render_capture(
         self, renderer: _Renderer, capture: Capture
+    ) -> tuple[Mapping[str, np.ndarray], Mapping[str, Mapping[str, int]] | None]:
+        background = self._background
+        mask_identity = (
+            capture.context.backend_instance_id,
+            str(capture.context.clock_epoch),
+            str(capture.capture_seq),
+        ) if background is not None and background.mask_directory is not None else None
+        if isinstance(renderer, SceneRenderer):
+            frames, counts = renderer.render_capture(
+                capture.snapshot, self._segmentation_geoms, mask_identity=mask_identity
+            )
+            return frames, counts or None
+        frames = renderer.render_rgb(capture.snapshot)
+        render = getattr(renderer, "render_segmentation", None)
+        need_segmentation = bool(self._segmentation_geoms) or mask_identity is not None
+        segmentations = render(capture.snapshot) if need_segmentation and render else {}
+        if background is not None and mask_identity is not None:
+            masks = {name: background.mask(segmentation) for name, segmentation in segmentations.items()}
+            background.write_masks(masks, identity=mask_identity)
+        return frames, self._render_quality(segmentations)
+
+    def _render_quality(
+        self, segmentations: Mapping[str, np.ndarray]
     ) -> Mapping[str, Mapping[str, int]] | None:
         targets = self._segmentation_geoms
-        if not targets:
+        if not targets or not segmentations:
             return None
-        render = getattr(renderer, "render_segmentation", None)
-        if render is None:
-            return None
-        segmentations = render(capture.snapshot)
         counts: dict[str, dict[str, int]] = {}
         for camera, segmentation in segmentations.items():
             counts[camera] = {
@@ -403,9 +430,7 @@ class RendererThread:
                 )
                 for name, (object_id, object_type) in targets.items()
             }
-        return MappingProxyType(
-            {camera: MappingProxyType(values) for camera, values in counts.items()}
-        )
+        return counts
 
     def _publish(self, result: RenderedCapture) -> None:
         try:

@@ -46,9 +46,11 @@ scripts/check_config.sh
 | 夹爪协议 | Modbus RTU，115200 baud，ID 1，90 mm 行程，`invert_stroke=true` |
 | RGB 相机 | `cam_high` / `cam_left_wrist` / `cam_right_wrist`，按配置中的 RealSense 序列号识别 |
 | 视触觉 | 四路 V4L2 物理路径，自动曝光，每路独立 FFmpeg 进程 |
-| 图像 | 原始采集 640×480@30 FPS；`cam_high`（`fovy=42°`）与腕部 RealSense 相机支持在 `remap` 中配置去畸变与 `320×240` 仿真针孔重映射 |
+| 图像 | 原始采集 640×480@30 FPS；三路 RealSense 去畸变后重映射为 640×480 居中针孔，`cam_high` 的垂直视场为 42°，两路腕摄为 60° |
 
 夹爪识别优先匹配 USB 物理端口，再使用现有设备链接，最后尝试序列号。更换接线或设备时修改同一份 `devices.yaml`。
+
+在 `devices.yaml` 对应的 RealSense 相机条目中填写 `exposure` 或 `white_balance`，可分别锁定曝光或白平衡。驱动会关闭相应自动模式并核对设备回读。也可单独配置 `auto_exposure` 或 `auto_white_balance`。
 
 ## 设备装配与接口
 
@@ -104,7 +106,7 @@ scripts/calibrate_handeye.sh --solve-session "$SESSION"
 测试使用 Fake SDK、Modbus 寄存器和合成标定数据，并禁止网络连接。在仓库根目录将源码送入容器后执行：
 
 ```bash
-tar -cf - hardware shared/common/tools shared/robots/marvin |
+tar -cf - hardware/tianji shared |
   ./env.sh exec tianji bash -ec '
     test_root=$(mktemp -d /tmp/tianji-device-tests.XXXXXXXX)
     trap '\''rm -rf -- "$test_root"'\'' EXIT

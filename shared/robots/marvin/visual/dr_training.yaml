@@ -1,0 +1,22 @@
+enabled: true
+geometry:
+  camera_pos_jitter_m: 0.005
+  camera_rot_jitter_deg: 1.2
+  table_top_z_jitter_m: 0.004
+dynamics:
+  friction_scale_range: [0.85, 1.15]
+  object_mass_scale_range: [0.9, 1.1]
+  joint_damping_scale_range: [0.9, 1.1]
+  initial_joint_jitter_deg: 3.0
+  arm_delay_jitter_steps: 2
+  gripper_delay_jitter_steps: 3
+  observation_joint_noise_std_rad: 0.001
+visual:
+  table_textures: [wood_grain.png, wood_grain_training.png]
+  light_diffuse_jitter: 0.10
+  light_direction_jitter_deg: 6.0
+  light_color_jitter: 0.08
+  key_light_shadow_probability: 0.65
+  table_reflectance_jitter: 0.04
+  object_rgba_jitter: 0.04
+  distractor_count: 2

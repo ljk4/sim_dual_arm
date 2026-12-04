@@ -12,7 +12,7 @@ from robot_contracts.episodes import RuntimeResult, TaskResult
 from robot_contracts.execution_feedback import ExecutionFeedback
 from robot_contracts.models import RunContext
 from robot_contracts.stream_request import StreamRequest
-from robot_contracts.trajectory.follower_reference import FollowerReference
+from robot_contracts.trajectory.follower_reference import FollowerReference, FollowerValidationLimits
 from robot_run_logging import EventContext, Scalar
 
 from dual_arm_runtime.observation import ExactObservation
@@ -107,6 +107,8 @@ class Recorder(Protocol):
 class ControlPort(Protocol):
     @property
     def lease_id(self) -> str: ...
+
+    def bind_control_grid(self, grid_ns: int) -> FollowerValidationLimits | None: ...
 
     def wait_ready(self) -> None: ...
 

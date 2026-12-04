@@ -34,12 +34,8 @@ class ResetConfig(StrictMappingModel):
 class TeacherConfig(StrictMappingModel):
     """Program-teacher stream identity, independent of policy RPC settings."""
 
-    chunk_size: Annotated[int, Field(strict=True, ge=STREAM_CHUNK_SIZE, le=STREAM_CHUNK_SIZE)] = (
-        STREAM_CHUNK_SIZE
-    )
-    action_period_ns: Annotated[
-        int, Field(strict=True, ge=STREAM_PERIOD_NS, le=STREAM_PERIOD_NS)
-    ] = STREAM_PERIOD_NS
+    chunk_size: Annotated[PositiveInt, Field(ge=2, le=128)] = STREAM_CHUNK_SIZE
+    action_period_ns: Annotated[PositiveInt, Field(le=1_000_000_000)] = STREAM_PERIOD_NS
     initial_lead_ns: PositiveInt = 250_000_000
     max_chunks: Annotated[PositiveInt, Field(le=MAX_CHUNKS)] = 128
     total_sim_deadline_ns: PositiveInt = 30_000_000_000

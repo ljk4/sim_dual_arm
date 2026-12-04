@@ -28,6 +28,7 @@ from robot_backend_sim.common.tasks.config import (
     IKSettingsBase,
     Vec3,
 )
+from robot_backend_sim.marvin.robot_config import Seven
 
 __all__ = [
     "ApproachSettings",
@@ -87,10 +88,25 @@ class ApproachSettings(StrictMappingModel):
 
 class HandoverSettings(StrictMappingModel):
     block_center_offset_m: Vec3
+    held_block_center_correction_m: Vec3 = (0.0, 0.0, 0.0)
+    held_block_yaw_correction_deg: StrictFloat = 0.0
 
 
 class RetreatSettings(StrictMappingModel):
     left_tcp_position_m: Vec3
+
+
+class TeacherPathSettings(StrictMappingModel):
+    ik_seeds_rad: dict[
+        Literal[
+            "left_pregrasp", "left_grasp", "left_handover",
+            "right_handover_pregrasp", "right_handover_grasp", "right_preplace", "right_place",
+        ],
+        Seven,
+    ]
+    left_escape_offsets_rad: Annotated[
+        tuple[Seven, ...], BeforeValidator(as_tuple), Field(min_length=1)
+    ]
 
 
 class TransportSettings(StrictMappingModel):
@@ -159,6 +175,7 @@ class HandoverPlanConfig(StrictMappingModel):
     approach: ApproachSettings
     handover: HandoverSettings
     retreat: RetreatSettings
+    teacher_path: TeacherPathSettings
     transport: TransportSettings
     execution: ExecutionSettings
     diagnostics: DiagnosticsSettings

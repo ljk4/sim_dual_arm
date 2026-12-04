@@ -86,9 +86,9 @@ def test_stack_bindings_have_si_units_and_exact_orders():
     assert profile.joints[0].max_velocity == 0.8
     assert profile.joints[7].max_velocity == 0.04
     assert [(camera.width, camera.height) for camera in profile.cameras] == [
-        (320, 240),
-        (320, 240),
-        (320, 240),
+        (640, 480),
+        (640, 480),
+        (640, 480),
     ]
 
 
@@ -202,7 +202,7 @@ def test_interface_digest_ignores_profile_id_initial_and_calibration(tmp_path):
     assert reloaded.interface_digest == base.interface_digest
 
     changed_topology = _stack_document()
-    changed_topology["cameras"][0]["width"] = 640
+    changed_topology["cameras"][0]["width"] += 1
     assert load_profile(_write(tmp_path, changed_topology, "topo.json"), SCHEMAS).interface_digest != (
         base.interface_digest
     )
