@@ -33,17 +33,39 @@ class CompiledScene:
     def __init__(self, model: mujoco.MjModel, data: mujoco.MjData) -> None:
         self.model = model
         self.data = data
+        self._nominal_cam_pos = model.cam_pos.copy()
+        self._nominal_cam_quat = model.cam_quat.copy()
+        self._record_expected_camera_poses()
         self.render_background: SceneBackground | None = None
         # The compiled model is immutable, so resolve the body-name table once
         # instead of rebuilding it on every 500 Hz contact-snapshot capture.
         self.body_names: tuple[str, ...] = tuple(
-            str(model.body(index).name) or f"body[{index}]"
-            for index in range(int(model.nbody))
+            str(model.body(index).name) or f"body[{index}]" for index in range(int(model.nbody))
         )
         self.geom_names: tuple[str, ...] = tuple(
-            str(model.geom(index).name) or f"geom[{index}]"
-            for index in range(int(model.ngeom))
+            str(model.geom(index).name) or f"geom[{index}]" for index in range(int(model.ngeom))
         )
+
+    def nominal_camera_pose(self, name: str) -> tuple[tuple[float, ...], tuple[float, ...]]:
+        """Return the camera's immutable compiled calibration reference."""
+        camera_id = int(self.model.camera(name).id)
+        return (
+            tuple(float(value) for value in self._nominal_cam_pos[camera_id]),
+            tuple(float(value) for value in self._nominal_cam_quat[camera_id]),
+        )
+
+    def expected_camera_pose(self, name: str) -> tuple[tuple[float, ...], tuple[float, ...]]:
+        """Return the exact local pose produced by the most recent scene reset."""
+        camera_id = int(self.model.camera(name).id)
+        return (
+            tuple(float(value) for value in self._expected_cam_pos[camera_id]),
+            tuple(float(value) for value in self._expected_cam_quat[camera_id]),
+        )
+
+    def _record_expected_camera_poses(self) -> None:
+        """Snapshot an intentional scene pose update without aliasing MjModel views."""
+        self._expected_cam_pos = self.model.cam_pos.copy()
+        self._expected_cam_quat = self.model.cam_quat.copy()
 
     @property
     def contact_object_names(self) -> tuple[str, ...]:
@@ -88,7 +110,9 @@ class CompiledScene:
         data.xfrc_applied[:] = 0.0
         data.qacc_warmstart[:] = 0.0
 
-    def capture_positions(self, positions: tuple[float, ...], capture_seq: int) -> tuple[float, ...]:
+    def capture_positions(
+        self, positions: tuple[float, ...], capture_seq: int
+    ) -> tuple[float, ...]:
         """Provide the observed state for a capture; physical feedback uses the measured state."""
         return positions
 

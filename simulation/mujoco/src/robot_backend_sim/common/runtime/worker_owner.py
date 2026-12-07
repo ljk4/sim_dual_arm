@@ -31,6 +31,7 @@ from robot_backend_sim.common.control.control_state import (
 from robot_backend_sim.common.control.feedback_mailbox import FeedbackMailbox
 from robot_backend_sim.common.follower.follower_protocol import follower_reference_from_chunk_status
 from robot_backend_sim.common.motion.motion_controller import Phase
+from robot_backend_sim.common.physics.finger_pad_force import ordered_pad_forces
 from robot_backend_sim.common.physics.robot_adapters import build_io_for, build_scene_for
 from robot_backend_sim.common.physics.scene_container import CompiledScene
 from robot_backend_sim.common.render.render_worker import Capture, RenderedCapture, RendererThread
@@ -149,9 +150,7 @@ class _Owner:
     def start(self) -> None:
         self._thread.start()
 
-    def wait_ready(
-        self, timeout_s: float
-    ) -> tuple[CompiledScene, RobotProfile, SceneConfigLike]:
+    def wait_ready(self, timeout_s: float) -> tuple[CompiledScene, RobotProfile, SceneConfigLike]:
         done, _pending = wait((self._ready,), timeout=timeout_s)
         if not done:
             raise TimeoutError("physics owner did not become ready")
@@ -241,15 +240,21 @@ class _Owner:
             scene.reset(self._config.seed)
             self._reset_seed = self._config.seed
             io = build_io_for(
-                scene, self._profile,
+                scene,
+                self._profile,
                 velocity_feedforward=self._config.velocity_feedforward,
             )
             self._io = io
             synced_initial = (
-                None if self._initial_positions is None else io.sync_positions(self._initial_positions)
+                None
+                if self._initial_positions is None
+                else io.sync_positions(self._initial_positions)
             )
             controller = ControlSession(
-                scene, io, self._control_config, stream_config=self._stream_config,
+                scene,
+                io,
+                self._control_config,
+                stream_config=self._stream_config,
                 initial_positions=synced_initial,
                 max_history=self._config.command_history_capacity,
                 max_chunk_history=self._config.chunk_history_capacity,
@@ -295,9 +300,7 @@ class _Owner:
                     if now - next_step_ns > self._config.max_catchup_steps * step_ns:
                         next_step_ns = now
                     continue
-                timeout = min(
-                    _OWNER_IDLE_SLEEP_S, max(0.0, (next_step_ns - now) / 1_000_000_000)
-                )
+                timeout = min(_OWNER_IDLE_SLEEP_S, max(0.0, (next_step_ns - now) / 1_000_000_000))
                 try:
                     operation = self._queue.get(timeout=timeout)
                 except queue.Empty:
@@ -396,7 +399,9 @@ class _Owner:
             positions, seed = payload
             effective_seed = self._reset_seed if seed is None else int(seed)
             new_context = controller.sync_positions(
-                tuple(float(v) for v in positions), effective_seed, now  # type: ignore[arg-type]
+                tuple(float(v) for v in positions),
+                effective_seed,
+                now,  # type: ignore[arg-type]
             )
             if self._task_plugin is not None:
                 self._task_plugin.reset("SYNC_POSITIONS")
@@ -427,37 +432,65 @@ class _Owner:
         if name == "task_snapshot":
             context, lease_id, request_id, content_digest, episode_id, seed = payload
             return plugin.prepare_snapshot(
-                scene=self._scene, controller=controller, context=context,  # type: ignore[arg-type]
-                lease_id=lease_id, request_id=request_id,  # type: ignore[arg-type]
-                content_digest=content_digest, episode_id=episode_id,  # type: ignore[arg-type]
-                seed=seed, capture_seq=self._capture_seq,  # type: ignore[arg-type]
-                sim_time_ns=self._sim_ns(), now=now, reset_seed=self._reset_seed,
+                scene=self._scene,
+                controller=controller,
+                context=context,  # type: ignore[arg-type]
+                lease_id=lease_id,
+                request_id=request_id,  # type: ignore[arg-type]
+                content_digest=content_digest,
+                episode_id=episode_id,  # type: ignore[arg-type]
+                seed=seed,
+                capture_seq=self._capture_seq,  # type: ignore[arg-type]
+                sim_time_ns=self._sim_ns(),
+                now=now,
+                reset_seed=self._reset_seed,
             )
         if name == "task_commit":
             snapshot, plan, request_id, content_digest, context, lease_id = payload
             return plugin.commit_prepare(
-                scene=self._scene, controller=controller, snapshot=snapshot,  # type: ignore[arg-type]
-                plan=plan, request_id=request_id, content_digest=content_digest,  # type: ignore[arg-type]
-                context=context, lease_id=lease_id, now=now,  # type: ignore[arg-type]
+                scene=self._scene,
+                controller=controller,
+                snapshot=snapshot,  # type: ignore[arg-type]
+                plan=plan,
+                request_id=request_id,
+                content_digest=content_digest,  # type: ignore[arg-type]
+                context=context,
+                lease_id=lease_id,
+                now=now,  # type: ignore[arg-type]
             )
         if name == "task_start":
             (
-                context, lease_id, request_id, content_digest, plan_digest, task_epoch, episode_id,
+                context,
+                lease_id,
+                request_id,
+                content_digest,
+                plan_digest,
+                task_epoch,
+                episode_id,
             ) = payload
             status = controller.current_status()
             return plugin.start(
-                controller=controller, context=context, lease_id=lease_id,  # type: ignore[arg-type]
-                request_id=request_id, content_digest=content_digest,  # type: ignore[arg-type]
-                plan_digest=plan_digest, task_epoch=task_epoch,  # type: ignore[arg-type]
-                episode_id=episode_id, sim_time_ns=self._sim_ns(),  # type: ignore[arg-type]
-                wall_ns=now, command_id="" if status is None else status.command_id,
+                controller=controller,
+                context=context,
+                lease_id=lease_id,  # type: ignore[arg-type]
+                request_id=request_id,
+                content_digest=content_digest,  # type: ignore[arg-type]
+                plan_digest=plan_digest,
+                task_epoch=task_epoch,  # type: ignore[arg-type]
+                episode_id=episode_id,
+                sim_time_ns=self._sim_ns(),  # type: ignore[arg-type]
+                wall_ns=now,
+                command_id="" if status is None else status.command_id,
             )
         if name == "task_chunk_view":
             context, task_epoch, capture_seq, observation_time_ns = payload
             return plugin.chunk_view(
-                context=context, task_epoch=task_epoch,  # type: ignore[arg-type]
-                capture_seq=capture_seq, observation_time_ns=observation_time_ns,  # type: ignore[arg-type]
-                latest_capture_seq=self._capture_seq, capture_times=self._capture_times,
+                context=context,
+                task_epoch=task_epoch,  # type: ignore[arg-type]
+                capture_seq=capture_seq,
+                observation_time_ns=observation_time_ns,  # type: ignore[arg-type]
+                latest_capture_seq=self._capture_seq,
+                capture_times=self._capture_times,
                 current_sim_time_ns=self._sim_ns(),
             )
         if name == "task_state":
@@ -500,7 +533,9 @@ class _Owner:
         self._accepted_commands += int(original is None and request.kind != REQUEST_STREAM_NEXT)
         status = reply.status
         if (
-            original is None and reply.accepted and status is not None
+            original is None
+            and reply.accepted
+            and status is not None
             and packet.request is not None
         ):
             prepared = packet.prepared
@@ -599,16 +634,22 @@ class _Owner:
         status = controller.current_status()
         self._capture_seq += 1
         self._capture_count += 1
-        positions = self._scene.capture_positions(reply.snapshot.measured_positions, self._capture_seq)
+        positions = self._scene.capture_positions(
+            reply.snapshot.measured_positions, self._capture_seq
+        )
         self._capture_times.append((self._capture_seq, reply.snapshot.measurement_sim_time_ns))
+        pad_forces = getattr(self._last_task_observation, "finger_pad_forces", ())
         capture = Capture(
-            context=context, capture_seq=self._capture_seq,
+            context=context,
+            capture_seq=self._capture_seq,
             sim_time_ns=reply.snapshot.measurement_sim_time_ns,
             joint_names=reply.snapshot.joint_names,
             positions=positions,
             velocities=reply.snapshot.measured_velocities,
             phase=reply.snapshot.phase.value,
-            command_id=None if status is None else status.command_id, snapshot=snapshot,
+            command_id=None if status is None else status.command_id,
+            snapshot=snapshot,
+            contact_force=ordered_pad_forces(pad_forces) if pad_forces else None,
         )
         self._update_task_feedback(capture)
         if not renderer.submit(capture):

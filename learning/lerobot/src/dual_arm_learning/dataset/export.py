@@ -155,7 +155,9 @@ def _validate_row_clock(
     if label_time != observation_time + period:
         raise ExportError(f"{location}: label time differs from the next capture")
     if not is_adjacent_capture(period, config.action_lead_ns, grid_ns):
-        raise ExportError(f"{location}: observation period differs from the configured capture rate")
+        raise ExportError(
+            f"{location}: observation period differs from the configured capture rate"
+        )
     started = require_int(row.get("started_backend_time_ns"), f"{location}.started_backend_time_ns")
     block_end = require_int(
         row.get("block_end_backend_time_ns"), f"{location}.block_end_backend_time_ns"
@@ -168,7 +170,16 @@ def _validate_row_clock(
 def _validate_row_vectors(
     row: dict[str, Any], location: str, config: DatasetConfig
 ) -> dict[str, np.ndarray]:
-    return {
+    if type(row.get("done")) is not bool:
+        raise ExportError(f"{location}.done: requires a recorded task terminal fact")
+    reward = row.get("reward")
+    if type(reward) not in (int, float) or not np.isfinite(reward) or reward not in (0.0, 1.0):
+        raise ExportError(f"{location}.reward: requires a sparse recorded terminal reward")
+    require_int(
+        row.get("task_state_sample_backend_time_ns"),
+        f"{location}.task_state_sample_backend_time_ns",
+    )
+    vectors = {
         "applied": require_vector(
             row.get("applied_positions"), f"{location}.applied_positions", config.state_dim
         ),
@@ -179,6 +190,20 @@ def _validate_row_vectors(
             row.get("measured_velocities"), f"{location}.measured_velocities", config.state_dim
         ),
     }
+    if "contact_force" in row:
+        from robot_contracts.contact_force import CONTACT_FORCE_SHAPE
+
+        sampled = require_int(
+            row.get("contact_force_backend_time_ns"), f"{location}.contact_force_backend_time_ns"
+        )
+        if sampled != row["observation_backend_time_ns"]:
+            raise ExportError(f"{location}: contact force must match the observed capture time")
+        vectors["contact_force"] = require_chunk(
+            row["contact_force"],
+            f"{location}.contact_force",
+            *CONTACT_FORCE_SHAPE,
+        )
+    return vectors
 
 
 def _validate_camera_record(
@@ -440,9 +465,7 @@ def _predict_episode(
     synthetic: bool = False,
 ) -> SourceEpisode:
     export_dir = resolve_export_dir(entry["attempt_dir"], config.attempt_export_glob)
-    rows, raw_by_chunk, labels, quality, facts = _validate_export(
-        export_dir, config, profile_hash
-    )
+    rows, raw_by_chunk, labels, quality, facts = _validate_export(export_dir, config, profile_hash)
     if labels.get("seed") != entry["seed"]:
         raise ExportError(
             f"{export_dir}: labels seed {labels.get('seed')} != selected seed {entry['seed']}"
@@ -451,9 +474,7 @@ def _predict_episode(
         raise ExportError(f"{export_dir}: export is not quality qualified")
     action_source = str(labels.get("action_source", ""))
     if action_source not in {"teacher", "teleop_gamepad", "policy"}:
-        raise ExportError(
-            f"{export_dir}: unsupported demonstration source {action_source!r}"
-        )
+        raise ExportError(f"{export_dir}: unsupported demonstration source {action_source!r}")
     if (
         action_source in {"teleop_gamepad", "policy"}
         and labels.get("test_only") is not False

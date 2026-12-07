@@ -16,7 +16,9 @@
 | --- | --- | --- |
 | `backend.kind` / `backend.implementation` | `simulation` / `mujoco` | runtime 采集/推理选择与仿真后端 |
 | `runtime.implementation` | `ros2` | runtime 采集/推理选择 |
-| `learning.implementation` / `learning.adapter` | `lerobot` / `act` | learning 转换、训练与推理服务 |
+| `learning.act.implementation` / `learning.act.adapter` | `lerobot` / `act` | learning 转换、训练与推理服务 |
+
+`learning` 按策略范式命名槽位。ACT 使用 `learning.act`，其中集中声明 `implementation`、`adapter`、`dataset`、`training` 与 `policy_service`。学习阶段的公共结构门禁检查所选槽位的 `adapter` 与 `training`；具体转换和训练入口检查其所需的数据集配方。槽位结构允许在线 RL 省略 `dataset`。Runtime 推理仅校验控制与接口配方，学习端策略服务显式选择相应槽位。
 
 `hardware` 与 `hardware/tianji` 的控制/相机底座已就位，待完成 ROS 2 Robot API 与运行时真机钩子后接入方案选择（详见[架构扩展与演进指南](../../../docs/features/架构扩展与演进指南.md)）。
 
@@ -35,9 +37,9 @@ shared/scenarios/<robot>/<backend>/<task>/
 ## 路径基准
 
 - binding 内的所有路径相对 binding 文件所在目录解析，与调用者 cwd 无关。
-- `source_roots` 必须相对 binding 目录；`profiles.*`、`recipes.*`、`interfaces.extension_ros[*]` 必须位于 binding 目录或某个 `source_root` 之内。例如 `marvin/mujoco/stack` 与 `marvin/mujoco/handover` 通过 `source_roots: ["../../../../robots/marvin"]` 声明对 `shared/robots/marvin/` 的访问根，引用其公共观测/动作/控制档案和 `marvin_teacher_api_msgs`。
+- `source_roots` 必须相对 binding 目录；`profiles.*`、`recipes.*`、`learning.<family>.{dataset,training,policy_service}`、`interfaces.extension_ros[*]` 必须位于 binding 目录或某个 `source_root` 之内。例如 `marvin/mujoco/stack` 与 `marvin/mujoco/handover` 通过 `source_roots: ["../../../../robots/marvin"]` 声明对 `shared/robots/marvin/` 的访问根，引用其公共观测/动作/控制档案和 `marvin_teacher_api_msgs`。
 - `artifact_roots` 可写绝对路径，容器数据根为 `/data`。学习端校验显式模型路径位于 binding 目录、source root 或 artifact root 内。
-- `profiles.*`、`recipes.*` 必须是文件，`interfaces.extension_ros[*]` 必须是目录。
+- `profiles.*`、`recipes.*` 与各学习槽位的配方引用必须是文件，`interfaces.extension_ros[*]` 必须是目录。
 - `--robot <robot> --backend <backend> --task <task>` 查找 `<shared-root>/scenarios/<robot>/<backend>/<task>/binding.yaml`；`shared-root` 取显式参数、`SHARED_ROOT` 或容器内 `/shared`。档案 schema 固定从 `<shared-root>/common/interfaces/schemas` 读取。
 - 配方内部的 profile、场景、控制路径相对配方文件自身解析；容器内的 `/app`、`/shared`、`/data`、`/build` 为挂载路径。
 
@@ -82,7 +84,7 @@ scripts/serve_policy.sh --robot <robot> --backend <backend> --task <task> \
 | 更换内容 | 配置切换（现有实现） | 需要新增实现 |
 | --- | --- | --- |
 | checkpoint | 用 `--model` 指定新的模型目录 | 观测、动作或分块契约变化时同步适配器、处理器与档案 |
-| 学习算法 | 已有第二个适配器实现时，切换 `learning.adapter` 及相应配方引用 | 在 `learning/` 实现适配器与 bundle 校验（如 RL），再在 binding 选择 |
+| 学习算法 | 已有第二个适配器实现时，选择 `learning.<family>` 槽位及其 `adapter`、`dataset`、`training`、`policy_service` 配方引用 | 在 `learning/` 实现适配器与 bundle 校验（如 RL），再在 binding 选择 |
 | 机器人 | 改 `profiles.*` 及 control/stream/follower/scene/task 配方引用 | 在 `shared/robots/<robot>/` 添加资产与档案，并在对应仿真/硬件后端补全驱动与插件 |
 | 执行后端 | 改 `backend.implementation` 与后端配方 | 新增 `simulation/<backend>/` 或 `hardware/<backend>/` 并实现 `robot_api_msgs` |
 | 任务 | 改 `backend.task_type`、task 配方与扩展引用 | 任务逻辑在所属端实现；任务专用接口放 `extensions/` |

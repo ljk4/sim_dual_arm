@@ -125,6 +125,8 @@ class PolicyConfig(StrictMappingModel):
     expected_test_only: bool
     task_id: NonEmptyStr
     task_text: NonEmptyStr
+    image_encoding: Literal["RAW_RGB8", "PNG_RGB8", "JPEG_RGB8"] = "RAW_RGB8"
+    jpeg_quality: Annotated[int, Field(strict=True, ge=1, le=100)] = 85
     chunk_size: Annotated[PositiveInt, Field(ge=2, le=128)] = STREAM_CHUNK_SIZE
     action_period_ns: Annotated[PositiveInt, Field(le=1_000_000_000)] = STREAM_PERIOD_NS
     initial_lead_ns: PositiveInt = 250_000_000

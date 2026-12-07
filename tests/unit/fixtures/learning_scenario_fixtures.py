@@ -36,9 +36,12 @@ class Tree:
 
 def write_dataset_recipe(scenario, tmp_path: Path, *, task_text: str) -> Path:
     document = yaml.safe_load(
-        (ROOT / "shared/scenarios/marvin/mujoco/stack/configs/learning/act_dataset.yaml").read_text()
+        (
+            ROOT / "shared/scenarios/marvin/mujoco/stack/configs/learning/act_dataset.yaml"
+        ).read_text()
     )
     document["profile"] = str(scenario.root / "profiles/robot.json")
+    document["kinematics"] = str(ROOT / "shared/robots/marvin/teleop.yaml")
     document["select"] = str(tmp_path / "select.json")
     document["output_root"] = str(tmp_path / "data")
     document["cache_root"] = str(tmp_path / "cache")
@@ -52,7 +55,9 @@ def write_training_recipe(
     scenario, tmp_path: Path, dataset_recipe: Path, *, mode: str = "smoke"
 ) -> Path:
     document = yaml.safe_load(
-        (ROOT / "shared/scenarios/marvin/mujoco/stack/configs/learning/act_training.yaml").read_text()
+        (
+            ROOT / "shared/scenarios/marvin/mujoco/stack/configs/learning/act_training.yaml"
+        ).read_text()
     )
     document["mode"] = mode
     document["cache_root"] = str(tmp_path / "cache")
@@ -85,10 +90,8 @@ def make_tree(tmp_path: Path, *, adapter: str = "act") -> Tree:
     repo = tmp_path / "repo"
     shared = repo / "shared"
     scenario = build_scenario(shared / "scenarios/synthetic_sim/mujoco/stack")
-    shutil.copytree(
-        ROOT / "shared/common/interfaces/schemas", shared / "common/interfaces/schemas"
-    )
-    scenario.document["learning"] = {"implementation": "lerobot", "adapter": adapter}
+    shutil.copytree(ROOT / "shared/common/interfaces/schemas", shared / "common/interfaces/schemas")
+    scenario.document["learning"]["act"]["adapter"] = adapter
     scenario.document["artifact_roots"] = [str(tmp_path)]
     scenario.write()
     dataset = write_dataset_recipe(scenario, tmp_path, task_text="scenario dataset task")

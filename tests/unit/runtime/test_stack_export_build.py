@@ -137,3 +137,37 @@ def test_write_documents_emits_three_json_files_and_folds_source_facts(tmp_path)
     assert labels["runtime"] == manifest["runtime"]
     assert labels["recording"] == manifest["recording"]
     assert labels["summary"] == {"labels": 1}
+
+
+def test_task_outcomes_follow_label_time_and_reward_only_the_success_crossing():
+    def fact(time_ns, *, terminal=False, episode_id="episode"):
+        return SimpleNamespace(
+            context=SimpleNamespace(episode_id=episode_id),
+            sample_time=_stamp(time_ns),
+            task_epoch=1,
+            terminal=terminal,
+            succeeded=terminal,
+        )
+
+    rows = [
+        {"observation_backend_time_ns": start, "label_backend_time_ns": start + 34_000_000}
+        for start in (0, 34_000_000, 68_000_000)
+    ]
+    facts = [
+        fact(0),
+        fact(34_000_000, terminal=True, episode_id="another-episode"),
+        fact(68_000_000, terminal=True),
+        fact(102_000_000, terminal=True),
+    ]
+    export_episode._attach_task_outcomes(rows, facts, "episode")
+    assert [row["done"] for row in rows] == [False, True, True]
+    assert [row["reward"] for row in rows] == [0.0, 1.0, 0.0]
+    assert [row["task_state_sample_backend_time_ns"] for row in rows] == [
+        0,
+        68_000_000,
+        102_000_000,
+    ]
+
+    without_facts = [{"observation_backend_time_ns": 0, "label_backend_time_ns": 34_000_000}]
+    export_episode._attach_task_outcomes(without_facts, facts, "missing-episode")
+    assert set(without_facts[0]) == {"observation_backend_time_ns", "label_backend_time_ns"}

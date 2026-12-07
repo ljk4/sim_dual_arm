@@ -6,6 +6,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 for source in (
     ROOT / "shared/common/python/contracts/src",
+    ROOT / "shared/common/python/policy_serving/src",
     ROOT / "shared/common/python/trajectory/src",
     ROOT / "shared/common/python/teleop/src",
     ROOT / "shared/common/python/run_logging/src",

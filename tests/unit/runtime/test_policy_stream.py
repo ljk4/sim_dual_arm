@@ -96,13 +96,14 @@ class _Control:
         self.profile = profile
         self.start_ns = start_ns
         self.anchors = 0
+        self.accepted_chunks = 0
 
     def get_anchor(self, context, start_backend_time_ns=None):
         self.anchors += 1
-        start = self.start_ns + (self.anchors - 1) * 250_000_000
+        start = self.start_ns + self.accepted_chunks * 250_000_000
         return ChunkAnchor(
             "stream-1",
-            self.anchors - 1,
+            self.accepted_chunks,
             start,
             ReferenceSample(
                 tuple(joint.initial for joint in self.profile.joints),
@@ -114,6 +115,7 @@ class _Control:
 
     def submit_follower(self, request):
         sequence = request.anchor.predecessor_seq + 1
+        self.accepted_chunks = sequence
         reference = SimpleNamespace(
             chunk_seq=sequence,
             accepted_backend_time_ns=request.observation_time_ns,
@@ -260,7 +262,7 @@ def test_stopped_successor_reports_physical_failure_instead_of_anchor_symptom(tm
 
     class StoppedControl(_Control):
         def get_anchor(self, context, start_backend_time_ns=None):
-            if self.anchors:
+            if self.accepted_chunks:
                 raise ContractError("STREAM_ANCHOR_UNAVAILABLE", "stopping motion")
             return super().get_anchor(context, start_backend_time_ns)
 
@@ -308,8 +310,7 @@ def test_eight_chunks_use_fresh_captures_keep_raw_60_and_settle_only_last(tmp_pa
     assert not any(command.settle_at_end for command in io.commands[:-1])
     assert io.commands[-1].settle_at_end is True
     assert all(
-        command.window is not None
-        and len(command.window.selected_indices) == target_count
+        command.window is not None and len(command.window.selected_indices) == target_count
         for command in io.commands
     )
     assert all(command.trajectory.targets[0].time_ns == 50_000_000 for command in io.commands)
@@ -321,18 +322,24 @@ def test_30hz_policy_window_ends_on_the_control_grid(tmp_path, grid_ns, count, d
     configuration = policy_configuration(tmp_path, settle_ns=0)
     recipe = configuration.recipe
     policy = recipe.policy.model_copy(update={"action_period_ns": 33_333_333})
-    follower = recipe.follower.model_copy(update={"target_count": count, "duration_grid_ns": grid_ns})
-    configuration = configuration.model_copy(update={
-        "recipe": recipe.model_copy(update={"policy": policy, "follower": follower}),
-    })
+    follower = recipe.follower.model_copy(
+        update={"target_count": count, "duration_grid_ns": grid_ns}
+    )
+    configuration = configuration.model_copy(
+        update={
+            "recipe": recipe.model_copy(update={"policy": policy, "follower": follower}),
+        }
+    )
     profile = configuration.profile
     io = _IO(profile)
     control = _Control(profile)
     runner = _runner(configuration, io, control)
     observation = io.wait_observation(0, 2.0, threading.Event())
-    anchor = control.get_anchor(observation.context).model_copy(update={
-        "start_backend_time_ns": observation.stamp_ns + 70_000_000,
-    })
+    anchor = control.get_anchor(observation.context).model_copy(
+        update={
+            "start_backend_time_ns": observation.stamp_ns + 70_000_000,
+        }
+    )
     prediction = Prediction(
         context=observation.context,
         observation_id=observation.observation_id,
@@ -435,15 +442,9 @@ def test_two_second_settle_uses_sim_time_and_finishes_before_source_begin(tmp_pa
     assert calls == [41]
     assert io.commands[0].trajectory.observation_id == 42
     assert runner.chunks == 8
-    started = [
-        fields
-        for event, fields in log.events
-        if event == "policy.startup_settle.started"
-    ]
+    started = [fields for event, fields in log.events if event == "policy.startup_settle.started"]
     completed = [
-        fields
-        for event, fields in log.events
-        if event == "policy.startup_settle.completed"
+        fields for event, fields in log.events if event == "policy.startup_settle.completed"
     ]
     assert len(started) == 1
     assert len(completed) == 1
@@ -622,8 +623,9 @@ def test_gripper_transition_is_retimed_before_submission(tmp_path):
                 anchor.stream_id,
                 anchor.predecessor_seq,
                 anchor.start_backend_time_ns,
-                ReferenceSample(tuple(positions), tuple(velocities),
-                                anchor.reference.accelerations),
+                ReferenceSample(
+                    tuple(positions), tuple(velocities), anchor.reference.accelerations
+                ),
                 anchor.robot_profile_hash,
             )
 
@@ -647,8 +649,7 @@ def test_gripper_transition_is_retimed_before_submission(tmp_path):
     runner.run()
 
     first = io.commands[0]
-    assert first.trajectory.targets[5].positions[gripper] == pytest.approx(
-        0.024205447806916774)
+    assert first.trajectory.targets[5].positions[gripper] == pytest.approx(0.024205447806916774)
     assert first.trajectory.targets[5].positions[0] == pytest.approx(initial[0])
     # Every unselected prediction point stays exactly as predicted.
     for index in list(range(0, 5)) + list(range(10, 60)):
@@ -684,8 +685,7 @@ def test_teacher_targets_are_not_rewritten_by_policy_adaptation():
         anchor.stream_id,
         anchor.predecessor_seq,
         anchor.start_backend_time_ns,
-        ReferenceSample(tuple(positions), tuple(velocities),
-                        (0.0,) * len(positions)),
+        ReferenceSample(tuple(positions), tuple(velocities), (0.0,) * len(positions)),
         anchor.robot_profile_hash,
     )
     points = []
@@ -735,7 +735,9 @@ def test_teacher_targets_are_not_rewritten_by_policy_adaptation():
     runner._run_chunk(1, observation, anchor, prediction)
 
     submitted = io.commands[-1]
-    assert tuple(target.positions for target in submitted.trajectory.targets) == prediction.positions
+    assert (
+        tuple(target.positions for target in submitted.trajectory.targets) == prediction.positions
+    )
     assert submitted.window.end_time_ns == sample_duration_ns(teacher.action_period_ns, 15)
     assert submitted.window.end_time_ns == 500_000_000
     assert submitted.trajectory.joint_names == prediction.joint_names
@@ -769,8 +771,7 @@ def test_teacher_targets_are_not_rewritten_by_policy_adaptation():
         rejecting._run_chunk(1, observation, anchor, prediction)
     assert error.value.reason == "FOLLOWER_DEVIATION_EXCEEDED"
     assert io.commands[-1].trajectory.targets == submitted.trajectory.targets
-    assert not [event for event, _ in rejecting_log.events
-                if event == "follower.chunk_retimed"]
+    assert not [event for event, _ in rejecting_log.events if event == "follower.chunk_retimed"]
 
 
 def test_startup_settle_warms_up_policy_before_source_begin(tmp_path, monkeypatch):
@@ -857,10 +858,10 @@ def test_async_inference_and_prefetch_lead_use_fresh_observation_and_worker_thre
     class _SlowControl(_Control):
         def get_anchor(self, context, start_backend_time_ns=None):
             self.anchors += 1
-            start = 1_250_000_000 + (self.anchors - 1) * 1_000_000_000
+            start = 1_250_000_000 + self.accepted_chunks * 1_000_000_000
             return ChunkAnchor(
                 "stream-1",
-                self.anchors - 1,
+                self.accepted_chunks,
                 start,
                 ReferenceSample(
                     tuple(joint.initial for joint in self.profile.joints),
@@ -929,10 +930,10 @@ def test_async_inference_falls_back_to_speculative_backup_when_target_rpc_stalls
     class _SlowControl(_Control):
         def get_anchor(self, context, start_backend_time_ns=None):
             self.anchors += 1
-            start = 1_250_000_000 + (self.anchors - 1) * 1_000_000_000
+            start = 1_250_000_000 + self.accepted_chunks * 1_000_000_000
             return ChunkAnchor(
                 "stream-1",
-                self.anchors - 1,
+                self.accepted_chunks,
                 start,
                 ReferenceSample(
                     tuple(joint.initial for joint in self.profile.joints),
@@ -998,10 +999,10 @@ def test_wait_advance_preserves_timestamps_and_prefers_newest_active_prediction(
     class _OneSecControl(_Control):
         def get_anchor(self, context, start_backend_time_ns=None):
             self.anchors += 1
-            start = 1_250_000_000 + (self.anchors - 1) * 1_000_000_000
+            start = 1_250_000_000 + self.accepted_chunks * 1_000_000_000
             return ChunkAnchor(
                 "stream-1",
-                self.anchors - 1,
+                self.accepted_chunks,
                 start,
                 ReferenceSample(
                     tuple(joint.initial for joint in self.profile.joints),
@@ -1190,10 +1191,10 @@ def test_async_inference_bridges_from_cached_horizon_when_first_chunk_rpc_stalls
     class _OneSecControl(_Control):
         def get_anchor(self, context, start_backend_time_ns=None):
             self.anchors += 1
-            start = 1_250_000_000 + (self.anchors - 1) * 1_000_000_000
+            start = 1_250_000_000 + self.accepted_chunks * 1_000_000_000
             return ChunkAnchor(
                 "stream-1",
-                self.anchors - 1,
+                self.accepted_chunks,
                 start,
                 ReferenceSample(
                     tuple(joint.initial for joint in self.profile.joints),
@@ -1300,10 +1301,10 @@ def test_async_inference_skips_second_rpc_when_speculative_finishes_after_fallba
     class _OneSecControl(_Control):
         def get_anchor(self, context, start_backend_time_ns=None):
             self.anchors += 1
-            start = 1_250_000_000 + (self.anchors - 1) * 1_000_000_000
+            start = 1_250_000_000 + self.accepted_chunks * 1_000_000_000
             return ChunkAnchor(
                 "stream-1",
-                self.anchors - 1,
+                self.accepted_chunks,
                 start,
                 ReferenceSample(
                     tuple(joint.initial for joint in self.profile.joints),

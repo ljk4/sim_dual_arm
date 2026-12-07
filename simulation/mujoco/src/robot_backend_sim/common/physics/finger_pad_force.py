@@ -7,6 +7,7 @@ from dataclasses import dataclass
 
 import mujoco
 import numpy as np
+from robot_contracts.contact_force import CONTACT_FORCE_ORDER
 
 
 @dataclass(frozen=True, slots=True)
@@ -17,6 +18,16 @@ class FingerPadForce:
     finger_index: int
     normal_n: float
     tangential_n: tuple[float, float]
+
+
+def ordered_pad_forces(forces: Sequence[FingerPadForce]) -> tuple[tuple[float, ...], ...]:
+    """Freeze four signed XYZ resultants in the shared finger order."""
+    by_finger = {(force.side, force.finger_index): force for force in forces}
+    if len(forces) != len(CONTACT_FORCE_ORDER) or set(by_finger) != set(CONTACT_FORCE_ORDER):
+        raise ValueError("pad forces must contain each canonical finger exactly once")
+    return tuple(
+        (by_finger[key].normal_n, *by_finger[key].tangential_n) for key in CONTACT_FORCE_ORDER
+    )
 
 
 def capture_finger_pad_forces(

@@ -6,7 +6,8 @@ from pathlib import Path
 import pytest
 import yaml
 from dual_arm_learning.config import TrainingConfig, load_training_config
-from dual_arm_learning.training import TrainingError, masked_l1, verify_dataset_manifest
+from dual_arm_learning.training.manifest import verify_dataset_manifest
+from dual_arm_learning.training.support import TrainingError, masked_l1
 from model_helpers import replace
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -29,7 +30,7 @@ def _manifest(config: TrainingConfig, root: Path, *, episodes: int = 50) -> dict
     }
     for camera in config.dataset.camera_names:
         features[f"observation.images.{camera}"] = {
-            "dtype": "video",
+            "dtype": "image",
             "shape": [config.dataset.camera_height, config.dataset.camera_width, 3],
         }
 
@@ -53,12 +54,13 @@ def _manifest(config: TrainingConfig, root: Path, *, episodes: int = 50) -> dict
     _, expected_val = config.dataset.split_counts(episodes)
     validation_positions = list(range(1, expected_val + 1))
     training_episodes = [
-        episode(index)
-        for index in range(episodes)
-        if index not in validation_positions
+        episode(index) for index in range(episodes) if index not in validation_positions
     ]
     validation_episodes = [episode(index) for index in validation_positions]
-    for split, split_episodes in (("train", training_episodes), ("validation", validation_episodes)):
+    for split, split_episodes in (
+        ("train", training_episodes),
+        ("validation", validation_episodes),
+    ):
         split_root = root / split
         _write(
             split_root / "meta/info.json",
@@ -155,9 +157,7 @@ def test_full_refuses_short_episode_and_synthetic_data(tmp_path):
 
 
 def test_variable_manifest_counts_validate_against_dataset_percent(tmp_path):
-    dataset_document = yaml.safe_load(
-        (SCENARIO / "configs/learning/act_dataset.yaml").read_text()
-    )
+    dataset_document = yaml.safe_load((SCENARIO / "configs/learning/act_dataset.yaml").read_text())
     dataset_document["validation_percent"] = 50
     dataset_path = tmp_path / "half_split_dataset.yaml"
     dataset_path.write_text(yaml.safe_dump(dataset_document))

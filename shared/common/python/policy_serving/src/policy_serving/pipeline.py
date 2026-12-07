@@ -9,22 +9,20 @@ from typing import Any
 
 import numpy as np
 
-from ..adapters.base import PolicyModelAdapter
-from .chunk_admission import Admission, admit_action_chunk, save_prediction
-from .config import PolicyServiceConfig
-from .temporal_ensemble import EnsembleResult, TemporalEnsemble, validate_coefficient
-from .types import PolicyError, ProviderCameraSample
-
-
-def decode_rgb(payload: bytes, width: int, height: int) -> np.ndarray:
-    """Decode one raw HWC RGB payload to a CHW float32 image in [0,1]."""
-    expected = width * height * 3
-    if len(payload) != expected:
-        raise PolicyError(
-            "INVALID_OBSERVATION", f"RGB payload has {len(payload)} bytes, expected {expected}"
-        )
-    hwc = np.frombuffer(payload, dtype=np.uint8).reshape(height, width, 3)
-    return hwc.transpose(2, 0, 1).astype(np.float32) / np.float32(255.0)
+from policy_serving.adapter import PolicyModelAdapter
+from policy_serving.chunk_admission import (
+    Admission,
+    admit_action_chunk,
+    save_prediction,
+)
+from policy_serving.config import PolicyServiceConfig
+from policy_serving.images import decode_rgb
+from policy_serving.temporal_ensemble import (
+    EnsembleResult,
+    TemporalEnsemble,
+    validate_coefficient,
+)
+from policy_serving.types import PolicyError, ProviderCameraSample
 
 
 @dataclass(slots=True)
@@ -101,12 +99,17 @@ class ChunkedPolicyPipeline:
         cameras: tuple[ProviderCameraSample, ...],
         joint_positions: tuple[float, ...],
     ) -> tuple[dict[str, np.ndarray], np.ndarray]:
+        from dual_arm_policy import policy_pb2
+
         config = self.config
         if tuple(camera.camera_name for camera in cameras) != config.camera_names:
             raise PolicyError("INVALID_OBSERVATION", "camera names/order differ")
         images = {
             camera.camera_name: decode_rgb(
-                camera.payload, config.camera_width, config.camera_height
+                camera.payload,
+                config.camera_width,
+                config.camera_height,
+                policy_pb2.ImageEncoding.Name(camera.encoding),
             )
             for camera in cameras
         }
@@ -116,11 +119,11 @@ class ChunkedPolicyPipeline:
         return images, state
 
     def _run_adapter(
-        self, images: dict[str, np.ndarray], state: np.ndarray
+        self, images: dict[str, np.ndarray], state: np.ndarray, task_text: str
     ) -> tuple[np.ndarray, int]:
         started = time.monotonic_ns()
         try:
-            output = np.asarray(self.adapter.predict_raw_chunk(images, state))
+            output = np.asarray(self.adapter.predict_raw_chunk(images, state, task_text=task_text))
         except PolicyError:
             raise
         except Exception as error:  # noqa: BLE001 - model failure is explicit
@@ -214,10 +217,11 @@ class ChunkedPolicyPipeline:
         observation_time_ns: int,
         cameras: tuple[ProviderCameraSample, ...],
         joint_positions: tuple[float, ...],
+        task_text: str = "",
     ) -> PipelineResult:
         """Run one raw chunk through admission, temporal fusion and evidence."""
         images, state = self._prepare_inputs(cameras, joint_positions)
-        output, inference_duration_ns = self._run_adapter(images, state)
+        output, inference_duration_ns = self._run_adapter(images, state, task_text)
         decision, ensemble_result, evidence_enabled = self._admit(
             output, observation_time_ns, observation_id
         )
@@ -258,4 +262,4 @@ class ChunkedPolicyPipeline:
             self._consecutive_soft_overruns = 0
 
 
-__all__ = ["ChunkedPolicyPipeline", "PipelineResult", "PredictionBudget", "decode_rgb"]
+__all__ = ["ChunkedPolicyPipeline", "PipelineResult", "PredictionBudget"]

@@ -18,7 +18,11 @@ class PolicyModelAdapter(Protocol):
         """Discard any private model-side history for a fresh episode."""
 
     def predict_raw_chunk(
-        self, rgb_images: dict[str, np.ndarray], joint_positions: np.ndarray
+        self,
+        rgb_images: dict[str, np.ndarray],
+        joint_positions: np.ndarray,
+        *,
+        task_text: str = "",
     ) -> np.ndarray:
         """Return a raw ``(chunk_size, action_dim)`` physical-SI action chunk."""
         ...

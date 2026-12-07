@@ -47,6 +47,7 @@ class Capture:
     phase: str
     command_id: str | None
     snapshot: Snapshot
+    contact_force: tuple[tuple[float, ...], ...] | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.context, RunContext):
@@ -81,9 +82,7 @@ class RenderedCapture:
             raise ValueError("rendered.capture must be a Capture")
         if not isinstance(self.frames, Mapping) or not self.frames:
             raise ValueError("rendered.frames must be a non-empty mapping")
-        if isinstance(self.rendered_wall_ns, bool) or not isinstance(
-            self.rendered_wall_ns, int
-        ):
+        if isinstance(self.rendered_wall_ns, bool) or not isinstance(self.rendered_wall_ns, int):
             raise ValueError("rendered.rendered_wall_ns must be an integer")
         if self.quality is not None:
             for camera, counts in self.quality.items():
@@ -150,9 +149,7 @@ class RendererThread:
         self._factory = renderer_factory
         self._background = background
         self._copy_model = copy_model
-        self._segmentation_geoms = (
-            None if segmentation_geoms is None else dict(segmentation_geoms)
-        )
+        self._segmentation_geoms = None if segmentation_geoms is None else dict(segmentation_geoms)
         self._snapshots: queue.Queue[Capture] = queue.Queue(maxsize=snapshot_capacity)
         self._outputs: queue.Queue[RenderedCapture] = queue.Queue(maxsize=output_capacity)
         self._health_timeout_ns = round(float(health_timeout_s) * 1_000_000_000)
@@ -348,20 +345,18 @@ class RendererThread:
                         capture=capture,
                         frames=MappingProxyType(dict(frames)),
                         rendered_wall_ns=time.monotonic_ns(),
-                        quality=None if quality is None else MappingProxyType({
-                            camera: MappingProxyType(values) for camera, values in quality.items()
-                        }),
+                        quality=None
+                        if quality is None
+                        else MappingProxyType(
+                            {camera: MappingProxyType(values) for camera, values in quality.items()}
+                        ),
                     )
                 except BaseException as error:  # noqa: BLE001 - fault must stop the backend
                     reason = (
-                        error.reason
-                        if isinstance(error, SceneRenderError)
-                        else "RENDER_FAILED"
+                        error.reason if isinstance(error, SceneRenderError) else "RENDER_FAILED"
                     )
                     with self._lock:
-                        self._failure = RenderFailure(
-                            reason, f"{type(error).__name__}: {error}"
-                        )
+                        self._failure = RenderFailure(reason, f"{type(error).__name__}: {error}")
                         self._last_progress_ns = time.monotonic_ns()
                         self._in_flight = False
                     break
@@ -398,10 +393,14 @@ class RendererThread:
     ) -> tuple[Mapping[str, np.ndarray], Mapping[str, Mapping[str, int]] | None]:
         background = self._background
         mask_identity = (
-            capture.context.backend_instance_id,
-            str(capture.context.clock_epoch),
-            str(capture.capture_seq),
-        ) if background is not None and background.mask_directory is not None else None
+            (
+                capture.context.backend_instance_id,
+                str(capture.context.clock_epoch),
+                str(capture.capture_seq),
+            )
+            if background is not None and background.mask_directory is not None
+            else None
+        )
         if isinstance(renderer, SceneRenderer):
             frames, counts = renderer.render_capture(
                 capture.snapshot, self._segmentation_geoms, mask_identity=mask_identity
@@ -412,7 +411,9 @@ class RendererThread:
         need_segmentation = bool(self._segmentation_geoms) or mask_identity is not None
         segmentations = render(capture.snapshot) if need_segmentation and render else {}
         if background is not None and mask_identity is not None:
-            masks = {name: background.mask(segmentation) for name, segmentation in segmentations.items()}
+            masks = {
+                name: background.mask(segmentation) for name, segmentation in segmentations.items()
+            }
             background.write_masks(masks, identity=mask_identity)
         return frames, self._render_quality(segmentations)
 
@@ -425,9 +426,7 @@ class RendererThread:
         counts: dict[str, dict[str, int]] = {}
         for camera, segmentation in segmentations.items():
             counts[camera] = {
-                name: count_visible_pixels(
-                    segmentation, object_id, object_type=object_type
-                )
+                name: count_visible_pixels(segmentation, object_id, object_type=object_type)
                 for name, (object_id, object_type) in targets.items()
             }
         return counts

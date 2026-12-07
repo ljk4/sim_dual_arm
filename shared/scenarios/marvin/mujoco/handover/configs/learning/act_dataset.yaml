@@ -12,6 +12,7 @@ task_text: >-
   Pick up the block with the left arm, hand it to the right arm, and place it
   into the box.
 profile: shared/scenarios/marvin/mujoco/handover/profiles/robot/profile.json
+kinematics: shared/robots/marvin/teleop.yaml
 select: output/marvin/mujoco/handover/datasets/raw/formal-select.json
 output_root: output/marvin/mujoco/handover/datasets/lerobot
 cache_root: output/marvin/mujoco/handover/debug/learning-cache
@@ -22,11 +23,4 @@ require_quality: true
 validation_percent: 10
 lerobot:
   source_revision: 7e241bd630a3719a56157a497ce5d08f244784f1
-  rgb_encoder:
-    vcodec: h264
-    g: 2
-    crf: 18
-    preset: veryfast
-  video_backend: pyav
-  encoder_threads: 4
   image_writer_threads: 4

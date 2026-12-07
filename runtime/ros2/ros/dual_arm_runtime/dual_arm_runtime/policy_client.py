@@ -2,7 +2,7 @@
 
 This module never imports ROS message classes.  The runtime converts one exact
 capture into :class:`PolicyObservation`, then this client checks every returned
-identity, digest, joint/camera order and 60x16 finite target before anything can
+identity, digest, joint/camera order and finite SI target before anything can
 be submitted as a bounded-follower stream request.
 """
 
@@ -11,16 +11,16 @@ from __future__ import annotations
 import json
 import math
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
+from policy_serving.images import encode_rgb
+from policy_serving.types import PolicyError
 from robot_contracts.models import ContractError, RobotProfile, RunContext
 from robot_run_logging import Scalar
 
 from dual_arm_runtime.run_logging import EventSink, emit_best_effort
 from dual_arm_runtime.runtime_config import PolicyConfig
-
-IMAGE_ENCODING_RAW_RGB8 = 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,6 +47,7 @@ class PolicyObservation:
     cameras: tuple[PolicyCameraSample, ...]
     task_id: str
     task_text: str
+    prepare_duration_ns: int = field(default=0, compare=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,6 +112,9 @@ def observation_from_exact(
     policy: PolicyConfig,
 ) -> PolicyObservation:
     """Copy one exact capture; never synthesise a newer observation ID."""
+    from dual_arm_policy import policy_pb2
+
+    started = time.monotonic_ns()
     frames = exact.frames  # type: ignore[attr-defined]
     if tuple(frames) != profile.camera_names:
         raise ContractError("POLICY_OBSERVATION_MISMATCH", "capture camera order differs")
@@ -146,12 +150,20 @@ def observation_from_exact(
         if image.encoding != "rgb8" or image.step != camera.width * 3:
             raise ContractError("POLICY_OBSERVATION_MISMATCH", f"{camera.name}: RGB encoding/step")
         payload = bytes(image.data)
-        if len(payload) != camera.width * camera.height * 3:
-            raise ContractError("POLICY_OBSERVATION_MISMATCH", f"{camera.name}: RGB payload")
         if image.header.frame_id != camera.frame_id:
             raise ContractError("POLICY_OBSERVATION_MISMATCH", f"{camera.name}: frame_id")
         if frame.calibration_digest != camera.calibration_digest:
             raise ContractError("POLICY_OBSERVATION_MISMATCH", f"{camera.name}: calibration digest")
+        try:
+            payload = encode_rgb(
+                payload,
+                camera.width,
+                camera.height,
+                policy.image_encoding,
+                jpeg_quality=policy.jpeg_quality,
+            )
+        except PolicyError as error:
+            raise ContractError("POLICY_OBSERVATION_MISMATCH", f"{camera.name}: {error}") from error
         cameras.append(
             PolicyCameraSample(
                 camera.name,
@@ -161,7 +173,7 @@ def observation_from_exact(
                 camera.calibration_digest,
                 camera.width,
                 camera.height,
-                IMAGE_ENCODING_RAW_RGB8,
+                policy_pb2.ImageEncoding.Value(policy.image_encoding),
                 payload,
             )
         )
@@ -177,6 +189,7 @@ def observation_from_exact(
         tuple(cameras),
         policy.task_id,
         policy.task_text,
+        prepare_duration_ns=time.monotonic_ns() - started,
     )
 
 
@@ -425,6 +438,7 @@ class PolicyClient:
     ) -> PolicyPrediction:
         from dual_arm_policy import policy_pb2
 
+        started = time.monotonic_ns()
         message = policy_pb2.Observation(
             observation_id=observation.observation_id,
             reference_robot_time_ns=observation.reference_robot_time_ns,
@@ -472,7 +486,25 @@ class PolicyClient:
             },
         )
         reply = self._rpc("Predict", request, timeout)
-        return self._validate_prediction(context, session_id, request_id, observation, reply)
+        prediction = self._validate_prediction(context, session_id, request_id, observation, reply)
+        self._emit(
+            "policy.request_timing",
+            fields={
+                "request_id": request_id,
+                "observation_id": observation.observation_id,
+                "image_encoding": self.policy.image_encoding,
+                "raw_image_bytes": sum(
+                    camera.width * camera.height * 3 for camera in observation.cameras
+                ),
+                "encoded_image_bytes": sum(len(camera.payload) for camera in observation.cameras),
+                "observation_prepare_ns": observation.prepare_duration_ns,
+                "prepare_and_rpc_ns": observation.prepare_duration_ns
+                + time.monotonic_ns()
+                - started,
+                "model_inference_ns": prediction.inference_duration_ns,
+            },
+        )
+        return prediction
 
     def _validate_prediction(
         self,

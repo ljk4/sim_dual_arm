@@ -20,13 +20,15 @@ from robot_contracts.validation import (
     PositiveInt,
     SafeIdStr,
     StrictFloat,
-    StrictMappingError as ConfigError,
     StrictMappingModel,
     UniqueKeyError,
     as_tuple,
     contract_error,
     read_unique_yaml,
     validate_config_model,
+)
+from robot_contracts.validation import (
+    StrictMappingError as ConfigError,
 )
 
 __all__ = [
@@ -36,7 +38,6 @@ __all__ = [
     "LoggingSpec",
     "ModeSpec",
     "ModelSpec",
-    "RGBEncoderSpec",
     "TrainingConfig",
     "VisualAugmentationSpec",
     "load_dataset_config",
@@ -82,16 +83,7 @@ Episodes = Annotated[
     tuple[Annotated[int, Field(strict=True, ge=0, le=9999)], ...] | None,
     BeforeValidator(episodes_before),
 ]
-CameraNames = Annotated[
-    tuple[NonEmptyStr, ...], BeforeValidator(as_tuple), Field(min_length=1)
-]
-
-
-class RGBEncoderSpec(StrictMappingModel):
-    vcodec: Literal["h264"] = "h264"
-    g: Annotated[int, Field(strict=True, ge=2, le=2)] = 2
-    crf: Annotated[int, Field(strict=True, ge=18, le=18)] = 18
-    preset: Literal["veryfast"] = "veryfast"
+CameraNames = Annotated[tuple[NonEmptyStr, ...], BeforeValidator(as_tuple), Field(min_length=1)]
 
 
 class ModelSpec(StrictMappingModel):
@@ -185,6 +177,7 @@ class DatasetConfig(StrictMappingModel):
     camera_height: Annotated[int, Field(strict=True, ge=1, le=4096)]
     task_text: NonEmptyStr
     profile_path: Path = Field(validation_alias="profile")
+    kinematics_path: Path = Field(validation_alias="kinematics")
     select_path: Path = Field(validation_alias="select")
     output_root: Path
     cache_root: Path
@@ -198,26 +191,8 @@ class DatasetConfig(StrictMappingModel):
     lerobot_source_archive_sha256: OptionalSha = Field(
         default="", validation_alias=AliasPath("lerobot", "source_archive_sha256")
     )
-    video_backend: Literal["pyav", "torchcodec"] = Field(
-        default="pyav", validation_alias=AliasPath("lerobot", "video_backend")
-    )
-    encoder_threads: Annotated[int, Field(strict=True, ge=0, le=64)] = Field(
-        validation_alias=AliasPath("lerobot", "encoder_threads")
-    )
     image_writer_threads: Annotated[int, Field(strict=True, ge=0, le=64)] = Field(
         validation_alias=AliasPath("lerobot", "image_writer_threads")
-    )
-    rgb_vcodec: Literal["h264"] = Field(
-        validation_alias=AliasPath("lerobot", "rgb_encoder", "vcodec")
-    )
-    rgb_g: Annotated[int, Field(strict=True, ge=2, le=2)] = Field(
-        validation_alias=AliasPath("lerobot", "rgb_encoder", "g")
-    )
-    rgb_crf: Annotated[int, Field(strict=True, ge=18, le=18)] = Field(
-        validation_alias=AliasPath("lerobot", "rgb_encoder", "crf")
-    )
-    rgb_preset: Literal["veryfast"] = Field(
-        validation_alias=AliasPath("lerobot", "rgb_encoder", "preset")
     )
 
     @model_validator(mode="before")
@@ -231,21 +206,19 @@ class DatasetConfig(StrictMappingModel):
         return self
 
     def split_counts(self, total_episodes: int) -> tuple[int, int]:
-        if isinstance(total_episodes, bool) or not isinstance(total_episodes, int) or total_episodes < 2:
+        if (
+            isinstance(total_episodes, bool)
+            or not isinstance(total_episodes, int)
+            or total_episodes < 2
+        ):
             raise ValueError("at least 2 episodes are required to split training and validation")
         requested = Decimal(str(self.validation_percent)) * total_episodes / 100
         rounded = int(requested.to_integral_value(rounding=ROUND_HALF_UP))
         validation = min(total_episodes - 1, max(1, rounded))
         return total_episodes - validation, validation
 
-    rgb_encoder = property(
-        lambda self: RGBEncoderSpec(
-            vcodec=self.rgb_vcodec, g=self.rgb_g, crf=self.rgb_crf, preset=self.rgb_preset
-        )
-    )
-
-    def feature_spec(self) -> dict[str, dict[str, object]]:
-        return feature_spec(self)
+    def feature_spec(self, *, contact_force: bool = False) -> dict[str, dict[str, object]]:
+        return feature_spec(self, contact_force=contact_force)
 
 
 class TrainingConfig(StrictMappingModel):
@@ -332,7 +305,7 @@ def dataset_before(data: object) -> object:
         return data
     data = dict(data)
     root = data.get("project_root", Path("."))
-    for name in ("profile", "select", "output_root", "cache_root"):
+    for name in ("profile", "kinematics", "select", "output_root", "cache_root"):
         if name in data and not isinstance(data[name], Path):
             data[name] = project_path(data[name], root)
     lerobot = data.get("lerobot")
@@ -341,15 +314,10 @@ def dataset_before(data: object) -> object:
         {
             "source_revision",
             "source_archive_sha256",
-            "rgb_encoder",
-            "video_backend",
-            "encoder_threads",
             "image_writer_threads",
         },
         "lerobot",
     )
-    if isinstance(lerobot, dict):
-        unknown(lerobot.get("rgb_encoder"), {"vcodec", "g", "crf", "preset"}, "lerobot.rgb_encoder")
     return data
 
 
@@ -454,19 +422,34 @@ def training_after(config) -> None:
         raise contract_error("training.lr_backbone", "must not exceed training.lr")
 
 
-def feature_spec(config) -> dict[str, dict[str, object]]:
+def feature_spec(config, *, contact_force: bool = False) -> dict[str, dict[str, object]]:
+    from robot_teleop.config import load_teleop_settings
+
+    arm_count = len(load_teleop_settings(config.kinematics_path).arms)
     features: dict[str, dict[str, object]] = {
         "observation.state": {"dtype": "float32", "shape": (config.state_dim,)},
         "observation.velocity": {"dtype": "float32", "shape": (config.state_dim,)},
+        "observation.ee_pose": {"dtype": "float32", "shape": (arm_count * 6,)},
+        "reward": {"dtype": "float32", "shape": (1,)},
+        "done": {"dtype": "bool", "shape": (1,)},
+        "task": {"dtype": "string", "shape": (1,)},
         "action": {"dtype": "float32", "shape": (config.state_dim,)},
         "observation.backend_time_ns": {"dtype": "int64", "shape": (1,)},
         "action.backend_time_ns": {"dtype": "int64", "shape": (1,)},
         "source.episode_index": {"dtype": "int64", "shape": (1,)},
         "source.seed": {"dtype": "int64", "shape": (1,)},
     }
+    if contact_force:
+        from robot_contracts.contact_force import CONTACT_FORCE_SHAPE
+
+        features["observation.contact_force"] = {
+            "dtype": "float32",
+            "shape": CONTACT_FORCE_SHAPE,
+            "names": ["finger", "axis"],
+        }
     for camera in config.camera_names:
         features[f"observation.images.{camera}"] = {
-            "dtype": "video",
+            "dtype": "image",
             "shape": (config.camera_height, config.camera_width, 3),
         }
     return features

@@ -11,6 +11,7 @@ task_text: >-
   Pick up the red source cube with the right arm and stack it onto the blue
   target cube.
 profile: shared/scenarios/marvin/mujoco/stack/profiles/robot/profile.json
+kinematics: shared/robots/marvin/teleop.yaml
 select: output/marvin/mujoco/stack/datasets/raw/formal-select.json
 output_root: output/marvin/mujoco/stack/datasets/lerobot
 cache_root: output/marvin/mujoco/stack/debug/learning-cache
@@ -21,11 +22,4 @@ require_quality: true
 validation_percent: 10
 lerobot:
   source_revision: 7e241bd630a3719a56157a497ce5d08f244784f1
-  rgb_encoder:
-    vcodec: h264
-    g: 2
-    crf: 18
-    preset: veryfast
-  video_backend: pyav
-  encoder_threads: 4
   image_writer_threads: 4

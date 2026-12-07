@@ -99,16 +99,28 @@ def test_runtime_and_task_evaluation_budgets_agree(tmp_path):
 def test_inference_following_budget_covers_measured_model_output_only():
     profiles = ROOT / "shared/robots/marvin/profiles"
     inference = yaml.safe_load(
-        (
-            profiles / "control/marvin_follower_inference.yaml"
-        ).read_text(encoding="utf-8")
+        (profiles / "control/marvin_follower_inference.yaml").read_text(encoding="utf-8")
     )
     teacher = yaml.safe_load(
         (profiles / "control/marvin_follower.yaml").read_text(encoding="utf-8")
     )
     measured = [
-        0.2675, 1.1691, 0.4657, 0.8825, 0.4904, 0.3937, 1.3685, 0.0030,
-        0.0057, 0.0218, 0.0224, 0.0188, 0.0843, 0.0056, 0.0118, 0.0031,
+        0.2675,
+        1.1691,
+        0.4657,
+        0.8825,
+        0.4904,
+        0.3937,
+        1.3685,
+        0.0030,
+        0.0057,
+        0.0218,
+        0.0224,
+        0.0188,
+        0.0843,
+        0.0056,
+        0.0118,
+        0.0031,
     ]
     budgets = inference["max_target_deviations"]
     assert len(budgets) == 16
@@ -123,22 +135,17 @@ def test_inference_following_budget_covers_measured_model_output_only():
 def test_marvin_binding_declares_learning_and_policy_recipes():
     document = yaml.safe_load((SCENARIO / "binding.yaml").read_text(encoding="utf-8"))
     recipes = document["recipes"]
-    for name in (
-        "simulation_policy",
-        "runtime_policy",
-        "dataset",
-        "training",
-        "policy_service",
-    ):
+    learning = document["learning"]["act"]
+    for name in ("simulation_policy", "runtime_policy"):
         assert (SCENARIO / recipes[name]).is_file()
-    dataset = yaml.safe_load(
-        (SCENARIO / recipes["dataset"]).read_text(encoding="utf-8")
-    )
+    for name in ("dataset", "training", "policy_service"):
+        assert (SCENARIO / learning[name]).is_file()
+    dataset = yaml.safe_load((SCENARIO / learning["dataset"]).read_text(encoding="utf-8"))
     assert dataset["validation_percent"] == 10
     assert "expected" not in dataset
     assert document["interfaces"]["policy_api"] == "bimanual.policy"
     policy_service = yaml.safe_load(
-        (SCENARIO / recipes["policy_service"]).read_text(encoding="utf-8")
+        (SCENARIO / learning["policy_service"]).read_text(encoding="utf-8")
     )
     assert policy_service["service"]["test_only"] is False
     assert policy_service["model"]["temporal_ensemble_coeff"] is None
@@ -147,7 +154,7 @@ def test_marvin_binding_declares_learning_and_policy_recipes():
 def test_marvin_learning_recipe_declares_per_axis_correction_quotas():
     document = yaml.safe_load((SCENARIO / "binding.yaml").read_text(encoding="utf-8"))
     policy_service = yaml.safe_load(
-        (SCENARIO / document["recipes"]["policy_service"]).read_text(encoding="utf-8")
+        (SCENARIO / document["learning"]["act"]["policy_service"]).read_text(encoding="utf-8")
     )
     assert policy_service["model"]["max_prediction_corrections"] == {
         "left_joint7": 0.01,

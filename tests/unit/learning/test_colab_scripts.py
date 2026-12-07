@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import ast
 import base64
-from datetime import datetime, timezone
 import json
 import shutil
 import subprocess
 import sys
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -34,7 +34,9 @@ from docs.colab.scripts.rclone_auth import decode_rclone_conf  # noqa: E402
         (500, 256, 1000),
     ],
 )
-def test_compute_scaled_steps_ceiling_to_1000(base_steps: int, batch_size: int, expected: int) -> None:
+def test_compute_scaled_steps_ceiling_to_1000(
+    base_steps: int, batch_size: int, expected: int
+) -> None:
     assert compute_scaled_steps(base_steps, batch_size) == expected
 
 
@@ -88,6 +90,107 @@ def test_decode_rclone_conf_accepts_ini_and_base64() -> None:
 def test_probe_default_project_root_points_to_repo_root(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("PROJECT_ROOT", raising=False)
     assert probe_colab_training._default_project_root() == REPO_ROOT
+
+
+def test_drive_model_selection_defaults_to_act_and_isolates_policy_families() -> None:
+    candidates = [
+        "act_20261204_010000",
+        "act_20261205_020000",
+        "pi05_20261205_030000",
+        "act_post_20990101_000000",
+        "act_20261205_040000_2",
+        "act_2026125_050000",
+    ]
+    assert drive_sync.resolve_model_name("latest", candidates) == "act_20261205_020000"
+    assert (
+        drive_sync.resolve_model_name("latest", candidates, policy_family="pi05")
+        == "pi05_20261205_030000"
+    )
+    assert (
+        drive_sync.resolve_model_name("pi05_20261205_030000", candidates, policy_family="pi05")
+        == "pi05_20261205_030000"
+    )
+    for requested in ("pi05_20261205_030000", "act_post_20990101_000000", "act_20261205_040000_2"):
+        with pytest.raises(FileNotFoundError):
+            drive_sync.resolve_model_name(requested, candidates)
+    with pytest.raises(FileNotFoundError, match="pi05"):
+        drive_sync.resolve_model_name("latest", candidates[:2], policy_family="pi05")
+
+
+def test_drive_pi05_model_transfer_and_status_use_selected_family(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    task_dir = tmp_path / "task"
+    remote_root = tmp_path / "remote"
+    ctx = drive_sync.SyncContext(
+        repo_root=tmp_path,
+        robot="test_robot",
+        backend="test_backend",
+        task="test_task",
+        rclone_remote="gdrive:test",
+        dataset_archive="lerobot.tar",
+        local_task_dir=task_dir,
+        remote_task_dir="gdrive:test/test_robot/test_backend/test_task",
+    )
+    names = ["act_20261205_010000", "pi05_20261205_020000", "act_post_20990101_000000"]
+    for name in names:
+        model = task_dir / "models" / name
+        model.mkdir(parents=True)
+        (model / "model.safetensors").write_bytes(name.encode())
+        (model / "training_args.yaml").write_text("policy: test\n", encoding="utf-8")
+
+    def remote_path(spec: str) -> Path:
+        prefix = ctx.remote_task_dir + "/"
+        assert spec.startswith(prefix)
+        return remote_root / spec.removeprefix(prefix)
+
+    def fake_rclone(args: list[str], *, capture: bool = False) -> subprocess.CompletedProcess[str]:
+        if args[0] == "mkdir":
+            remote_path(args[1]).mkdir(parents=True, exist_ok=True)
+        elif args[0] == "copy":
+            source, destination = args[1:3]
+            if source.startswith("gdrive:"):
+                shutil.copytree(remote_path(source), destination)
+            else:
+                shutil.copytree(source, remote_path(destination))
+        else:
+            raise AssertionError(args)
+        return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(drive_sync, "_run_rclone", fake_rclone)
+    monkeypatch.setattr(
+        drive_sync,
+        "list_remote_dirs",
+        lambda spec: (
+            [p.name for p in remote_path(spec).iterdir() if p.is_dir()]
+            if remote_path(spec).is_dir()
+            else []
+        ),
+    )
+    monkeypatch.setattr(
+        drive_sync.subprocess,
+        "run",
+        lambda args, **kwargs: subprocess.CompletedProcess(args, 0, stdout="", stderr=""),
+    )
+
+    drive_sync.upload_model(ctx, policy_family="pi05", sync_training_logs=False)
+    remote_model = remote_root / "models" / names[1]
+    assert sorted(path.name for path in remote_model.iterdir()) == [
+        "model.safetensors",
+        "training_args.yaml",
+    ]
+    shutil.rmtree(task_dir / "models" / names[1])
+    downloaded = drive_sync.download_model(ctx, policy_family="pi05", sync_training_logs=False)
+    assert downloaded.name == names[1]
+    assert (downloaded / "model.safetensors").read_bytes() == names[1].encode()
+    assert (downloaded / "training_args.yaml").is_file()
+
+    capsys.readouterr()
+    drive_sync.show_status(ctx, policy_family="pi05")
+    status = capsys.readouterr().out
+    assert names[1] in status
+    assert names[0] not in status
+    assert names[2] not in status
 
 
 def test_upload_and_download_raw_dataset_packs_only_selected_exports(
@@ -161,16 +264,20 @@ def test_upload_and_download_raw_dataset_packs_only_selected_exports(
             return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
         if op == "lsl":
             target = _map_remote(args[1])
-            return subprocess.CompletedProcess(args, 0, stdout=f"{target.stat().st_size} {target.name}\n", stderr="")
+            return subprocess.CompletedProcess(
+                args, 0, stdout=f"{target.stat().st_size} {target.name}\n", stderr=""
+            )
         raise AssertionError(f"unexpected rclone op: {args}")
 
     monkeypatch.setattr(drive_sync, "_run_rclone", _fake_rclone)
     monkeypatch.setattr(
         drive_sync,
         "_remote_files",
-        lambda remote: {p.name for p in _map_remote(remote).iterdir() if p.is_file()}
-        if _map_remote(remote).is_dir()
-        else set(),
+        lambda remote: (
+            {p.name for p in _map_remote(remote).iterdir() if p.is_file()}
+            if _map_remote(remote).is_dir()
+            else set()
+        ),
     )
 
     drive_sync.upload_raw_dataset(ctx)
@@ -202,8 +309,8 @@ def test_prepare_dataset_auto_routing_by_modtimes(
         lambda **kwargs: calls.append("fetch") or (tmp_path / "fetched"),
     )
 
-    t_old = datetime(2026, 11, 26, 10, 0, tzinfo=timezone.utc)
-    t_new = datetime(2026, 11, 26, 12, 0, tzinfo=timezone.utc)
+    t_old = datetime(2026, 11, 26, 10, 0, tzinfo=UTC)
+    t_new = datetime(2026, 11, 26, 12, 0, tzinfo=UTC)
 
     monkeypatch.setattr(
         colab_workflow,

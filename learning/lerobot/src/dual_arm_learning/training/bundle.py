@@ -9,7 +9,6 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from robot_contracts.io import sha256_file as _file_sha256
 
 MODEL_FILENAME = "model.safetensors"
 TRAINING_ARGS_FILENAME = "training_args.yaml"
@@ -20,7 +19,7 @@ _POSTPROCESSOR_PREFIX = "_postprocessor."
 
 
 class ModelError(RuntimeError):
-    """An ACT model package failed an integrity, shape or contract check."""
+    """A policy model package failed an integrity, shape or contract check."""
 
 
 @dataclass(frozen=True)
@@ -56,9 +55,7 @@ def verify_model_dir(root: str | Path) -> Path:
     names = sorted(path.name for path in directory.iterdir())
     expected = sorted((MODEL_FILENAME, TRAINING_ARGS_FILENAME))
     if names != expected:
-        raise ModelError(
-            f"{directory}: expected exactly {expected}, found {names}"
-        )
+        raise ModelError(f"{directory}: expected exactly {expected}, found {names}")
     return directory
 
 
@@ -72,8 +69,8 @@ def read_model_metadata(path: str | Path) -> tuple[Path, dict[str, Any]]:
             metadata = handle.metadata() or {}
     except Exception as error:  # noqa: BLE001 - surface one model error type
         raise ModelError(f"{model_file}: cannot read model metadata: {error}") from error
-    if metadata.get("policy") != "act":
-        raise ModelError(f"{model_file}: model metadata must declare policy 'act'")
+    if metadata.get("policy") not in {"act", "pi05"}:
+        raise ModelError(f"{model_file}: model metadata must declare policy 'act' or 'pi05'")
     return model_file, {str(key): str(value) for key, value in metadata.items()}
 
 
@@ -112,9 +109,7 @@ def _load_processors(root: Path) -> tuple[Any, Any]:
     return pre, post
 
 
-def _processors_from_metadata(
-    metadata: dict[str, Any], tensors: dict[str, Any]
-) -> tuple[Any, Any]:
+def _processors_from_metadata(metadata: dict[str, Any], tensors: dict[str, Any]) -> tuple[Any, Any]:
     from safetensors.torch import save_file
 
     pre_tensors = {
@@ -150,18 +145,14 @@ def _build_act_config(metadata: dict[str, Any]) -> Any:
     observation = _json_metadata(metadata, "observation_schema_json")
     action = _json_metadata(metadata, "action_schema_json")
     inputs = {
-        "observation.state": PolicyFeature(
-            FeatureType.STATE, (int(observation["state_dim"]),)
-        )
+        "observation.state": PolicyFeature(FeatureType.STATE, (int(observation["state_dim"]),))
     }
     for camera in observation["cameras"]:
         inputs[f"observation.images.{camera}"] = PolicyFeature(
             FeatureType.VISUAL,
             (3, int(observation["image_height"]), int(observation["image_width"])),
         )
-    outputs = {
-        "action": PolicyFeature(FeatureType.ACTION, (int(action["dim"]),))
-    }
+    outputs = {"action": PolicyFeature(FeatureType.ACTION, (int(action["dim"]),))}
     values.pop("pretrained_backbone_weights", None)
     return ACTConfig(
         input_features=inputs,
@@ -178,6 +169,8 @@ def load_model(path: str | Path, *, device: str = "cpu") -> ModelHandle:
     from safetensors.torch import load_file
 
     model_file, metadata = read_model_metadata(path)
+    if metadata["policy"] != "act":
+        raise ModelError(f"{model_file}: ACT loader requires an ACT model package")
     act_config = _build_act_config(metadata)
     policy = ACTPolicy(act_config)
     tensors = load_file(model_file)
@@ -209,9 +202,7 @@ def load_model(path: str | Path, *, device: str = "cpu") -> ModelHandle:
     )
 
 
-def _observation_tensors(
-    observation: dict[str, Any], handle: ModelHandle
-) -> dict[str, Any]:
+def _observation_tensors(observation: dict[str, Any], handle: ModelHandle) -> dict[str, Any]:
     import torch
 
     schema = handle.observation_schema
@@ -236,9 +227,7 @@ def _observation_tensors(
         elif image.shape == expected_hwc:
             is_chw = False
         else:
-            raise ModelError(
-                f"observation.images.{camera} shape {image.shape} != {expected_chw}"
-            )
+            raise ModelError(f"observation.images.{camera} shape {image.shape} != {expected_chw}")
         if image.dtype == np.uint8:
             array = image.astype(np.float32) / 255.0
         elif np.issubdtype(image.dtype, np.floating):
@@ -338,12 +327,8 @@ def _processor_tensors(dataset_root: Path) -> tuple[dict[str, Any], dict[str, st
         raise ModelError(f"{processors}: normalizer/unnormalizer tensors are missing")
     pre = load_file(pre_file)
     post = load_file(post_file)
-    tensors = {
-        f"{_PREPROCESSOR_PREFIX}{name}": tensor for name, tensor in pre.items()
-    }
-    tensors.update(
-        {f"{_POSTPROCESSOR_PREFIX}{name}": tensor for name, tensor in post.items()}
-    )
+    tensors = {f"{_PREPROCESSOR_PREFIX}{name}": tensor for name, tensor in pre.items()}
+    tensors.update({f"{_POSTPROCESSOR_PREFIX}{name}": tensor for name, tensor in post.items()})
     configs = {
         "preprocessor_config_json": (processors / "policy_preprocessor.json").read_text(
             encoding="utf-8"
@@ -375,8 +360,7 @@ def save_model_package(
     model_dir.mkdir(parents=True, exist_ok=True)
     processor_tensors, processor_configs = _processor_tensors(dataset_root)
     policy_tensors = {
-        name: tensor.detach().to("cpu").contiguous()
-        for name, tensor in policy.state_dict().items()
+        name: tensor.detach().to("cpu").contiguous() for name, tensor in policy.state_dict().items()
     }
     for name, tensor in policy_tensors.items():
         if not torch.isfinite(tensor).all():
@@ -421,15 +405,13 @@ def _act_config_document(act_config: Any) -> dict[str, Any]:
 def write_training_args(path: Path, document: dict[str, Any]) -> None:
     import yaml
 
-    path.write_text(
-        yaml.safe_dump(document, sort_keys=False, allow_unicode=True), encoding="utf-8"
-    )
+    path.write_text(yaml.safe_dump(document, sort_keys=False, allow_unicode=True), encoding="utf-8")
 
 
 def deployment_summary(config: Any) -> dict[str, Any]:
     """Return JSON-safe deployment provenance from one loaded policy config."""
     summary: dict[str, Any] = {
-        "policy": "act",
+        "policy": config.policy_family,
         "chunk_size": config.chunk_size,
         "state_dim": len(config.joint_names),
         "action_period_ns": config.action_period_ns,
@@ -442,7 +424,7 @@ def deployment_summary(config: Any) -> dict[str, Any]:
     if config.model_path is None:
         return summary
     model_file, metadata = read_model_metadata(config.model_path)
-    digest = _file_sha256(model_file)
+    digest = config.model_bundle_digest
     summary.update(
         model_sha256=digest,
         model_bundle_digest=digest,

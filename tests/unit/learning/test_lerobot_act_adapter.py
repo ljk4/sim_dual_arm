@@ -27,24 +27,25 @@ from dual_arm_learning.adapters.lerobot_act import (  # noqa: E402
     ActModelAdapter,
     load_act_adapter,
 )
-from dual_arm_learning.serving.config import (  # noqa: E402
+from dual_arm_learning.policy_config import load_policy_config  # noqa: E402
+from dual_arm_learning.training.bundle import deployment_summary  # noqa: E402
+from policy_serving.config import (  # noqa: E402
     PolicyConfigError,
     PolicyServiceConfig,
-    load_policy_config,
 )
-from dual_arm_learning.serving.pipeline import ChunkedPolicyPipeline, decode_rgb  # noqa: E402
-from dual_arm_learning.serving.server import PolicyServer  # noqa: E402
-from dual_arm_learning.serving.service import PolicyService  # noqa: E402
-from dual_arm_learning.serving.temporal_ensemble import PERIOD_NS  # noqa: E402
-from dual_arm_learning.serving.types import (  # noqa: E402
+from policy_serving.images import decode_rgb  # noqa: E402
+from policy_serving.pipeline import ChunkedPolicyPipeline  # noqa: E402
+from policy_serving.server import PolicyServer  # noqa: E402
+from policy_serving.service import PolicyService  # noqa: E402
+from policy_serving.types import (  # noqa: E402
     PolicyError,
     ProviderCameraSample,
     ProviderJointSample,
     ProviderObservation,
     RunContext,
 )
-from dual_arm_learning.training.bundle import deployment_summary  # noqa: E402
 
+PERIOD_NS = 50_000_000
 ROOT = Path(__file__).resolve().parents[3]
 CONFIG = ROOT / "shared/scenarios/marvin/mujoco/stack/configs/learning/policy.yaml"
 
@@ -127,7 +128,7 @@ class RecordingModel:
     def reset(self):
         self.resets += 1
 
-    def predict_raw_chunk(self, images, state):
+    def predict_raw_chunk(self, images, state, *, task_text: str = ""):
         self.calls += 1
         self.last_images = images
         self.last_state = state
@@ -146,7 +147,7 @@ class TemporalChunkModel(RecordingModel):
         self.base = np.asarray(base, dtype=np.float64)
         self.invalid_at = invalid_at
 
-    def predict_raw_chunk(self, images, state):
+    def predict_raw_chunk(self, images, state, *, task_text: str = ""):
         del images, state
         self.calls += 1
         result = np.tile(self.base, (60, 1))
@@ -172,7 +173,7 @@ class BadWarmModel(ActModelAdapter):
         )
         self.mode = mode
 
-    def predict_raw_chunk(self, images, state):
+    def predict_raw_chunk(self, images, state, *, task_text: str = ""):
         del images, state
         if self.mode == "shape":
             return np.zeros((1, 1), dtype=np.float32)
@@ -527,6 +528,7 @@ def test_act_entry_loads_warms_logs_and_shuts_down_cleanly(bundle, tmp_path):
             str(ROOT / "learning/lerobot/src"),
             str(ROOT / "shared/common/python/run_logging/src"),
             str(ROOT / "shared/common/python/contracts/src"),
+            str(ROOT / "shared/common/python/policy_serving/src"),
             sdk,
             source,
             *([inherited] if inherited else []),
@@ -590,7 +592,7 @@ def test_warmup_rejects_wrong_shape_or_nonfinite_before_ready(mode):
 
 
 def test_startup_failure_leaves_structured_artifact(tmp_path):
-    from dual_arm_learning.serving.cli import main as service_main
+    from dual_arm_learning.policy_cli import main as service_main
 
     log_dir = tmp_path / "failed-log"
     code = service_main(
@@ -708,9 +710,7 @@ def test_temporal_history_is_per_session_and_reset_discards_it(bundle, tmp_path)
         assert stored["history_observation_ids"].size == 0
 
 
-def test_two_tier_admission_allows_bounded_soft_streak_resets_and_rejects_third(
-    bundle, tmp_path
-):
+def test_two_tier_admission_allows_bounded_soft_streak_resets_and_rejects_third(bundle, tmp_path):
     config = settings_for(bundle)
     base = initial_positions(bundle)
     rg = config.action_joint_names.index("right_gripper_width")
@@ -719,14 +719,14 @@ def test_two_tier_admission_allows_bounded_soft_streak_resets_and_rejects_third(
     rj6_hi = config.joint_upper_bounds[rj6]
 
     overrides = {
-        1: (rg, rg_hi + 0.020),   # soft #1
-        2: (rg, rg_hi + 0.025),   # soft #2
-        3: (None, None),          # clean -> resets streak
-        4: (rj6, rj6_hi + 0.010), # soft #1
-        5: (rg, rg_hi + 0.020),   # soft #2
-        6: (rg, rg_hi + 0.020),   # soft #3 -> rejected
-        7: (rg, rg_hi + 0.035),   # > Tier-2 0.03 -> rejected immediately
-        8: (rg, rg_hi + 0.020),   # after reset_session -> soft #1 accepted
+        1: (rg, rg_hi + 0.020),  # soft #1
+        2: (rg, rg_hi + 0.025),  # soft #2
+        3: (None, None),  # clean -> resets streak
+        4: (rj6, rj6_hi + 0.010),  # soft #1
+        5: (rg, rg_hi + 0.020),  # soft #2
+        6: (rg, rg_hi + 0.020),  # soft #3 -> rejected
+        7: (rg, rg_hi + 0.035),  # > Tier-2 0.03 -> rejected immediately
+        8: (rg, rg_hi + 0.020),  # after reset_session -> soft #1 accepted
     }
     service = PolicyService(
         config,
@@ -786,7 +786,7 @@ class AxisChunkModel(RecordingModel):
         self.base = np.asarray(base, dtype=np.float64)
         self.overrides = overrides
 
-    def predict_raw_chunk(self, images, state):
+    def predict_raw_chunk(self, images, state, *, task_text: str = ""):
         del images, state
         self.calls += 1
         result = np.tile(self.base, (60, 1))
@@ -804,9 +804,7 @@ def marvin_like_corrections() -> dict[str, float]:
     }
 
 
-def test_real_recipe_quota_reaches_the_pipeline_and_legal_chunks_are_unchanged(
-    bundle, tmp_path
-):
+def test_real_recipe_quota_reaches_the_pipeline_and_legal_chunks_are_unchanged(bundle, tmp_path):
     config = settings_for(bundle)
     assert config.max_prediction_corrections == {
         "left_gripper_width": 0.015,
@@ -908,8 +906,8 @@ def test_over_quota_in_the_final_unselected_point_still_rejects_the_chunk(bundle
     axis = config.action_joint_names.index("left_joint7")
 
     class TailModel(AxisChunkModel):
-        def predict_raw_chunk(self, images, state):
-            result = super().predict_raw_chunk(images, state)
+        def predict_raw_chunk(self, images, state, *, task_text: str = ""):
+            result = super().predict_raw_chunk(images, state, task_text=task_text)
             result[-1, axis] = 3.5  # Only the last, normally unselected point overruns.
             return result
 
@@ -928,9 +926,7 @@ def test_over_quota_in_the_final_unselected_point_still_rejects_the_chunk(bundle
     with np.load(artifact_path(directory, "s1:tail"), allow_pickle=False) as stored:
         assert not bool(stored["accepted"])
         assert stored["raw_act"][-1, axis] == pytest.approx(3.5)
-        np.testing.assert_array_equal(
-            stored["correction"], stored["admitted"] - stored["raw_act"]
-        )
+        np.testing.assert_array_equal(stored["correction"], stored["admitted"] - stored["raw_act"])
         assert "execution_targets" not in stored.files
 
 

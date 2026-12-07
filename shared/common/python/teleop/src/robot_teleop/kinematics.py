@@ -5,8 +5,12 @@ from __future__ import annotations
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
+
+if TYPE_CHECKING:
+    from robot_teleop.config import TeleopSettings
 
 
 def rotation_vector(vector: np.ndarray) -> np.ndarray:
@@ -132,3 +136,33 @@ class UrdfChain:
                 jacobian[:3, index] = np.cross(axis, transform[:3, 3] - point)
                 jacobian[3:, index] = axis
         return transform, jacobian
+
+
+class EndEffectorKinematics:
+    """Evaluate robot-owned TCP chains in a shared root frame and joint order."""
+
+    def __init__(self, settings: TeleopSettings, joint_names: tuple[str, ...]) -> None:
+        self.arm_names = tuple(settings.arms)
+        self.root_link = settings.root_link
+        self._chains = {
+            name: UrdfChain(
+                Path(settings.urdf), settings.root_link, arm.tip_link, arm.urdf_joints, arm.tcp_xyz
+            )
+            for name, arm in settings.arms.items()
+        }
+        self._indices = {
+            name: [joint_names.index(joint) for joint in arm.joints]
+            for name, arm in settings.arms.items()
+        }
+
+    def poses(self, joint_positions: np.ndarray) -> dict[str, list[float]]:
+        """Return each arm's xyz and rotation vector in the configured root frame."""
+        positions = np.asarray(joint_positions, dtype=np.float64)
+        result = {}
+        for name, chain in self._chains.items():
+            transform, _jacobian = chain.evaluate(positions[self._indices[name]])
+            result[name] = [
+                float(value)
+                for value in (*transform[:3, 3], *rotation_error(transform[:3, :3], np.eye(3)))
+            ]
+        return result

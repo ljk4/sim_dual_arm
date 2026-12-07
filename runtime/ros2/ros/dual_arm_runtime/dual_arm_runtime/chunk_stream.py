@@ -1,7 +1,7 @@
 """Continuous bounded-follower stream shared by policy and teacher sources.
 
 The module owns only stream sequencing: one fresh exact capture per block, one
-complete 60x16 prediction per capture, the backend's fixed absolute anchor, and
+complete physical-SI prediction per capture, the backend's fixed absolute anchor, and
 a single SubmitFollower command identity whose chunk sequence follows that
 anchor.  A typed :class:`TargetSource` supplies predictions; the policy adapter
 keeps using real gRPC, the teacher adapter uses the 033 ROS services.  ROS
@@ -11,11 +11,11 @@ owners.
 
 from __future__ import annotations
 
-from collections import deque
-from dataclasses import dataclass
 import threading
 import time
+from collections import deque
 from collections.abc import Callable
+from dataclasses import dataclass
 
 from robot_contracts.action_chunks import ActionWindow
 from robot_contracts.capture_clock import sample_duration_ns
@@ -97,9 +97,7 @@ class PolicyTargetSource:
         effective_context = context or self._context or observation.context
         if effective_context is None:
             raise ContractError("STREAM_NOT_STARTED", "policy warm-up has no context")
-        policy_observation = observation_from_exact(
-            observation, self.client.profile, self.policy
-        )
+        policy_observation = observation_from_exact(observation, self.client.profile, self.policy)
         self.client.predict(
             effective_context,
             self.client.session_id,
@@ -144,15 +142,17 @@ class PolicyTargetSource:
         self.lease_id = lease_id
 
     def predict(
-        self, observation: ExactObservation, chunk_index: int, request_id: str,
-        *, handoff_time_ns: int = 0,
+        self,
+        observation: ExactObservation,
+        chunk_index: int,
+        request_id: str,
+        *,
+        handoff_time_ns: int = 0,
     ) -> Prediction:
         del handoff_time_ns
         if self._context is None:
             raise ContractError("STREAM_NOT_STARTED", "policy source has no context")
-        policy_observation = observation_from_exact(
-            observation, self.client.profile, self.policy
-        )
+        policy_observation = observation_from_exact(observation, self.client.profile, self.policy)
         reply: PolicyPrediction = self.client.predict(
             self._context,
             self.client.session_id,
@@ -414,8 +414,10 @@ class ContinuousStreamRunner:
                 "final": final,
                 "source": self._kind(),
                 "phase": prediction.phase or None,
+                "phase_start_backend_time_ns": prediction.phase_start_backend_time_ns,
                 "gate_state": prediction.gate_state or None,
                 "accepted_backend_time_ns": result.reference.accepted_backend_time_ns,
+                "handoff_backend_time_ns": anchor.start_backend_time_ns,
                 "accepted_wall_time_ns": result.reference.accepted_wall_time_ns,
                 "chunk_digest": prediction.chunk_digest or None,
                 "queried": result.queried,
@@ -469,7 +471,9 @@ class ContinuousStreamRunner:
                     window.target_count,
                 )
         retiming = self._retime(window, anchor)
-        response_targets = window.source_targets if retiming is None else retiming.window.source_targets
+        response_targets = (
+            window.source_targets if retiming is None else retiming.window.source_targets
+        )
         accept_before = self.io.robot_time_ns() + self.configuration.recipe.command_acceptance_ns
         request = StreamRequest(
             trajectory=Trajectory(
@@ -663,9 +667,7 @@ class ContinuousStreamRunner:
             raise ContractError("STREAM_SIM_DEADLINE", "stream simulation deadline exceeded")
         self._check_stop()
 
-    def _validate_prediction(
-        self, prediction: Prediction, observation: ExactObservation
-    ) -> None:
+    def _validate_prediction(self, prediction: Prediction, observation: ExactObservation) -> None:
         from robot_contracts.models import Target
         from robot_trajectory.spline_math import validate_reference_inputs
 
@@ -739,6 +741,21 @@ class _CachedPrediction:
 
 class PolicyStreamRunner(ContinuousStreamRunner):
     """Continuous policy runner with true async inference and timestamp-invariant wait advance."""
+
+    def _run_chunk(
+        self,
+        chunk_index: int,
+        observation: ExactObservation,
+        anchor: object,
+        prediction: Prediction,
+    ) -> None:
+        if chunk_index == 1 and not prediction.task_end:
+            # Idle anchors are previews. Acquire the initial backend lead after RPC,
+            # while preserving the original observation and its finite prediction horizon.
+            self._check_stop()
+            anchor = self.control.get_anchor(self.context)
+            self._first_anchor_checks(anchor, observation)
+        super()._run_chunk(chunk_index, observation, anchor, prediction)
 
     def __init__(
         self,
@@ -850,18 +867,12 @@ class PolicyStreamRunner(ContinuousStreamRunner):
         period_ns = int(self.policy.action_period_ns)
         prefetch_lead_ns = int(self.policy.prefetch_lead_ns)
         fallback_margin_ns = (
-            min(100_000_000, max(50_000_000, prefetch_lead_ns // 2))
-            if prefetch_lead_ns > 0
-            else 0
+            min(100_000_000, max(50_000_000, prefetch_lead_ns // 2)) if prefetch_lead_ns > 0 else 0
         )
         while True:
             with self._async_cond:
-                while (
-                    not self._async_closed
-                    and (
-                        self._async_job is None
-                        or self._async_completed_chunk >= self._async_job[0]
-                    )
+                while not self._async_closed and (
+                    self._async_job is None or self._async_completed_chunk >= self._async_job[0]
                 ):
                     self._async_cond.wait(timeout=0.05)
                 if self._async_closed:
@@ -1028,9 +1039,7 @@ class PolicyStreamRunner(ContinuousStreamRunner):
                 and 0 <= self.io.robot_time_ns() - candidate.stamp_ns <= max_age_ns
             ):
                 obs = candidate
-                self.last_observation_id = max(
-                    self.last_observation_id, candidate.observation_id
-                )
+                self.last_observation_id = max(self.last_observation_id, candidate.observation_id)
             elif (
                 inflight is not None
                 and inflight[0] == chunk_index
@@ -1052,9 +1061,7 @@ class PolicyStreamRunner(ContinuousStreamRunner):
         if len(selected_indices) != target_count or selected_indices[-1] + exec_steps >= chunk_size:
             return None
         last_required_idx = selected_indices[-1] + exec_steps
-        required_abs = tuple(
-            obs.stamp_ns + times[index] for index in range(last_required_idx + 1)
-        )
+        required_abs = tuple(obs.stamp_ns + times[index] for index in range(last_required_idx + 1))
 
         chosen_entry: _CachedPrediction | None = None
         for entry in history:
@@ -1066,8 +1073,7 @@ class PolicyStreamRunner(ContinuousStreamRunner):
 
         fallback_pos = chosen_entry.by_abs_time_ns[required_abs[-1]]
         positions = tuple(
-            chosen_entry.by_abs_time_ns.get(obs.stamp_ns + t_rel, fallback_pos)
-            for t_rel in times
+            chosen_entry.by_abs_time_ns.get(obs.stamp_ns + t_rel, fallback_pos) for t_rel in times
         )
         prediction = Prediction(
             context=self.context,
@@ -1121,9 +1127,7 @@ class PolicyStreamRunner(ContinuousStreamRunner):
         prefetch_lead_ns = int(self.policy.prefetch_lead_ns)
         target_obs_ns = handoff_ns - prefetch_lead_ns if prefetch_lead_ns > 0 else 0
         fallback_margin_ns = (
-            min(100_000_000, max(50_000_000, prefetch_lead_ns // 2))
-            if prefetch_lead_ns > 0
-            else 0
+            min(100_000_000, max(50_000_000, prefetch_lead_ns // 2)) if prefetch_lead_ns > 0 else 0
         )
         with self._async_cond:
             self._async_job = (chunk_index, handoff_ns, target_obs_ns, first_observation)
@@ -1207,7 +1211,10 @@ class PolicyStreamRunner(ContinuousStreamRunner):
         chunk_index: int,
         request_id: str,
     ) -> ActionWindow:
-        """Discard the first ``exec_steps`` predicted steps for UMI-style execution latency matching."""
+        (
+            """Discard the first ``exec_steps`` predicted steps """
+            """for UMI-style execution latency matching."""
+        )
         if exec_steps <= 0:
             return window
         all_targets = window.source_targets
@@ -1283,9 +1290,7 @@ class PolicyStreamRunner(ContinuousStreamRunner):
                 continue
             if not all(t_abs in entry.by_abs_time_ns for t_abs in required_abs_times):
                 continue
-            hist_positions = tuple(
-                entry.by_abs_time_ns[t_abs] for t_abs in required_abs_times
-            )
+            hist_positions = tuple(entry.by_abs_time_ns[t_abs] for t_abs in required_abs_times)
             if not self._has_window_progress(hist_positions, baseline):
                 continue
             merged = list(matched_window.source_targets)

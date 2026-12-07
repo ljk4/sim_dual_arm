@@ -1,12 +1,13 @@
-# LeRobot ACT 学习与策略服务
+# LeRobot ACT / Pi05 学习与策略服务
 
-提供无 ROS 依赖的 LeRobot 数据集转换、ACT 训练与 gRPC Policy 推理服务（默认监听 `127.0.0.1:50051`）。
+提供无 ROS 依赖的无损 LeRobot 数据集转换、ACT / Pi05 离线训练、Sim-Real 加权 Co-training 与公共 gRPC Policy 推理服务（默认监听 `127.0.0.1:50051`）。
 
 ## 目录结构
 
 | 目录 / 文件 | 说明 |
 | :--- | :--- |
-| `src/dual_arm_learning/` | 核心 Python 包，按 `dataset/`（数据转换）、`training/`（ACT 训练）、`serving/`（gRPC 策略服务）与 `adapters/`（模型适配器）组织 |
+| `src/dual_arm_learning/` | 学习端 Python 包，包含 `dataset/`（数据转换）、`training/`（ACT 训练与通用数据工具）、`pi05_training.py`（Pi05 混采训练）与 `adapters/`（模型适配器）；`policy_cli.py` 与 `policy_config.py` 负责服务入口、模型加载与部署配置 |
+| [`shared/common/python/policy_serving/`](../../shared/common/python/policy_serving/) | 算法无关的公共 gRPC 策略服务、动作块流水线、逐轴安全准入与时间融合；学习端将模型适配器注入公共服务 |
 | `configs/` | 容器环境配置 `container.env` |
 | `docker/` | `Dockerfile`、[`docker-compose.yml`](docker/docker-compose.yml)（`network_mode: host`）与 [`learning-source.json`](docker/learning-source.json)（固定 LeRobot 版本、Python 版本与基础镜像声明） |
 | `scripts/` | 容器内单职责入口脚本：`convert.sh`、`train.sh`、`serve_policy.sh`、`test.sh` |
@@ -24,10 +25,16 @@
 
 在 `lerobot` 容器内执行，使用 `--robot <robot> --backend <backend> --task <task>` 或 `--config <recipe>` 选择配方。训练模式、步数上限、模型路径和设备等常用设置有专用参数，其余参数在对应配方中修改：
 
-- `scripts/convert.sh`：将合格采集数据转换为训练/验证 LeRobot 数据集（输出到 `output/<robot>/<backend>/<task>/datasets/lerobot/`）。
-- `scripts/train.sh`：训练 ACT 模型，直接写出 `output/<robot>/<backend>/<task>/models/act_<时间戳>/model.safetensors` 与 `training_args.yaml`；训练日志、指标和终态摘要输出到 `output/<robot>/<backend>/<task>/logs/training/act_<时间戳>/`。
-- `scripts/serve_policy.sh`：启动 gRPC Policy 推理服务（默认监听 `127.0.0.1:50051`），默认读取 `output/<robot>/<backend>/<task>/models/` 下最新的 `act_*` 模型，也可用 `--model` 显式指定模型目录或 `model.safetensors`。
+- `scripts/convert.sh`：将合格采集数据转换为内嵌无损 PNG 的训练/验证 LeRobot Parquet 数据集，单片上限为 256 MiB（输出到 `output/<robot>/<backend>/<task>/datasets/lerobot/`）。
+- `scripts/train.sh`：默认训练 ACT，使用 `--policy-family pi05` 选择 Pi05；模型直接写入 `output/<robot>/<backend>/<task>/models/<family>_<时间戳>/`，训练日志、指标和终态摘要写入对应的 `logs/training/<family>_<时间戳>/`。
+- `scripts/serve_policy.sh`：启动 gRPC Policy 推理服务（默认监听 `127.0.0.1:50051`），按 `--policy-family act|pi05` 读取 `output/<robot>/<backend>/<task>/models/` 下该范式最新的模型（默认 ACT），也可用 `--model` 显式指定模型目录或 `model.safetensors`。
 - `scripts/test.sh`：运行容器内 `pytest` 测试。
+
+数据集包含三路 RGB、16 维 `observation.state` / `observation.velocity`、16 维绝对 SI `action`、双臂 `observation.ee_pose`、`task` 文本与 `reward` / `done`。EE 为使用同一 URDF 与 TCP 配置、由测得关节位置计算的根坐标系 `xyz + rotvec`，每臂 6 维。`done` 按 `label_time` 对齐录包中的 `TaskState.terminal`；跨过首个成功任务状态的标签 `reward=1`，其余为 `0`。缺少图像、关节、运动学或任务状态来源时拒绝转换。
+
+可选诊断列 `observation.contact_force` 为 `float32 (4,3)`，固定行序为 `left finger1 / left finger2 / right finger1 / right finger2`，列序为 `each_gripper_local` 坐标系的 `XYZ`，单位 N；X 是带符号闭合轴合力，Y/Z 是切向合力。该列独立于 ACT / Pi05 的模型输入，仅用于诊断保存。
+
+四指测量来自 `TaskObservation`，在同一 30 Hz `Capture` 冻结，经后端日志的标量字段 `contact_force_json` 录包并导出，按 `episode / epoch / state_seq / observed_time` 精确对应观测。接触力使用观测采样时间，独立于 `reward` / `done` 的 `label_time` 对齐与 terminal 状态保持。所有来源逐帧具有测量时写出该列，全部缺失时省略，部分缺失则拒绝转换；旧录包缺少真值时不能补造零测量。
 
 ```bash
 scripts/convert.sh --robot marvin --backend mujoco --task stack
@@ -36,6 +43,30 @@ scripts/serve_policy.sh --robot marvin --backend mujoco --task stack
 ```
 
 > `convert.sh` 和 `train.sh` 启动时会打印配置文件与有效参数，终端使用原地刷新的单行进度条，详细日志写入启动时提示的日志文件。完整参数说明见 [脚本入口与使用指南](../../docs/features/脚本入口与使用指南.md)。
+
+---
+
+## Pi05 离线训练与策略服务
+
+按[第三方资产说明](../../third_party/README.md)准备 `/third_party/weights/pi05_base/` 与 `/third_party/weights/paligemma-3b-pt-224-tokenizer/`，并将合格录制转换为上述无损数据集。在 `lerobot` 容器内执行：
+
+```bash
+scripts/train.sh --policy-family pi05 \
+  --robot marvin --backend mujoco --task stack --mode smoke
+
+scripts/serve_policy.sh --policy-family pi05 \
+  --robot marvin --backend mujoco --task stack \
+  --tokenizer-dir /third_party/weights/paligemma-3b-pt-224-tokenizer \
+  --num-inference-steps 5
+```
+
+Stack 的 [pi05_training.yaml](../../shared/scenarios/marvin/mujoco/stack/configs/learning/pi05_training.yaml) 通过 `sources` 字典选择数据来源。每个来源声明 `dataset`（数据集配方路径）、`root`（已转换数据集根目录）、`domain`（`sim` 或 `real`）、`weight`（正采样权重）和 `task_texts`（同义指令池）。混合训练可分别设置仿真与真机来源，例如 `sim.weight: 0.75`、`real.weight: 0.25`。源权重归一化后按各源有效 50 步 anchor 数量校正，再通过有放回采样实现少量真机数据过采样。模型共享的归一化统计来自所有来源 `train` 划分的未加权并集。
+
+Pi05 默认采用 `bfloat16`、`gradient_checkpointing: true`、`freeze_vision_encoder: true` 与 `train_expert_only: true`，冻结视觉塔和 VLM，训练动作专家及其投影层。每个 `pi05_<时间戳>/` 模型目录保留最小两文件：`model.safetensors` 包含权重、归一化统计、处理器与观测/动作契约，`training_args.yaml` 记录训练设置；tokenizer 由独立的本地离线资产目录提供。
+
+局域网直连时，在策略配方中将 `service.bind_address` 设为 `0.0.0.0`，在 Runtime 配方中将 `policy.endpoint` 指向 `<工作站IP>:50051`。`policy.image_encoding` 可选 `RAW_RGB8`、`PNG_RGB8` 或 `JPEG_RGB8`，JPEG 质量由 `policy.jpeg_quality` 设置。`prefetch_lead_ns` 与 `action_execution_latency_ns` 应按实际图像传输、模型推理和执行延迟测量结果配置。
+
+云端训练使用 [train_pi05_colab.ipynb](../../docs/colab/train_pi05_colab.ipynb)。先在本机运行[同步 Notebook 第 8 节](../../docs/colab/sync_drive_rclone.ipynb)，上传原始 Pi05/tokenizer 资产与当前源码包，再在云端显式获取这些资产并离线训练。
 
 ---
 
@@ -143,11 +174,12 @@ bash learning/lerobot/scripts/serve_policy.sh --robot marvin --backend mujoco --
 
 ## Google Colab 云端数据转换与训练
 
-如使用 Google Colab 高 RAM 运行时与 Google Drive 进行数据集转换、缓存与模型中转，可配合仓库提供的两个 Notebook：
+如使用 Google Colab 高 RAM 运行时与 Google Drive 进行数据集转换、缓存与模型中转，可配合以下 Notebook：
 
 - [`docs/colab/sync_drive_rclone.ipynb`](../../docs/colab/sync_drive_rclone.ipynb)：在本机 Python 环境中通过 `rclone` 上传仅含合格 `export/`（不含 MCAP）的 `raw_exports.tar` 或已转换的 `lerobot.tar`，查看云端清单以及拉回转换数据集、训练模型与日志。
 - [`docs/colab/train_act_colab.ipynb`](../../docs/colab/train_act_colab.ipynb)：在 Colab 运行时中调用 [`setup_colab_learning.sh`](../../docs/colab/scripts/setup_colab_learning.sh) 自动配置环境，支持利用 `/dev/shm` 内存盘执行大内存数据转换并自动回传 `lerobot.tar`，随后在 GPU 运行时完成资源探测、按 batch 比例自适应缩放训练步数、周期绘制损失曲线并将模型回传至 Google Drive。
+- [`docs/colab/train_pi05_colab.ipynb`](../../docs/colab/train_pi05_colab.ipynb)：使用同步 Notebook 第 8 节上传的源码包与原始离线资产，配置 Pi05 smoke / Co-training、数据源权重和指令池，并回传两文件模型与训练日志。
 
 ---
 
-目录导航：[上级目录](../../README.md) · [脚本入口与使用指南](../../docs/features/脚本入口与使用指南.md) · [第三方源码说明](../../third_party/README.md) · [Colab 训练流程](../../docs/colab/train_act_colab.ipynb)
+目录导航：[上级目录](../../README.md) · [脚本入口与使用指南](../../docs/features/脚本入口与使用指南.md) · [第三方源码说明](../../third_party/README.md) · [Colab ACT 训练](../../docs/colab/train_act_colab.ipynb) · [Colab Pi05 训练](../../docs/colab/train_pi05_colab.ipynb)

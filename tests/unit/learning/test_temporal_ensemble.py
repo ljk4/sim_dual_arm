@@ -4,13 +4,14 @@ import math
 
 import numpy as np
 import pytest
-from dual_arm_learning.serving.temporal_ensemble import (
-    CHUNK_SIZE,
-    PERIOD_NS,
-    MAX_HISTORY,
+from policy_serving.temporal_ensemble import (
     TemporalEnsemble,
     validate_coefficient,
 )
+
+CHUNK_SIZE = 60
+PERIOD_NS = 50_000_000
+MAX_HISTORY = CHUNK_SIZE
 
 
 def chunk(value: float = 0.0) -> np.ndarray:
@@ -23,7 +24,7 @@ def ramp() -> np.ndarray:
 
 def test_first_prediction_is_returned_exactly_with_unit_counts():
     actions = ramp().astype(np.float32)
-    ensemble = TemporalEnsemble(0.01)
+    ensemble = TemporalEnsemble(0.01, chunk_size=CHUNK_SIZE, period_ns=PERIOD_NS)
     result = ensemble.preview(7_000_000_000, 1, actions)
     np.testing.assert_array_equal(result.targets, actions.astype(np.float64))
     np.testing.assert_array_equal(result.counts, np.ones(CHUNK_SIZE, dtype=np.int64))
@@ -39,7 +40,7 @@ def test_points_align_by_absolute_time_across_100ms_and_one_second(step):
     start = 10_000_000_000
     history = ramp()
     current = chunk(0.0)
-    ensemble = TemporalEnsemble(0.0)
+    ensemble = TemporalEnsemble(0.0, chunk_size=CHUNK_SIZE, period_ns=PERIOD_NS)
     ensemble.commit(start - step * PERIOD_NS, 11, history)
 
     result = ensemble.preview(start, 12, current)
@@ -59,7 +60,7 @@ def test_points_align_by_absolute_time_across_100ms_and_one_second(step):
 
 @pytest.mark.parametrize("stamp_ns", [32_000_000, 34_000_000, 30_000_000, 40_000_000])
 def test_30hz_alignment_handles_physics_and_hardware_tick_quantization(stamp_ns):
-    ensemble = TemporalEnsemble(0.0, period_ns=33_333_333)
+    ensemble = TemporalEnsemble(0.0, period_ns=33_333_333, chunk_size=CHUNK_SIZE)
     ensemble.commit(0, 1, ramp())
     result = ensemble.preview(stamp_ns, 2, chunk())
     np.testing.assert_array_equal(result.targets[:-1], ramp()[1:] / 2.0)
@@ -71,7 +72,7 @@ def test_positive_coefficient_favours_older_prediction_and_zero_is_equal_weight(
     older = chunk(1.0)
     current = chunk(0.0)
 
-    positive = TemporalEnsemble(0.5)
+    positive = TemporalEnsemble(0.5, chunk_size=CHUNK_SIZE, period_ns=PERIOD_NS)
     positive.commit(start - PERIOD_NS, 1, older)
     weighted = positive.preview(start, 2, current)
     weight = math.exp(0.5)
@@ -80,7 +81,7 @@ def test_positive_coefficient_favours_older_prediction_and_zero_is_equal_weight(
     assert weighted.targets[0, 0] > 0.5
     assert weighted.targets[-1, 0] == 0.0
 
-    neutral = TemporalEnsemble(0.0)
+    neutral = TemporalEnsemble(0.0, chunk_size=CHUNK_SIZE, period_ns=PERIOD_NS)
     neutral.commit(start - PERIOD_NS, 1, older)
     equal = neutral.preview(start, 2, current)
     assert equal.targets[0, 0] == pytest.approx(0.5)
@@ -88,7 +89,7 @@ def test_positive_coefficient_favours_older_prediction_and_zero_is_equal_weight(
 
 def test_each_future_point_is_normalised_independently_and_tail_uses_new_prediction():
     start = 5_000_000_000
-    ensemble = TemporalEnsemble(0.0)
+    ensemble = TemporalEnsemble(0.0, chunk_size=CHUNK_SIZE, period_ns=PERIOD_NS)
     ensemble.commit(start - 2 * PERIOD_NS, 1, chunk(2.0))
     ensemble.commit(start - PERIOD_NS, 2, chunk(1.0))
 
@@ -103,7 +104,7 @@ def test_each_future_point_is_normalised_independently_and_tail_uses_new_predict
 
 
 def test_convex_average_preserves_exact_boundary_values():
-    ensemble = TemporalEnsemble(0.01)
+    ensemble = TemporalEnsemble(0.01, chunk_size=CHUNK_SIZE, period_ns=PERIOD_NS)
     boundary = np.full((60, 16), 0.08, dtype=np.float64)
     for step in range(65):
         result = ensemble.commit(step * PERIOD_NS, step + 1, boundary)
@@ -112,7 +113,7 @@ def test_convex_average_preserves_exact_boundary_values():
 
 def test_history_at_or_beyond_three_seconds_is_discarded():
     start = 20_000_000_000
-    ensemble = TemporalEnsemble(0.01)
+    ensemble = TemporalEnsemble(0.01, chunk_size=CHUNK_SIZE, period_ns=PERIOD_NS)
     ensemble.commit(start, 1, chunk(0.0))
     ensemble.commit(start + 1_000_000_000, 2, chunk(1.0))
 
@@ -125,7 +126,7 @@ def test_history_at_or_beyond_three_seconds_is_discarded():
 
 def test_history_is_bounded_and_only_recent_observations_contribute():
     start = 30_000_000_000
-    ensemble = TemporalEnsemble(0.01)
+    ensemble = TemporalEnsemble(0.01, chunk_size=CHUNK_SIZE, period_ns=PERIOD_NS)
     for index in range(MAX_HISTORY + 10):
         ensemble.commit(start + index * PERIOD_NS, index + 1, chunk(float(index)))
 
@@ -141,7 +142,7 @@ def test_history_is_bounded_and_only_recent_observations_contribute():
 
 def test_preview_does_not_commit_but_commit_rejects_repeated_time():
     start = 2_000_000_000
-    ensemble = TemporalEnsemble(0.01)
+    ensemble = TemporalEnsemble(0.01, chunk_size=CHUNK_SIZE, period_ns=PERIOD_NS)
     ensemble.preview(start, 1, chunk(0.0))
     assert ensemble.history_length == 0
     ensemble.commit(start, 1, chunk(0.0))
@@ -160,13 +161,15 @@ def test_preview_does_not_commit_but_commit_rejects_repeated_time():
 )
 def test_invalid_chunks_are_rejected(actions):
     with pytest.raises(ValueError):
-        TemporalEnsemble(0.0, action_dim=16).preview(0, 1, actions)
+        TemporalEnsemble(0.0, action_dim=16, chunk_size=CHUNK_SIZE, period_ns=PERIOD_NS).preview(
+            0, 1, actions
+        )
 
 
 @pytest.mark.parametrize("value", [True, "0.1", float("nan"), float("inf"), -0.1, 1.1])
 def test_invalid_coefficients_are_rejected(value):
     with pytest.raises(ValueError):
-        TemporalEnsemble(value)
+        TemporalEnsemble(value, chunk_size=CHUNK_SIZE, period_ns=PERIOD_NS)
     with pytest.raises(ValueError):
         validate_coefficient(value)
 
@@ -176,9 +179,11 @@ def test_time_must_be_integer_strictly_increasing_and_on_the_50ms_grid():
 
     for value in (True, 1.0, "3000000000"):
         with pytest.raises(ValueError, match="integer"):
-            TemporalEnsemble(0.0).preview(value, 1, chunk())
+            TemporalEnsemble(0.0, chunk_size=CHUNK_SIZE, period_ns=PERIOD_NS).preview(
+                value, 1, chunk()
+            )
 
-    ensemble = TemporalEnsemble(0.0)
+    ensemble = TemporalEnsemble(0.0, chunk_size=CHUNK_SIZE, period_ns=PERIOD_NS)
     ensemble.commit(start, 1, chunk())
     with pytest.raises(ValueError, match="does not advance"):
         ensemble.preview(start - PERIOD_NS, 2, chunk())

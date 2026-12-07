@@ -14,8 +14,8 @@ from dual_arm_learning.dataset.sample_filter import (
     build_filter_mask,
     load_filter_rule,
 )
-from dual_arm_learning.training import TrainingError
 from dual_arm_learning.training.manifest import sample_filter
+from dual_arm_learning.training.support import TrainingError
 from dual_arm_learning.training.support import loader as training_loader
 from learning_fixtures import CONTROL_GRID_NS, capture_times_ns
 from model_helpers import replace
@@ -396,7 +396,10 @@ def test_sample_filter_is_configured_for_full_mode_only(tmp_path):
 def test_multi_shard_parquet_and_missing_gate_metadata_raises_filter_error(tmp_path):
     root = _make_source(
         tmp_path / "multi-shard",
-        training=[_spec(300, gates=["WAITING_FOR_FEEDBACK"] * 300), _spec(300, gates=["WAITING_FOR_FEEDBACK"] * 300)],
+        training=[
+            _spec(300, gates=["WAITING_FOR_FEEDBACK"] * 300),
+            _spec(300, gates=["WAITING_FOR_FEEDBACK"] * 300),
+        ],
     )
     split_root = root / "train"
     first_parquet = split_root / "data/chunk-000/file-000.parquet"

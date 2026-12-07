@@ -1,8 +1,8 @@
 from pathlib import Path
 
+import dual_arm_learning.training.support as training_support
 import pytest
 from dual_arm_learning.config import load_training_config
-from dual_arm_learning.training import support as training_support
 
 torch = pytest.importorskip("torch")
 ROOT = Path(__file__).resolve().parents[3]

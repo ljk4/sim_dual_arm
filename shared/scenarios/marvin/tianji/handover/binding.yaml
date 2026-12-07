@@ -8,8 +8,11 @@ backend:
 runtime:
   implementation: ros2
 learning:
-  implementation: lerobot
-  adapter: act
+  act:
+    implementation: lerobot
+    adapter: act
+    dataset: ../../mujoco/handover/configs/learning/act_dataset.yaml
+    training: ../../mujoco/handover/configs/learning/act_training.yaml
 teleop:
   active_arm: left
 profiles:
@@ -19,8 +22,6 @@ profiles:
 recipes:
   hardware_backend: ../../../../robots/marvin/configs/hardware_backend.yaml
   runtime_teleop: ../../../../robots/marvin/configs/runtime_teleop.yaml
-  dataset: ../../mujoco/handover/configs/learning/act_dataset.yaml
-  training: ../../mujoco/handover/configs/learning/act_training.yaml
   campaign: ../../mujoco/handover/configs/runtime/handover_campaign.yaml
 interfaces:
   common_ros:

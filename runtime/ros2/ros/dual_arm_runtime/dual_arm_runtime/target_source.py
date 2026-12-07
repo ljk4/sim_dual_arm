@@ -1,7 +1,7 @@
 """Typed target-source boundary shared by policy and program-teacher streams.
 
 The continuous stream core owns capture cadence, the fixed anchor, the
-60x16/50 ms prediction, configured selection window and SubmitFollower identity.  A source
+SI prediction block, configured selection window and SubmitFollower identity. A source
 only turns one exact capture into one complete raw prediction; it never
 submits a command, writes physics or invents a target clock.
 """
@@ -31,6 +31,7 @@ class Prediction:
     task_end: str = ""
     task_reason: str = ""
     task_state: object | None = None
+    phase_start_backend_time_ns: int = 0
 
 
 class TaskTerminal(Exception):

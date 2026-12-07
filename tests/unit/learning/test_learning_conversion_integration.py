@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 from dual_arm_learning.config import load_dataset_config, load_training_config
 from dual_arm_learning.dataset import ExportError, convert
-from dual_arm_learning.training import verify_dataset_manifest
+from dual_arm_learning.training.manifest import verify_dataset_manifest
 from learning_fixtures import make_select
 from model_helpers import replace
 
@@ -33,11 +33,22 @@ def test_two_independent_datasets_train_only_processors_and_padding(tmp_path):
     select = make_select(tmp_path, config, first_frames=61)
     log = tmp_path / "convert.log"
     result = subprocess.run(
-        ["bash", str(ROOT / "learning/lerobot/scripts/convert.sh"),
-         "--config", str(SCENARIO / "configs/learning/act_dataset.yaml"),
-         "--select", str(select), "--output-dir", str(config.output_root),
-         "--synthetic", "--log-file", str(log)],
-        capture_output=True, text=True, timeout=180,
+        [
+            "bash",
+            str(ROOT / "learning/lerobot/scripts/convert.sh"),
+            "--config",
+            str(SCENARIO / "configs/learning/act_dataset.yaml"),
+            "--select",
+            str(select),
+            "--output-dir",
+            str(config.output_root),
+            "--synthetic",
+            "--log-file",
+            str(log),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=180,
         env=os.environ | {"LEARNING_CACHE_ROOT": str(config.cache_root)},
     )
     assert result.returncode == 0, result.stdout + "\n" + result.stderr + log.read_text()
@@ -55,8 +66,10 @@ def test_two_independent_datasets_train_only_processors_and_padding(tmp_path):
     for split in ("train", "validation"):
         info_path = config.output_root / split / "meta" / "info.json"
         info = json.loads(info_path.read_text())
-        assert info["video_files_size_in_mb"] == 256
         assert info["data_files_size_in_mb"] == 256
+        assert not (config.output_root / split / "videos").exists()
+        for camera in config.camera_names:
+            assert info["features"][f"observation.images.{camera}"]["dtype"] == "image"
     assert manifest["splits"]["training"]["episode_count"] == 45
     assert manifest["splits"]["validation"]["episode_count"] == 5
     assert manifest["splits"]["training"]["frame_count"] == 149
@@ -80,13 +93,11 @@ def test_two_independent_datasets_train_only_processors_and_padding(tmp_path):
         repo_id="local/conversion-train",
         root=tmp_path / "data/train",
         delta_timestamps=delta_timestamps,
-        video_backend=config.video_backend,
     )
     validation = LeRobotDataset(
         repo_id="local/conversion-validation",
         root=tmp_path / "data/validation",
         delta_timestamps=delta_timestamps,
-        video_backend=config.video_backend,
     )
     first = train[0]
     assert tuple(first["action"].shape) == (config.chunk_size, config.state_dim)
@@ -98,11 +109,8 @@ def test_two_independent_datasets_train_only_processors_and_padding(tmp_path):
         image = first[f"observation.images.{camera}"]
         assert tuple(image.shape) == (3, config.camera_height, config.camera_width)
     pixels = first[f"observation.images.{config.camera_names[0]}"]
-    red, green, blue = (float(channel.mean()) for channel in pixels)
-    assert red < green < blue
-    assert abs(red - 10 / 255) < 0.03
-    assert abs(green - 20 / 255) < 0.03
-    assert abs(blue - 30 / 255) < 0.03
+    expected_pixels = torch.tensor([10, 20, 30], dtype=torch.uint8).view(3, 1, 1)
+    assert torch.equal((pixels * 255).round().to(torch.uint8), expected_pixels.expand_as(pixels))
     stats = manifest["processors"]
     assert stats is not None
     assert not (tmp_path / "data/processors/train_stats_summary.json").exists()

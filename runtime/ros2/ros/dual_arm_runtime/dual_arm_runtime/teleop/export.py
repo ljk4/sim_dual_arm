@@ -5,50 +5,39 @@ from __future__ import annotations
 from bisect import bisect_right
 
 import numpy as np
+from robot_contracts.capture_clock import is_adjacent_capture
 from robot_contracts.models import ContractError
 
 from dual_arm_runtime.offline.export.label_export import RawPrediction
 from dual_arm_runtime.simulation.options import STREAM_CHUNK_SIZE, STREAM_PERIOD_NS
-from robot_contracts.capture_clock import is_adjacent_capture
 
 PERIOD_NS = STREAM_PERIOD_NS
 
 
 def add_ee_pose_columns(rows: list, settings: dict, joint_names: tuple[str, ...]) -> None:
     """Attach derived xyz/rotation-vector poses without changing joint actions."""
-    from pathlib import Path
-
     from robot_teleop.config import TeleopSettings
-    from robot_teleop.kinematics import UrdfChain, rotation_error
+    from robot_teleop.kinematics import EndEffectorKinematics
 
     config = TeleopSettings(**settings)
-    chains = {
-        name: UrdfChain(
-            Path(config.urdf), config.root_link, arm.tip_link, arm.urdf_joints, arm.tcp_xyz
-        )
-        for name, arm in config.arms.items()
-    }
-    # The public action order is already validated by the runtime configuration.
-    names = joint_names
+    kinematics = EndEffectorKinematics(config, joint_names)
     for row in rows:
         for source, destination in (
             ("measured_positions", "measured_ee_pose_6d"),
             ("applied_positions", "action_ee_pose_6d"),
         ):
-            poses = {}
-            for name, arm in config.arms.items():
-                positions = np.array([row[source][names.index(joint)] for joint in arm.joints])
-                transform, _jacobian = chains[name].evaluate(positions)
-                poses[name] = [
-                    float(value)
-                    for value in (*transform[:3, 3], *rotation_error(transform[:3, :3], np.eye(3)))
-                ]
-            row[destination] = poses
+            row[destination] = kinematics.poses(np.asarray(row[source]))
 
 
 def build_teleop_labels(
-    observations: list, executions: list, activities: list, *, profile: object, max_labels: int,
-    period_ns: int = PERIOD_NS, control_grid_ns: int = 1,
+    observations: list,
+    executions: list,
+    activities: list,
+    *,
+    profile: object,
+    max_labels: int,
+    period_ns: int = PERIOD_NS,
+    control_grid_ns: int = 1,
 ) -> tuple[list, list, dict]:
     """Retain the full sampled reference timeline; never infer actions from measured q.
 

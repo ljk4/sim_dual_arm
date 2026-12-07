@@ -1,0 +1,43 @@
+mode: smoke
+seed: 20261204
+device: cuda
+cache_root: output/marvin/mujoco/stack/debug/learning-cache
+base_dir: third_party/weights/pi05_base
+tokenizer_dir: third_party/weights/paligemma-3b-pt-224-tokenizer
+sources:
+  sim:
+    dataset: shared/scenarios/marvin/mujoco/stack/configs/learning/act_dataset.yaml
+    root: output/marvin/mujoco/stack/datasets/lerobot
+    domain: sim
+    weight: 1.0
+    task_texts:
+      - Pick up the red source cube with the right arm and stack it onto the blue target cube.
+      - Use the right arm to place the red cube on top of the blue cube.
+      - Stack the red cube onto the blue target using the right arm.
+steps:
+  smoke: 2
+  overfit: 100
+  full: 20000
+training:
+  batch_size: 1
+  num_workers: 0
+  lr: 0.000025
+  weight_decay: 0.01
+  grad_clip_norm: 1.0
+  log_every_steps: 10
+  val_every_steps: 1000
+  val_batches: 8
+  gradient_checkpointing: true
+  freeze_vision_encoder: true
+  train_expert_only: true
+  num_inference_steps: 5
+  visual_augmentation:
+    enabled: true
+    white_balance: 0.12
+    jpeg_prob: 0.3
+    jpeg_quality_min: 60
+    jpeg_quality_max: 95
+    occlusion_prob: 0.2
+    occlusion_fraction: 0.08
+output_root: output/marvin/mujoco/stack/models
+logging_root: output/marvin/mujoco/stack/logs/training

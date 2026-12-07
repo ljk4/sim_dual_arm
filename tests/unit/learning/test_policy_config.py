@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 import yaml
-from dual_arm_learning.serving.config import (
+from policy_serving.config import (
     PolicyConfigError,
     PolicyServiceConfig,
     parse_policy_config,

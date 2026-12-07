@@ -17,10 +17,10 @@ from typing import Any
 import grpc
 from robot_run_logging import EventContext, EventLogger, LogFailure
 
-from ..adapters.base import PolicyModelAdapter
-from .config import PolicyServiceConfig
-from .service import PolicyService
-from .types import PolicyError
+from policy_serving.adapter import PolicyModelAdapter
+from policy_serving.config import PolicyServiceConfig
+from policy_serving.service import PolicyService
+from policy_serving.types import PolicyError
 
 _STATUS = {
     "RESOURCE_EXHAUSTED": grpc.StatusCode.RESOURCE_EXHAUSTED,

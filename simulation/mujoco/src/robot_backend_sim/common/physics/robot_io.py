@@ -23,7 +23,10 @@ import mujoco
 from robot_contracts.models import ContractError, JointSpec, RobotProfile
 from robot_contracts.profiles import semantic_hash
 
-from robot_backend_sim.common.config.camera_config import CameraConfigError, camera_declared_description
+from robot_backend_sim.common.config.camera_config import (
+    CameraConfigError,
+    camera_declared_description,
+)
 from robot_backend_sim.common.physics.scene_container import CompiledScene
 
 __all__ = [
@@ -89,9 +92,7 @@ class RobotIO(ABC):
     def apply_targets(self, positions: Sequence[float]) -> None: ...
 
     @abstractmethod
-    def apply_reference(
-        self, positions: Sequence[float], velocities: Sequence[float]
-    ) -> None: ...
+    def apply_reference(self, positions: Sequence[float], velocities: Sequence[float]) -> None: ...
 
     @abstractmethod
     def sync_positions(self, positions: Sequence[float]) -> tuple[float, ...]: ...
@@ -222,9 +223,10 @@ def _validate_compiled_cameras(profile: RobotProfile, scene: CompiledScene) -> N
             parent_id = int(model.body(camera.parent).id)
         except KeyError as error:
             raise ContractError("CAMERA_MISMATCH", f"missing camera/body: {camera.name}") from error
-        if int(model.cam_bodyid[camera_id]) != parent_id or scene.indices.camera_ids.get(
-            camera.name
-        ) != camera_id:
+        if (
+            int(model.cam_bodyid[camera_id]) != parent_id
+            or scene.indices.camera_ids.get(camera.name) != camera_id
+        ):
             raise ContractError("CAMERA_MISMATCH", f"{camera.name}: parent or named index differs")
         if int(model.cam_mode[camera_id]) != int(mujoco.mjtCamLight.mjCAMLIGHT_FIXED):
             raise ContractError(
@@ -237,28 +239,34 @@ def _validate_compiled_cameras(profile: RobotProfile, scene: CompiledScene) -> N
             raise ContractError("CAMERA_MISMATCH", f"{camera.name}: compiled resolution differs")
         if not close(model.cam_fovy[camera_id], camera.fovy):
             raise ContractError("CAMERA_MISMATCH", f"{camera.name}: compiled fovy differs")
-        if any(
-            not close(a, b) for a, b in zip(model.cam_pos[camera_id], camera.position, strict=True)
+        nominal_pos, nominal_quat = scene.nominal_camera_pose(camera.name)
+        expected_pos, expected_quat = scene.expected_camera_pose(camera.name)
+        for label, actual_pos, actual_quat, reference_pos, reference_quat in (
+            ("nominal", nominal_pos, nominal_quat, camera.position, camera.quaternion_wxyz),
+            (
+                "compiled",
+                model.camera(camera.name).pos,
+                model.camera(camera.name).quat,
+                expected_pos,
+                expected_quat,
+            ),
         ):
-            raise ContractError("CAMERA_MISMATCH", f"{camera.name}: compiled position differs")
-        actual = tuple(float(value) for value in model.cam_quat[camera_id])
-        expected = camera.quaternion_wxyz
-        same_rotation = all(close(a, b) for a, b in zip(actual, expected, strict=True)) or all(
-            close(a, -b) for a, b in zip(actual, expected, strict=True)
-        )
-        if not same_rotation:
-            raise ContractError("CAMERA_MISMATCH", f"{camera.name}: compiled orientation differs")
+            if any(not close(a, b) for a, b in zip(actual_pos, reference_pos, strict=True)):
+                raise ContractError("CAMERA_MISMATCH", f"{camera.name}: {label} position differs")
+            same_rotation = all(
+                close(a, b) for a, b in zip(actual_quat, reference_quat, strict=True)
+            ) or all(close(a, -b) for a, b in zip(actual_quat, reference_quat, strict=True))
+            if not same_rotation:
+                raise ContractError(
+                    "CAMERA_MISMATCH", f"{camera.name}: {label} orientation differs"
+                )
 
 
-def validate_targets(
-    positions: Sequence[float], joints: Sequence[JointSpec]
-) -> tuple[float, ...]:
+def validate_targets(positions: Sequence[float], joints: Sequence[JointSpec]) -> tuple[float, ...]:
     """Validate one public target vector before any actuator write."""
     expected = len(joints)
     if isinstance(positions, str | bytes | bytearray):
-        raise ContractError(
-            "INVALID_TARGET", f"positions must be a sequence of {expected} numbers"
-        )
+        raise ContractError("INVALID_TARGET", f"positions must be a sequence of {expected} numbers")
     try:
         values = tuple(positions)
     except TypeError as error:

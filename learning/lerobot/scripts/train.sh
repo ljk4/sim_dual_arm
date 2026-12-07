@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Train the ACT model (smoke/overfit/full) inside the learning container.
+# Train the selected ACT or Pi05 model inside the learning container.
 set -euo pipefail
 
 APP_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

@@ -170,7 +170,6 @@ def load_dataset(
         episodes=None if episodes is None else list(episodes),
         delta_timestamps={"action": delta},
         tolerance_s=1e-4,
-        video_backend=config.dataset.video_backend,
         force_cache_sync=False,
     )
 
@@ -226,7 +225,11 @@ def _augment_single_camera(images: Any, spec: VisualAugmentationSpec) -> Any:
         uu = torch.full((1, 3, 3), 1.0 / 3.0, device=dev, dtype=torch.float32)
         inv_sqrt3 = 1.0 / math.sqrt(3.0)
         skew = torch.tensor(
-            [[0.0, -inv_sqrt3, inv_sqrt3], [inv_sqrt3, 0.0, -inv_sqrt3], [-inv_sqrt3, inv_sqrt3, 0.0]],
+            [
+                [0.0, -inv_sqrt3, inv_sqrt3],
+                [inv_sqrt3, 0.0, -inv_sqrt3],
+                [-inv_sqrt3, inv_sqrt3, 0.0],
+            ],
             device=dev,
             dtype=torch.float32,
         ).unsqueeze(0)
@@ -242,14 +245,20 @@ def _augment_single_camera(images: Any, spec: VisualAugmentationSpec) -> Any:
             k1d = torch.exp(-0.5 * (coords / sigma) ** 2)
             k1d = k1d / k1d.sum(dim=-1, keepdim=True)
             k2d = k1d.unsqueeze(2) * k1d.unsqueeze(1)
-            weight = k2d.unsqueeze(1).expand(n_blur, 3, 3, 3).reshape(n_blur * 3, 1, 3, 3).contiguous()
+            weight = (
+                k2d.unsqueeze(1).expand(n_blur, 3, 3, 3).reshape(n_blur * 3, 1, 3, 3).contiguous()
+            )
             pad_mode = "reflect" if min(height, width) > 1 else "replicate"
             padded = F.pad(x.index_select(0, idx), (1, 1, 1, 1), mode=pad_mode)
-            blurred = F.conv2d(
-                padded.reshape(1, n_blur * 3, padded.shape[2], padded.shape[3]),
-                weight,
-                groups=n_blur * 3,
-            ).reshape(n_blur, 3, height, width).clamp_(0.0, 1.0)
+            blurred = (
+                F.conv2d(
+                    padded.reshape(1, n_blur * 3, padded.shape[2], padded.shape[3]),
+                    weight,
+                    groups=n_blur * 3,
+                )
+                .reshape(n_blur, 3, height, width)
+                .clamp_(0.0, 1.0)
+            )
             x[idx] = blurred
     if spec.noise_std > 0.0:
         x = (x + torch.randn_like(x) * spec.noise_std).clamp_(0.0, 1.0)

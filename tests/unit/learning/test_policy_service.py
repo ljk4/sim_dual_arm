@@ -2,15 +2,17 @@ import json
 from dataclasses import replace
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 ROOT = Path(__file__).resolve().parents[3]
 PROFILES = ROOT / "shared/scenarios/marvin/mujoco/stack/profiles"
 pytest.importorskip("grpc")
 pb2 = pytest.importorskip("dual_arm_policy.policy_pb2")
-from dual_arm_learning.serving.service import PolicyService  # noqa: E402
-from dual_arm_learning.serving.types import PolicyError  # noqa: E402
 from fake_provider import FakeProvider, load_fake_config  # noqa: E402
+from policy_serving.images import encode_rgb  # noqa: E402
+from policy_serving.service import PolicyService  # noqa: E402
+from policy_serving.types import PolicyError  # noqa: E402
 from scenario_fixtures import MARVIN_SHARED_PROFILES  # noqa: E402
 
 CONFIG = ROOT / "tests/fakes/policy/fake_policy.yaml"
@@ -91,6 +93,174 @@ def build(fault=None, settings=None):
     return config, provider, PolicyService(config, provider)
 
 
+def _compressed_observation(config, encoding):
+    observed = observation(config)
+    images = {}
+    for index, camera in enumerate(observed.cameras):
+        pixels = np.empty((camera.height, camera.width, 3), dtype=np.uint8)
+        pixels[:] = [200 - 20 * index, 70 + 3 * index, 20 + 5 * index]
+        images[camera.camera_name] = pixels
+        camera.payload = encode_rgb(
+            pixels.tobytes(), camera.width, camera.height, encoding, jpeg_quality=90
+        )
+        camera.encoding = pb2.ImageEncoding.Value(encoding)
+    return observed, images
+
+
+@pytest.mark.parametrize("encoding", ["PNG_RGB8", "JPEG_RGB8"])
+def test_compressed_protobuf_observation_reaches_pipeline_with_unchanged_identity(
+    monkeypatch, encoding
+):
+    config, provider, service = build()
+    captured = {}
+    predict = provider.predict_raw_chunk
+
+    def record_images(images, state, *, task_text=""):
+        captured["images"] = images
+        captured["state"] = state
+        return predict(images, state, task_text=task_text)
+
+    monkeypatch.setattr(provider, "predict_raw_chunk", record_images)
+    ctx = context(config)
+    opened = service.open_session(open_request(config, ctx))
+    observed, expected_images = _compressed_observation(config, encoding)
+    try:
+        reply = service.predict(
+            pb2.PredictRequest(
+                session_id=opened.session_id,
+                request_id="compressed-1",
+                context=ctx,
+                observation=observed,
+            )
+        )
+        assert reply.observation_id == observed.observation_id
+        assert reply.context == ctx
+        assert reply.action.targets[0].time_from_observation_ns == config.action_period_ns
+        np.testing.assert_allclose(captured["state"], observed.joints.positions, atol=1e-7)
+        typed = provider._current_observation
+        assert typed.reference_robot_time_ns == observed.reference_robot_time_ns
+        assert tuple(captured["images"]) == config.camera_names
+        for camera in typed.cameras:
+            assert camera.captured_at_robot_time_ns == observed.reference_robot_time_ns
+            assert camera.frame_seq == 1
+            source = next(
+                item for item in observed.cameras if item.camera_name == camera.camera_name
+            )
+            assert camera.calibration_digest == source.calibration_digest
+            assert camera.frame_id == source.frame_id
+        for name, pixels in expected_images.items():
+            actual = captured["images"][name]
+            assert actual.dtype == np.float32
+            assert actual.shape == (3, config.camera_height, config.camera_width)
+            expected = pixels.transpose(2, 0, 1).astype(np.float32) / np.float32(255)
+            if encoding == "PNG_RGB8":
+                np.testing.assert_array_equal(actual, expected)
+            else:
+                np.testing.assert_allclose(actual, expected, rtol=0, atol=4 / 255)
+    finally:
+        service.close_session(pb2.CloseSessionRequest(session_id=opened.session_id))
+
+
+@pytest.mark.parametrize("encoding", ["PNG_RGB8", "JPEG_RGB8"])
+@pytest.mark.parametrize(
+    ("fault", "reason"),
+    [
+        ("time", "capture time"),
+        ("calibration", "calibration digest"),
+        ("damaged", "cannot decode"),
+        ("encoding", "unsupported image encoding"),
+    ],
+)
+def test_compressed_observations_keep_time_calibration_and_decode_guards(encoding, fault, reason):
+    config, provider, service = build()
+    ctx = context(config)
+    opened = service.open_session(open_request(config, ctx))
+    observed, _images = _compressed_observation(config, encoding)
+    camera = observed.cameras[0]
+    if fault == "time":
+        camera.captured_at_robot_time_ns += 1
+    elif fault == "calibration":
+        camera.calibration_digest = "incorrect-calibration"
+    elif fault == "damaged":
+        camera.payload = b"damaged image"
+    else:
+        camera.encoding = pb2.IMAGE_ENCODING_UNSPECIFIED
+    try:
+        with pytest.raises(PolicyError, match=reason):
+            service.predict(
+                pb2.PredictRequest(
+                    session_id=opened.session_id,
+                    request_id="compressed-invalid",
+                    context=ctx,
+                    observation=observed,
+                )
+            )
+        assert provider.predictions == 0
+    finally:
+        service.close_session(pb2.CloseSessionRequest(session_id=opened.session_id))
+
+
+def test_custom_policy_receives_task_text_and_returns_absolute_si_actions():
+    config, _settings = load_fake_config(CONFIG)
+    config = config.model_copy(
+        update={
+            "port": 0,
+            "policy_family": "custom",
+            "task_text": "将左侧方块移到右侧。 Keep both grippers open.",
+            "action_period_ns": 33_333_333,
+        }
+    )
+    expected = np.asarray([joint["initial"] for joint in json.loads(documents()[0])["joints"]])
+    expected[[0, 7, 8, 15]] = [0.125, 0.037, -0.375, 0.052]
+
+    class CustomAdapter:
+        policy_family = "custom"
+        chunk_size = config.chunk_size
+        action_dim = len(config.action_joint_names)
+
+        def reset(self):
+            pass
+
+        def predict_raw_chunk(self, images, state, *, task_text: str = ""):
+            self.task_text = task_text
+            self.state = state.copy()
+            self.camera_names = tuple(images)
+            return np.tile(expected, (self.chunk_size, 1))
+
+    adapter = CustomAdapter()
+    service = PolicyService(config, adapter)
+    ctx = context(config)
+    opened = service.open_session(open_request(config, ctx))
+    observed = observation(config)
+    try:
+        reply = service.predict(
+            pb2.PredictRequest(
+                session_id=opened.session_id,
+                request_id="custom-text-1",
+                context=ctx,
+                observation=observed,
+            )
+        )
+        assert adapter.task_text == observed.task_text == config.task_text
+        assert adapter.camera_names == config.camera_names
+        np.testing.assert_allclose(adapter.state, observed.joints.positions, rtol=0, atol=1e-7)
+        assert len(reply.action.targets) == config.chunk_size
+        for target in reply.action.targets:
+            np.testing.assert_allclose(target.positions, expected, rtol=0, atol=1e-7)
+        assert reply.action.targets[0].time_from_observation_ns == 33_333_333
+    finally:
+        service.close_session(pb2.CloseSessionRequest(session_id=opened.session_id))
+
+
+def test_policy_family_mismatch_is_rejected_before_opening_a_session():
+    config, settings = load_fake_config(CONFIG)
+    config = config.model_copy(update={"policy_family": "custom"})
+    adapter = FakeProvider(config, settings)
+    with pytest.raises(PolicyError, match="PROVIDER_MISMATCH.*family"):
+        PolicyService(config, adapter)
+    assert adapter.predictions == 0
+
+
 def test_full_session_is_bounded_idempotent_and_resettable():
     config, provider, service = build()
     ctx = context(config)
@@ -159,28 +329,36 @@ def test_replay_samples_the_actual_30hz_capture_times(tmp_path):
     joints = json.loads(documents()[0])["joints"]
     positions = [joint["initial"] for joint in joints]
     labels = tmp_path / "labels.json"
-    labels.write_text(json.dumps({"labels": [
-        {
-            "observation_backend_time_ns": 600_000_000,
-            "label_backend_time_ns": 634_000_000,
-            "applied_positions": positions,
-        },
-        {
-            "observation_backend_time_ns": 634_000_000,
-            "label_backend_time_ns": 668_000_000,
-            "applied_positions": [positions[0] + 0.0034, *positions[1:]],
-        },
-    ]}))
+    labels.write_text(
+        json.dumps(
+            {
+                "labels": [
+                    {
+                        "observation_backend_time_ns": 600_000_000,
+                        "label_backend_time_ns": 634_000_000,
+                        "applied_positions": positions,
+                    },
+                    {
+                        "observation_backend_time_ns": 634_000_000,
+                        "label_backend_time_ns": 668_000_000,
+                        "applied_positions": [positions[0] + 0.0034, *positions[1:]],
+                    },
+                ]
+            }
+        )
+    )
     provider = FakeProvider(config, replace(settings, replay_labels=str(labels), latency_s=0))
     service = PolicyService(config, provider)
     ctx = context(config)
     opened = service.open_session(open_request(config, ctx))
-    predicted = service.predict(pb2.PredictRequest(
-        session_id=opened.session_id,
-        request_id="replay-1",
-        context=ctx,
-        observation=observation(config),
-    ))
+    predicted = service.predict(
+        pb2.PredictRequest(
+            session_id=opened.session_id,
+            request_id="replay-1",
+            context=ctx,
+            observation=observation(config),
+        )
+    )
     first, second = predicted.action.targets[:2]
     assert first.positions[0] == pytest.approx(positions[0])
     assert second.time_from_observation_ns == 66_666_666

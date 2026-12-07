@@ -1,4 +1,4 @@
-"""Public command line for dataset conversion and ACT training."""
+"""Public command line for dataset conversion and offline ACT / Pi05 training."""
 
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ from .scenario import (
     check_profile_consistency,
     select_scenario,
 )
-from .training import TrainingError, train
+from .training.support import TrainingError
 
 
 def _default_root() -> Path:
@@ -57,6 +57,7 @@ def _add_selection_arguments(parser: argparse.ArgumentParser) -> None:
         "--backend", help="backend id under <shared-root>/scenarios/<robot>/<backend>/<task>/"
     )
     parser.add_argument("--task", help="task id for --robot/--backend")
+    parser.add_argument("--policy-family", choices=("act", "pi05"), default="act")
     parser.add_argument(
         "--shared-root", type=Path, default=None, help="shared tree containing scenarios/"
     )
@@ -85,7 +86,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="test fixture only; recorded as synthetic and never claims formal data",
     )
 
-    train_parser = sub.add_parser("train", help="run ACT smoke/overfit/full training")
+    train_parser = sub.add_parser("train", help="run ACT or Pi05 smoke/overfit/full training")
     _add_selection_arguments(train_parser)
     train_parser.add_argument("--mode", choices=("smoke", "overfit", "full"), default=None)
     train_parser.add_argument("--max-steps", type=int, default=None)
@@ -95,7 +96,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--visual-augment",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="override training.visual_augmentation.enabled for full training",
+        help="override configured visual augmentation",
     )
 
     for command_parser in (convert_parser, train_parser):
@@ -159,6 +160,7 @@ def _learning_selection(args: argparse.Namespace, root: Path, *, recipe_field: s
             recipe_field=recipe_field,
             stage="learning",
             project_root=root,
+            policy_family=args.policy_family,
             shared_root=args.shared_root,
         )
         return selection.recipe_path, selection
@@ -322,6 +324,10 @@ def _command_convert(args: argparse.Namespace, root: Path) -> int:
 
 
 def _command_train(args: argparse.Namespace, root: Path) -> int:
+    if args.policy_family == "pi05":
+        return _command_train_pi05(args, root)
+    from .training.engine import train
+
     config_path, selection = _learning_selection(args, root, recipe_field="training")
     config = _training_config(args, config_path, selection)
     _check_selection(
@@ -341,7 +347,8 @@ def _command_train(args: argparse.Namespace, root: Path) -> int:
         f"数据 worker：{config.num_workers}",
         (
             f"视觉增强：{'开启' if config.visual_augmentation.enabled else '关闭'}"
-            f"（仅 full 生效；camera_dropout_prob={config.visual_augmentation.camera_dropout_prob:g}）"
+            "（仅 full 生效；"
+            f"camera_dropout_prob={config.visual_augmentation.camera_dropout_prob:g}）"
         ),
         f"数据集：{config.data_root}",
         f"模型目录：{config.checkpoint.root}",
@@ -384,6 +391,60 @@ def _command_train(args: argparse.Namespace, root: Path) -> int:
             "model_dir": report["model_dir"],
         }
     )
+    return 0
+
+
+def _command_train_pi05(args: argparse.Namespace, root: Path) -> int:
+    from .pi05_training import load_pi05_training_config, train_pi05
+
+    config_path, selection = _learning_selection(args, root, recipe_field="training")
+    config = load_pi05_training_config(config_path, root)
+    updates: dict[str, object] = {}
+    if args.mode is not None:
+        updates["mode"] = args.mode
+    if args.data_root is not None:
+        if len(config.sources) != 1:
+            raise ValueError("--data-root requires a single source; configure mixed roots in YAML")
+        name, source = next(iter(config.sources.items()))
+        updates["sources"] = {
+            name: source.model_copy(update={"root": _resolve(args.data_root, root)})
+        }
+    if args.visual_augment is not None:
+        augmentation = config.training.visual_augmentation.model_copy(
+            update={"enabled": args.visual_augment}
+        )
+        updates["training"] = config.training.model_copy(
+            update={"visual_augmentation": augmentation}
+        )
+    config = config.model_copy(update=updates)
+    primary = next(iter(config.sources.values()))
+    dataset = load_dataset_config(primary.dataset, root)
+    _check_selection(
+        selection, profile_path=dataset.profile_path, dataset_config_path=primary.dataset
+    )
+    settings = [
+        f"模式：{config.mode}；设备：{config.device}；batch：{config.training.batch_size}",
+        f"基础权重：{config.base_dir}；tokenizer：{config.tokenizer_dir}",
+        *[
+            f"数据源 {name}（{source.domain}）：{source.root}；权重 {source.weight:g}"
+            for name, source in config.sources.items()
+        ],
+        f"模型目录：{config.output_root}；训练日志：{config.logging_root}",
+    ]
+    default_log = _timestamped_log(config.logging_root / "_console", "pi05_train")
+    _print_effective_config("Pi05 训练配置与详细参数", config_path, selection, config)
+    if args.progress:
+        _write_effective_config_log(_resolve(args.log_file or default_log, root), config)
+    else:
+        _print(config.model_dump(mode="json"))
+    with _operator_console(args, "Pi05 微调与加权混采", settings, default_log) as console:
+        report = train_pi05(
+            config,
+            allow_synthetic=args.allow_synthetic,
+            max_steps=args.max_steps,
+            progress=None if console is None else console.progress,
+        )
+    _print(report)
     return 0
 
 

@@ -1,4 +1,4 @@
-"""ROS-free entry for the named ACT Policy service."""
+"""ROS-free entry for the selected ACT or Pi05 Policy service."""
 
 from __future__ import annotations
 
@@ -9,26 +9,26 @@ import sys
 import time
 from pathlib import Path
 
-from robot_contracts.io import sha256_file as _sha256
+from policy_serving.config import PolicyConfigError, PolicyServiceConfig
+from policy_serving.server import serve_forever
+from policy_serving.types import PolicyError
 from robot_contracts.project_paths import project_path
 
-from ..adapters.lerobot_act import load_act_adapter
-from ..scenario import (
+from .adapters.lerobot_act import load_act_adapter
+from .policy_config import load_policy_config
+from .scenario import (
     LearningScenario,
     ScenarioSelectionError,
     artifact_paths,
     latest_model,
     select_scenario,
 )
-from ..training.bundle import ModelError, deployment_summary
-from .config import PolicyConfigError, PolicyServiceConfig, load_policy_config
-from .server import serve_forever
-from .types import PolicyError
+from .training.bundle import ModelError, deployment_summary
 
 
 def _project_root() -> Path:
     root = os.environ.get("PROJECT_ROOT")
-    return Path(root) if root else Path(__file__).resolve().parents[5]
+    return Path(root) if root else Path(__file__).resolve().parents[4]
 
 
 def _write_startup_failure(
@@ -78,7 +78,7 @@ def _scalar_fields(value: dict[str, object]) -> dict[str, object]:
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", type=Path, default=None, help="direct ACT policy recipe path")
+    parser.add_argument("--config", type=Path, default=None, help="direct policy recipe path")
     parser.add_argument(
         "--robot", help="robot id under <shared-root>/scenarios/<robot>/<backend>/<task>/"
     )
@@ -86,12 +86,16 @@ def _parser() -> argparse.ArgumentParser:
         "--backend", help="backend id under <shared-root>/scenarios/<robot>/<backend>/<task>/"
     )
     parser.add_argument("--task", help="task id for --robot/--backend")
+    parser.add_argument("--policy-family", choices=("act", "pi05"), default="act")
+    parser.add_argument("--tokenizer-dir", type=Path, help="local Pi05 tokenizer directory")
+    parser.add_argument("--num-inference-steps", type=int, default=None)
+    parser.add_argument("--compile-model", action="store_true")
     parser.add_argument("--shared-root", type=Path, help="shared tree containing scenarios/")
     parser.add_argument(
         "--model",
         dest="model_path",
         type=Path,
-        help="model directory or model.safetensors; defaults to the newest act_* model",
+        help="model directory or model.safetensors; defaults to the newest selected-family model",
     )
     parser.add_argument("--robot-profile", type=Path)
     parser.add_argument("--observation-schema", type=Path)
@@ -133,7 +137,7 @@ def _snapshot(
         "provider": adapter.summary(),
         "task_id": config.task_id,
         "task_text": config.task_text,
-        "config": {"path": str(config_path.resolve()), "sha256": _sha256(config_path)},
+        "config": {"path": str(config_path.resolve())},
         "source": {
             "model": str(config.model_path),
             "profile": str(config.robot_profile_path),
@@ -283,11 +287,13 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if target is not None:
             robot, backend, task = target
-            model_path = args.model_path or latest_model(robot, backend, task, project_root)
+            model_path = args.model_path or latest_model(
+                robot, backend, task, project_root, policy_family=args.policy_family
+            )
             if model_path is None:
                 raise ModelError(
                     f"{artifact_paths(robot, backend, task, project_root)['models']}: "
-                    "no act_* model found"
+                    f"no {args.policy_family}_* model found"
                 )
             model_path = project_path(model_path, project_root)
             model_root = model_path.parent if model_path.is_file() else model_path
@@ -298,6 +304,7 @@ def main(argv: list[str] | None = None) -> int:
                 recipe_field="policy_service",
                 stage="inference",
                 project_root=project_root,
+                policy_family=args.policy_family,
                 shared_root=args.shared_root,
                 model=model_root,
             )
@@ -355,7 +362,27 @@ def main(argv: list[str] | None = None) -> int:
             flush=True,
         )
         print(f"详细参数: {args.output_dir / args.snapshot_name}", flush=True)
-        adapter = load_act_adapter(config)
+        if selection is not None and config.policy_family != args.policy_family:
+            raise PolicyConfigError(
+                str(config_path), "policy_family", "model differs from selected slot"
+            )
+        if config.policy_family == "pi05":
+            from .adapters.lerobot_pi05 import load_pi05_adapter
+
+            if args.tokenizer_dir is None:
+                raise PolicyConfigError(
+                    str(config_path), "tokenizer_dir", "Pi05 requires a local directory"
+                )
+            model_overrides = {"compile_model": args.compile_model}
+            if args.num_inference_steps is not None:
+                if args.num_inference_steps < 1:
+                    raise PolicyConfigError(
+                        str(config_path), "num_inference_steps", "must be positive"
+                    )
+                model_overrides["num_inference_steps"] = args.num_inference_steps
+            adapter = load_pi05_adapter(config, tokenizer_dir=args.tokenizer_dir, **model_overrides)
+        else:
+            adapter = load_act_adapter(config)
         summary = deployment_summary(config)
         startup = _scalar_fields(
             {

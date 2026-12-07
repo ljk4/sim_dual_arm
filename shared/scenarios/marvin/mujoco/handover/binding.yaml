@@ -23,8 +23,12 @@ teleop:
   active_arm: left
 
 learning:
-  implementation: lerobot
-  adapter: act
+  act:
+    implementation: lerobot
+    adapter: act
+    dataset: configs/learning/act_dataset.yaml
+    training: configs/learning/act_training.yaml
+    policy_service: configs/learning/policy.yaml
 
 profiles:
   robot: profiles/robot/profile.json
@@ -39,9 +43,6 @@ recipes:
   runtime_policy: configs/runtime/policy_eval.yaml
   runtime_teleop: ../../../../robots/marvin/configs/runtime_teleop.yaml
   campaign: configs/runtime/handover_campaign.yaml
-  dataset: configs/learning/act_dataset.yaml
-  training: configs/learning/act_training.yaml
-  policy_service: configs/learning/policy.yaml
   evaluation: configs/runtime/evaluation.yaml
 
 interfaces:

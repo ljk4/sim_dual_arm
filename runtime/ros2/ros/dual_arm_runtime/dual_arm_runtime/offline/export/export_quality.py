@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from bisect import bisect_left
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
@@ -43,10 +44,11 @@ def phase_observations(
     observation_times: dict[int, int],
     phases: list[str] | tuple[str, ...] | None = None,
 ) -> dict[str, int]:
-    """Map each scenario phase to the observation that first announced it."""
+    """Map a Teacher execution-phase start to its first observed capture."""
     allowed = None if phases is None else {str(value) for value in phases}
     result: dict[str, int] = {}
-    by_time = {value: key for key, value in observation_times.items()}
+    captures = sorted((stamp, key) for key, stamp in observation_times.items())
+    times = [stamp for stamp, _ in captures]
     for event in runtime_events:
         if event.get("event") != "follower.chunk_accepted":
             continue
@@ -54,8 +56,13 @@ def phase_observations(
         if not isinstance(fields, dict):
             continue
         phase = str(fields.get("phase") or "")
-        sim_time = event.get("sim_time_ns")
-        observation_id = by_time.get(sim_time)
+        if not phase or (allowed is not None and phase not in allowed):
+            continue
+        started = fields.get("phase_start_backend_time_ns")
+        if type(started) is not int or started < 0:
+            raise ValueError(f"Teacher phase {phase!r} has no recorded execution start")
+        index = bisect_left(times, started)
+        observation_id = captures[index][1] if index < len(captures) else None
         if (
             phase
             and (allowed is None or phase in allowed)
@@ -337,9 +344,7 @@ def quality_summary(
         "required_phases": required_phases,
         "phases": phase_report,
         "rules": rule_report,
-        "samples": {
-            f"{camera}.{obj}": len(values) for (camera, obj), values in timelines.items()
-        },
+        "samples": {f"{camera}.{obj}": len(values) for (camera, obj), values in timelines.items()},
     }
 
 

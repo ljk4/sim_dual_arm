@@ -1,4 +1,4 @@
-"""Absolute-time temporal ensemble for ACT prediction chunks."""
+"""Absolute-time temporal ensemble for admitted policy prediction chunks."""
 
 from __future__ import annotations
 
@@ -7,11 +7,6 @@ from dataclasses import dataclass
 
 import numpy as np
 from robot_contracts.capture_clock import NANOSECONDS_PER_SECOND, sample_duration_ns
-
-CHUNK_SIZE = 60
-PERIOD_NS = 50_000_000
-MAX_HISTORY_AGE_NS = 3_000_000_000
-MAX_HISTORY = 60
 
 
 def validate_coefficient(value: object) -> float:
@@ -42,15 +37,15 @@ class EnsembleResult:
 
 
 class TemporalEnsemble:
-    """Bounded per-session history of admitted ACT chunks indexed by backend time."""
+    """Bounded per-session history of admitted chunks indexed by backend time."""
 
     def __init__(
         self,
         coefficient: float,
         *,
-        chunk_size: int = CHUNK_SIZE,
+        chunk_size: int,
         action_dim: int | None = None,
-        period_ns: int = PERIOD_NS,
+        period_ns: int,
     ) -> None:
         self._coefficient = validate_coefficient(coefficient)
         self._chunk_size = int(chunk_size)
@@ -59,7 +54,8 @@ class TemporalEnsemble:
         self._whole_hz = round(NANOSECONDS_PER_SECOND / self._period_ns)
         self._fractional_period = (
             self._whole_hz > 0
-            and sample_duration_ns(self._period_ns, self._whole_hz) != self._whole_hz * self._period_ns
+            and sample_duration_ns(self._period_ns, self._whole_hz)
+            != self._whole_hz * self._period_ns
         )
         self._max_history_age_ns = self._chunk_size * self._period_ns
         self._max_history = self._chunk_size
@@ -140,7 +136,7 @@ class TemporalEnsemble:
         cutoff = time_ns - self._max_history_age_ns
         self._entries = [entry for entry in self._entries if entry.observation_time_ns > cutoff]
         if len(self._entries) > self._max_history:
-            self._entries = self._entries[-self._max_history:]
+            self._entries = self._entries[-self._max_history :]
         return result
 
     def _check_advance(self, time_ns: int) -> None:
@@ -175,9 +171,7 @@ def _observation_id(value: object) -> int:
     return value
 
 
-def _block(
-    actions: object, *, chunk_size: int = CHUNK_SIZE, action_dim: int | None = None
-) -> np.ndarray:
+def _block(actions: object, *, chunk_size: int, action_dim: int | None = None) -> np.ndarray:
     expected_shape = (
         f"[{chunk_size}, {action_dim}]" if action_dim is not None else f"[{chunk_size}, D]"
     )
@@ -204,10 +198,6 @@ def _block(
 
 
 __all__ = [
-    "CHUNK_SIZE",
-    "MAX_HISTORY",
-    "MAX_HISTORY_AGE_NS",
-    "PERIOD_NS",
     "EnsembleResult",
     "TemporalEnsemble",
     "validate_coefficient",

@@ -3,7 +3,7 @@ robot_id: marvin
 task_id: stack
 description: >-
   Fixed-base dual-Marvin single-arm cube stacking: MuJoCo simulation, ROS 2
-  program teacher and LeRobot ACT learning recipes.
+  program teacher and LeRobot ACT / Pi05 learning recipes.
 
 backend:
   kind: simulation
@@ -17,8 +17,18 @@ teleop:
   active_arm: right
 
 learning:
-  implementation: lerobot
-  adapter: act
+  act:
+    implementation: lerobot
+    adapter: act
+    dataset: configs/learning/act_dataset.yaml
+    training: configs/learning/act_training.yaml
+    policy_service: configs/learning/policy.yaml
+  pi05:
+    implementation: lerobot
+    adapter: pi05
+    dataset: configs/learning/act_dataset.yaml
+    training: configs/learning/pi05_training.yaml
+    policy_service: configs/learning/policy.yaml
 
 profiles:
   robot: profiles/robot/profile.json
@@ -33,9 +43,6 @@ recipes:
   runtime_policy: configs/runtime/policy_rollout.yaml
   runtime_teleop: ../../../../robots/marvin/configs/runtime_teleop.yaml
   campaign: configs/runtime/stack_campaign.yaml
-  dataset: configs/learning/act_dataset.yaml
-  training: configs/learning/act_training.yaml
-  policy_service: configs/learning/policy.yaml
   evaluation: configs/runtime/evaluation.yaml
 
 interfaces:

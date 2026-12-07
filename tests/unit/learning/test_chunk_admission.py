@@ -2,13 +2,25 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from dual_arm_learning.serving.chunk_admission import admit_action_chunk, save_prediction
+from policy_serving.chunk_admission import admit_action_chunk, save_prediction
 
 NAMES = (
-    "left_joint1", "left_joint2", "left_joint3", "left_joint4",
-    "left_joint5", "left_joint6", "left_joint7", "left_gripper_width",
-    "right_joint1", "right_joint2", "right_joint3", "right_joint4",
-    "right_joint5", "right_joint6", "right_joint7", "right_gripper_width",
+    "left_joint1",
+    "left_joint2",
+    "left_joint3",
+    "left_joint4",
+    "left_joint5",
+    "left_joint6",
+    "left_joint7",
+    "left_gripper_width",
+    "right_joint1",
+    "right_joint2",
+    "right_joint3",
+    "right_joint4",
+    "right_joint5",
+    "right_joint6",
+    "right_joint7",
+    "right_gripper_width",
 )
 LOWER = [-3.0] * 7 + [0.0] + [-3.0] * 7 + [0.0]
 UPPER = [3.0] * 7 + [0.08] + [3.0] * 7 + [0.08]
@@ -159,9 +171,7 @@ def test_two_tier_soft_overrun_accepts_clipped_within_tier2_and_rejects_above_ti
 
     raw = np.zeros((60, 16), dtype=np.float32)
     raw[57, 15] = 0.0859  # 0.0059 m overrun > Tier-1 0.005, <= Tier-2 0.03
-    soft = admit_action_chunk(
-        raw, NAMES, LOWER, UPPER, GRIPPER_QUOTA, soft_corrections=soft_quotas
-    )
+    soft = admit_action_chunk(raw, NAMES, LOWER, UPPER, GRIPPER_QUOTA, soft_corrections=soft_quotas)
     assert soft.accepted and soft.soft_overrun
     assert soft.positions[57, 15] == 0.08
     assert soft.correction[57, 15] == pytest.approx(-0.0059, abs=1e-6)
@@ -197,9 +207,7 @@ def test_mixed_soft_and_hard_overrun_rejects_with_hard_reason():
     soft_quotas = {"right_gripper_width": 0.03}
     raw = np.zeros((60, 16), dtype=np.float32)
     raw[57, 15] = 0.09  # soft overrun on gripper
-    raw[59, 0] = 3.1    # hard out-of-bounds on unlisted left_joint1
-    res = admit_action_chunk(
-        raw, NAMES, LOWER, UPPER, GRIPPER_QUOTA, soft_corrections=soft_quotas
-    )
+    raw[59, 0] = 3.1  # hard out-of-bounds on unlisted left_joint1
+    res = admit_action_chunk(raw, NAMES, LOWER, UPPER, GRIPPER_QUOTA, soft_corrections=soft_quotas)
     assert not res.accepted and not res.soft_overrun
     assert res.reason == "left_joint1: prediction outside hard limits"

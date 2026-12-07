@@ -7,14 +7,14 @@ pytest.importorskip("torch")
 pytest.importorskip("lerobot")
 import yaml
 from act_fixtures import ACTION, OBSERVATION, PROFILE, make_act_model  # noqa: E402
-from dual_arm_learning.serving.config import (  # noqa: E402
-    PolicyConfigError,
-    PolicyServiceConfig,
-    load_policy_config,
-    parse_policy_config,
-)
+from dual_arm_learning.policy_config import load_policy_config  # noqa: E402
 from dual_arm_learning.training.bundle import deployment_summary  # noqa: E402
 from fake_provider import load_fake_config
+from policy_serving.config import (  # noqa: E402
+    PolicyConfigError,
+    PolicyServiceConfig,
+    parse_policy_config,
+)
 
 ROOT = Path(__file__).resolve().parents[3]
 CONFIG = ROOT / "shared/scenarios/marvin/mujoco/stack/configs/learning/policy.yaml"

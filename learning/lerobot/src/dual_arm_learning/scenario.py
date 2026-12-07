@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -18,11 +19,13 @@ from robot_contracts.binding import (
 from robot_contracts.models import ContractError
 from robot_contracts.project_paths import (
     project_path,
+)
+from robot_contracts.project_paths import (
     resolve_shared_root as _resolve_shared_root,
 )
 
 SUPPORTED_IMPLEMENTATION = "lerobot"
-SUPPORTED_ADAPTER = "act"
+SUPPORTED_ADAPTERS = {"act", "pi05"}
 
 
 class ScenarioSelectionError(ValueError):
@@ -36,6 +39,7 @@ class LearningScenario:
     resolved: ResolvedBinding
     recipe_field: str
     stage: BindingStage
+    policy_family: str
 
     @property
     def robot(self) -> str:
@@ -55,10 +59,10 @@ class LearningScenario:
 
     def recipe_reference(self, field: str) -> ResolvedReference:
         try:
-            return self.resolved.references[f"recipes.{field}"]
+            return self.resolved.references[f"learning.{self.policy_family}.{field}"]
         except KeyError as error:
             raise ScenarioSelectionError(
-                f"scenario {self.scenario_id!r} declares no recipes.{field}"
+                f"scenario {self.scenario_id!r} declares no learning.{self.policy_family}.{field}"
             ) from error
 
     @property
@@ -87,6 +91,7 @@ class LearningScenario:
             "task": self.task,
             "scenario_id": self.scenario_id,
             "stage": self.stage.value,
+            "policy_family": self.policy_family,
             "binding": {
                 "path": str(self.resolved.path),
                 "sha256": self.resolved.sha256,
@@ -103,9 +108,7 @@ def resolve_shared_root(explicit: Path | None, project_root: Path) -> Path:
     return _resolve_shared_root(explicit, project_root=project_root)
 
 
-def artifact_paths(
-    robot: str, backend: str, task: str, project_root: Path
-) -> dict[str, Path]:
+def artifact_paths(robot: str, backend: str, task: str, project_root: Path) -> dict[str, Path]:
     """Canonical runtime artifact roots for one robot/backend/task triple."""
     base = project_path(Path("output") / robot / backend / task, project_root)
     return {
@@ -119,14 +122,18 @@ def artifact_paths(
 
 
 def latest_model(
-    robot: str, backend: str, task: str, project_root: Path
+    robot: str, backend: str, task: str, project_root: Path, *, policy_family: str
 ) -> Path | None:
-    """Return the newest ``act_<timestamp>`` model directory, if any."""
+    """Return the newest timestamped model of the selected policy family."""
     models = artifact_paths(robot, backend, task, project_root)["models"]
     if not models.is_dir():
         return None
     candidates = sorted(
-        (path for path in models.iterdir() if path.is_dir() and path.name.startswith("act_")),
+        (
+            path
+            for path in models.iterdir()
+            if path.is_dir() and re.fullmatch(re.escape(policy_family) + r"_\d{8}_\d{6}", path.name)
+        ),
         key=lambda path: path.name,
         reverse=True,
     )
@@ -141,6 +148,7 @@ def select_scenario(
     recipe_field: str,
     stage: BindingStage | str,
     project_root: Path,
+    policy_family: str,
     shared_root: Path | None = None,
     model: Path | None = None,
 ) -> LearningScenario:
@@ -170,27 +178,37 @@ def select_scenario(
             f"expected {robot}/{backend}/{task!r}"
         )
 
-    implementation = resolved.binding.learning.implementation
+    slot = resolved.binding.learning.get(policy_family)
+    if slot is None:
+        raise ScenarioSelectionError(
+            f"scenario {resolved.binding.scenario_id!r} declares no learning.{policy_family}"
+        )
+    implementation = slot.implementation
     if implementation != SUPPORTED_IMPLEMENTATION:
         raise ScenarioSelectionError(
-            f"unsupported learning.implementation {implementation!r} in scenario "
+            f"unsupported learning.{policy_family}.implementation {implementation!r} in scenario "
             f"{resolved.binding.scenario_id!r}; this learning component only "
             f"implements {SUPPORTED_IMPLEMENTATION!r}"
         )
-    declared = getattr(resolved.binding.recipes, recipe_field)
+    declared = getattr(slot, recipe_field)
     if declared is None:
         raise ScenarioSelectionError(
-            f"scenario {resolved.binding.scenario_id!r} declares no recipes.{recipe_field}"
+            f"scenario {resolved.binding.scenario_id!r} declares no "
+            f"learning.{policy_family}.{recipe_field}"
         )
-    adapter = resolved.binding.learning.adapter
-    if adapter != SUPPORTED_ADAPTER:
+    adapter = slot.adapter
+    if adapter != policy_family or adapter not in SUPPORTED_ADAPTERS:
         raise ScenarioSelectionError(
-            f"unsupported learning.adapter {adapter!r} in scenario "
+            f"unsupported learning.{policy_family}.adapter {adapter!r} in scenario "
             f"{resolved.binding.scenario_id!r}; this learning component only "
-            f"implements {SUPPORTED_ADAPTER!r}"
+            f"implements {sorted(SUPPORTED_ADAPTERS)!r}"
         )
     try:
-        resolved.validate_stage(stage_value)
+        resolved.validate_stage(stage_value, policy_family=policy_family)
+        if stage_value is BindingStage.learning and slot.dataset is None:
+            raise BindingError(
+                "BINDING_STAGE", f"missing required field: learning.{policy_family}.dataset"
+            )
     except BindingError as error:
         hint = (
             " (pass --model with a trained model directory)"
@@ -198,7 +216,9 @@ def select_scenario(
             else ""
         )
         raise ScenarioSelectionError(f"{error}{hint}") from error
-    return LearningScenario(resolved=resolved, recipe_field=recipe_field, stage=stage_value)
+    return LearningScenario(
+        resolved=resolved, recipe_field=recipe_field, stage=stage_value, policy_family=policy_family
+    )
 
 
 def _same_file(left: Path, right: Path) -> bool:

@@ -11,9 +11,9 @@ from pathlib import Path
 
 import numpy as np
 import yaml
-from dual_arm_learning.adapters.base import PolicyModelAdapter
-from dual_arm_learning.serving.config import PolicyServiceConfig, parse_policy_config
-from dual_arm_learning.serving.types import (
+from policy_serving.adapter import PolicyModelAdapter
+from policy_serving.config import PolicyServiceConfig, parse_policy_config
+from policy_serving.types import (
     ProviderObservation,
     ProviderPrediction,
     ProviderTarget,
@@ -165,9 +165,9 @@ class FakeProvider(PolicyModelAdapter):
         self._replay_starts.pop(session_id, None)
 
     def predict_raw_chunk(
-        self, rgb_images: dict[str, np.ndarray], joint_positions: np.ndarray
+        self, rgb_images: dict[str, np.ndarray], joint_positions: np.ndarray, *, task_text: str = ""
     ) -> np.ndarray:
-        del rgb_images
+        del rgb_images, task_text
         if self.settings.fault == "disconnect":
             raise ConnectionError("fake policy connection dropped")
         if self.settings.fault == "late":
@@ -186,16 +186,12 @@ class FakeProvider(PolicyModelAdapter):
         if self.replay_labels is not None and self._current_observation is not None:
             times, positions = self.replay_labels
             obs_time = self._current_observation.reference_robot_time_ns
-            first_observation = self._replay_starts.setdefault(
-                self._current_session_id, obs_time
-            )
+            first_observation = self._replay_starts.setdefault(self._current_session_id, obs_time)
             elapsed = obs_time - first_observation
             target_times = [
                 elapsed + sample_duration_ns(period, step) for step in range(1, chunk + 1)
             ]
-            return np.column_stack([
-                np.interp(target_times, times, axis) for axis in positions.T
-            ])
+            return np.column_stack([np.interp(target_times, times, axis) for axis in positions.T])
 
         result = np.empty((chunk, self.action_dim), dtype=np.float64)
         for index in range(chunk):

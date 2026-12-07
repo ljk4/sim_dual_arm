@@ -6,11 +6,11 @@ import argparse
 from pathlib import Path
 from types import SimpleNamespace
 
+import dual_arm_learning.training.engine as engine
 import pytest
 from dual_arm_learning import cli
 from dual_arm_learning.config import VisualAugmentationSpec, load_training_config
 from dual_arm_learning.scenario import select_scenario
-from dual_arm_learning.training import engine
 from dual_arm_learning.training.support import augment_visual_batch
 
 torch = pytest.importorskip("torch")
@@ -18,7 +18,9 @@ torch = pytest.importorskip("torch")
 ROOT = Path(__file__).resolve().parents[3]
 
 
-def _synthetic_batch(batch_size: int = 4, height: int = 32, width: int = 32) -> dict[str, torch.Tensor]:
+def _synthetic_batch(
+    batch_size: int = 4, height: int = 32, width: int = 32
+) -> dict[str, torch.Tensor]:
     y0, x0 = 11, 21
     batch: dict[str, torch.Tensor] = {
         "observation.state": torch.linspace(-1.0, 1.0, batch_size * 16).reshape(batch_size, 16),
@@ -89,7 +91,11 @@ def test_camera_dropout_zeros_at_most_one_camera_per_sample():
     )
 
     out = augment_visual_batch(batch, spec)
-    cams = ("observation.images.cam_high", "observation.images.cam_left_wrist", "observation.images.cam_right_wrist")
+    cams = (
+        "observation.images.cam_high",
+        "observation.images.cam_left_wrist",
+        "observation.images.cam_right_wrist",
+    )
     for b in range(16):
         zero_count = sum(bool((out[k][b] == 0.0).all().item()) for k in cams)
         assert zero_count == 1
@@ -101,7 +107,7 @@ class _ToyLossPolicy(torch.nn.Module):
         self.w = torch.nn.Parameter(torch.tensor([1.0]))
 
     def forward(self, _batch):
-        return (self.w ** 2).sum(), {"l1_loss": 0.1, "kld_loss": 0.0}
+        return (self.w**2).sum(), {"l1_loss": 0.1, "kld_loss": 0.0}
 
 
 class _NoopScaler:
@@ -167,6 +173,7 @@ def test_train_step_and_cli_visual_augmentation_wiring(monkeypatch, mode, enable
         task="handover",
         recipe_field="training",
         stage="learning",
+        policy_family="act",
         project_root=ROOT,
     )
     cfg_default = load_training_config(selection.recipe_path, ROOT)

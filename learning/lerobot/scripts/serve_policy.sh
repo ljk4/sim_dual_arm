@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Serve the named ACT Policy API (ROS-free) inside the learning container.
+# Serve the selected offline policy through the ROS-free Policy API.
 set -euo pipefail
 
 APP_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -14,4 +14,4 @@ if [[ " $* " != *" -h "* && " $* " != *" --help "* ]]; then
     --sdk-root "$POLICY_SDK" >/dev/null
 fi
 
-exec python3 -m dual_arm_learning.serving.cli "$@"
+exec python3 -m dual_arm_learning.policy_cli "$@"

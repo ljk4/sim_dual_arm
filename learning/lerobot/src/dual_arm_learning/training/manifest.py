@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from ..config import TrainingConfig
+from ..config import DatasetConfig, TrainingConfig
 from ..dataset.common import canonical_hash, file_sha256
 from ..dataset.sample_filter import SampleFilterMask, build_filter_mask
 from .support import DatasetAudit, TrainingError
@@ -67,18 +67,18 @@ def _manifest_splits(
     if type(expected_formal) is not int or expected_formal < 2:
         raise TrainingError("manifest.expected.formal_episodes must be an integer >= 2")
     if expected.get("validation_percent") != config.dataset.validation_percent:
-        raise TrainingError("manifest.expected.validation_percent does not match the dataset recipe")
+        raise TrainingError(
+            "manifest.expected.validation_percent does not match the dataset recipe"
+        )
     expected_training, expected_validation = config.dataset.split_counts(expected_formal)
     recorded_split = (expected.get("training_episodes"), expected.get("validation_episodes"))
-    if (
-        any(type(count) is not int for count in recorded_split)
-        or recorded_split != (expected_training, expected_validation)
+    if any(type(count) is not int for count in recorded_split) or recorded_split != (
+        expected_training,
+        expected_validation,
     ):
         raise TrainingError("manifest.expected episode counts do not match the dataset recipe")
     if training.get("episode_count") != expected_training:
-        raise TrainingError(
-            f"training split does not contain exactly {expected_training} episodes"
-        )
+        raise TrainingError(f"training split does not contain exactly {expected_training} episodes")
     if validation.get("episode_count") != expected_validation:
         raise TrainingError(
             f"validation split does not contain exactly {expected_validation} episodes"
@@ -86,9 +86,7 @@ def _manifest_splits(
     train_indices = _episode_indices(training)
     validation_indices = _episode_indices(validation)
     if len(train_indices) != expected_training or len(validation_indices) != expected_validation:
-        raise TrainingError(
-            f"split cardinality is not {expected_training}/{expected_validation}"
-        )
+        raise TrainingError(f"split cardinality is not {expected_training}/{expected_validation}")
     train_index_set = set(train_indices)
     validation_index_set = set(validation_indices)
     if train_index_set & validation_index_set:
@@ -108,8 +106,8 @@ def _manifest_splits(
     return training, validation, train_indices, validation_indices
 
 
-def _verify_profile(config: TrainingConfig, manifest: dict[str, Any]) -> None:
-    profile_document = _load_json(config.dataset.profile_path)
+def _verify_profile(dataset: DatasetConfig, manifest: dict[str, Any]) -> None:
+    profile_document = _load_json(dataset.profile_path)
     profile = manifest.get("profile")
     if not isinstance(profile, dict) or profile.get("semantic_sha256") != canonical_hash(
         profile_document
@@ -118,9 +116,9 @@ def _verify_profile(config: TrainingConfig, manifest: dict[str, Any]) -> None:
     if profile.get("profile_id") != profile_document.get("profile_id"):
         raise TrainingError("manifest profile id does not match")
     lerobot = manifest.get("lerobot", {})
-    if lerobot.get("source_revision") != config.dataset.lerobot_source_revision:
+    if lerobot.get("source_revision") != dataset.lerobot_source_revision:
         raise TrainingError("manifest LeRobot revision does not match the pinned source")
-    declared_archive = config.dataset.lerobot_source_archive_sha256
+    declared_archive = dataset.lerobot_source_archive_sha256
     if declared_archive and lerobot.get("source_archive_sha256") != declared_archive:
         raise TrainingError("manifest LeRobot source archive does not match")
 
@@ -145,8 +143,8 @@ def _verify_split_metadata(
         raise TrainingError(f"{split_name} meta features are missing")
     for camera in config.dataset.camera_names:
         key = f"observation.images.{camera}"
-        if key not in features or features[key].get("dtype") != "video":
-            raise TrainingError(f"{split_name} is missing video feature {key}")
+        if key not in features or features[key].get("dtype") != "image":
+            raise TrainingError(f"{split_name} is missing image feature {key}")
     if features.get("action", {}).get("shape") != [config.dataset.state_dim]:
         raise TrainingError(f"{split_name} action shape is not {config.dataset.state_dim}")
     if features.get("observation.state", {}).get("shape") != [config.dataset.state_dim]:
@@ -233,7 +231,7 @@ def verify_dataset_manifest(
     """Verify the recorded dataset split and source facts."""
     manifest_path, manifest, synthetic = _load_manifest(config, allow_synthetic, require_full)
     training, validation, train_indices, validation_indices = _manifest_splits(config, manifest)
-    _verify_profile(config, manifest)
+    _verify_profile(config.dataset, manifest)
     _verify_processors(manifest)
     root = config.data_root
     for split_name, split in (("training", training), ("validation", validation)):
@@ -251,6 +249,53 @@ def verify_dataset_manifest(
     )
 
 
+def verify_source_identity(dataset: DatasetConfig, root: Path) -> dict[str, Any]:
+    """Admit a local PNG source before calibrating or training a Pi05 policy."""
+    manifest = _load_json(root / "manifest.json")
+    if manifest.get("status") != "complete":
+        raise TrainingError("source dataset manifest is not complete")
+    _verify_profile(dataset, manifest)
+    _verify_processors(manifest)
+    profile = _load_json(dataset.profile_path)
+    names = [joint["name"] for joint in profile["joints"]]
+    recorded = manifest["lerobot"]
+    if (recorded.get("fps"), recorded.get("action_lead_ns"), recorded.get("image_encoding")) != (
+        dataset.fps,
+        dataset.action_lead_ns,
+        "PNG_RGB8",
+    ):
+        raise TrainingError("source frequency, action lead or image encoding differs from recipe")
+    splits = manifest["splits"]
+    for label, directory in (("training", "train"), ("validation", "validation")):
+        split = splits[label]
+        if split["root"] != directory or split["episode_count"] < 1:
+            raise TrainingError("source must have independent train and validation splits")
+        _verify_split_episodes(label, split)
+        info = _load_json(root / directory / "meta/info.json")
+        if info["fps"] != dataset.fps or info["total_episodes"] != split["episode_count"]:
+            raise TrainingError("source split frequency or episode count differs from manifest")
+        features = info["features"]
+        for key in ("observation.state", "action"):
+            if features[key]["shape"] != [len(names)] or features[key]["names"] != names:
+                raise TrainingError(f"source {key} axes differ from the configured SI profile")
+        expected_cameras = {f"observation.images.{name}" for name in dataset.camera_names}
+        cameras = {key for key in features if key.startswith("observation.images.")}
+        if cameras != expected_cameras:
+            raise TrainingError("source camera names differ from recipe")
+        for key in cameras:
+            if features[key]["dtype"] != "image" or features[key]["shape"] != [
+                dataset.camera_height,
+                dataset.camera_width,
+                3,
+            ]:
+                raise TrainingError(f"source {key} is not the configured lossless RGB shape")
+    training = _episode_indices(splits["training"])
+    validation = _episode_indices(splits["validation"])
+    if set(training) & set(validation):
+        raise TrainingError("source training and validation episodes overlap")
+    return manifest
+
+
 def sample_filter(config: TrainingConfig, audit: DatasetAudit) -> SampleFilterMask | None:
     """Return the full-mode anchor mask, computing it in memory from the rule YAML."""
     if config.sample_filter is None or config.mode != "full":
@@ -265,4 +310,4 @@ def sample_filter(config: TrainingConfig, audit: DatasetAudit) -> SampleFilterMa
     return mask
 
 
-__all__ = ["sample_filter", "verify_dataset_manifest"]
+__all__ = ["sample_filter", "verify_dataset_manifest", "verify_source_identity"]

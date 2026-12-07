@@ -5,8 +5,8 @@ from __future__ import annotations
 import math
 from types import SimpleNamespace
 
+import dual_arm_learning.training.engine as engine
 import pytest
-from dual_arm_learning.training import engine
 from dual_arm_learning.training.support import TrainingError
 
 torch = pytest.importorskip("torch")
@@ -44,7 +44,9 @@ class _CountingScheduler:
 
 
 class _FakeGradScaler:
-    def __init__(self, *, enabled: bool, overflow_attempts: int = 0, initial_scale: float = 65536.0) -> None:
+    def __init__(
+        self, *, enabled: bool, overflow_attempts: int = 0, initial_scale: float = 65536.0
+    ) -> None:
         self._enabled = enabled
         self._overflow_attempts = overflow_attempts
         self._scale = initial_scale

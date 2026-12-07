@@ -7,6 +7,7 @@ import argparse
 import json
 import os
 import sys
+from bisect import bisect_right
 from pathlib import Path
 from typing import Any
 
@@ -26,9 +27,9 @@ from dual_arm_runtime.offline.export.export_quality import (  # noqa: E402
     quality_summary,
 )
 from dual_arm_runtime.offline.export.label_export import (  # noqa: E402
+    EXPECTED_OBSERVATION_PERIOD_NS,
     AppliedBlock,
     BrakeInterval,
-    EXPECTED_OBSERVATION_PERIOD_NS,
     ObservationFact,
     RawPrediction,
     build_labels,
@@ -167,6 +168,8 @@ def _consume_message(
         _consume_event(message, metadata)
     elif topic == f"{root}/execution_feedback":
         _consume_feedback(message, metadata)
+    elif topic == f"{root}/task_state":
+        metadata.setdefault("task_states", []).append(message)
 
 
 def _read_metadata(recording: Path, root: str) -> dict[str, Any]:
@@ -191,6 +194,7 @@ def _read_metadata(recording: Path, root: str) -> dict[str, Any]:
             f"{root}/follower_references",
             f"{root}/control_events",
             f"{root}/execution_feedback",
+            f"{root}/task_state",
             "/runtime/commands",
             "/runtime/observation_index",
         }
@@ -213,6 +217,7 @@ def _read_metadata(recording: Path, root: str) -> dict[str, Any]:
             "brakes": [],
             "executions": [],
             "activities": [],
+            "task_states": [],
             "camera_names": (),
         }
         while reader.has_next():
@@ -228,6 +233,59 @@ def _read_metadata(recording: Path, root: str) -> dict[str, Any]:
         return metadata
     finally:
         reader.close()
+
+
+def _attach_task_outcomes(rows: list[dict], facts: list, episode_id: str) -> None:
+    """Align recorded terminal facts to transitions; reward a success crossing once."""
+    facts = sorted(
+        (fact for fact in facts if fact.context.episode_id == episode_id),
+        key=lambda fact: _stamp_ns(fact.sample_time),
+    )
+    times = [_stamp_ns(fact.sample_time) for fact in facts]
+    terminal_times = {}
+    for fact, stamp in zip(facts, times, strict=True):
+        if fact.terminal:
+            terminal_times.setdefault(fact.task_epoch, stamp)
+    for row in rows:
+        index = bisect_right(times, row["label_backend_time_ns"]) - 1
+        if index < 0:
+            continue
+        fact = facts[index]
+        stamp = times[index]
+        row["task_state_sample_backend_time_ns"] = stamp
+        row["done"] = bool(fact.terminal)
+        terminal_time = terminal_times.get(fact.task_epoch, -1)
+        row["reward"] = float(
+            fact.terminal
+            and fact.succeeded
+            and row["observation_backend_time_ns"] < terminal_time <= row["label_backend_time_ns"]
+        )
+
+
+def _attach_contact_forces(rows: list[dict], events: list[dict]) -> None:
+    """Join pad forces to the exact observed capture, independently of action labels."""
+    import numpy as np
+    from robot_contracts.contact_force import CONTACT_FORCE_SHAPE
+
+    forces = {}
+    for event in events:
+        if event.get("event") != "backend.observation.contact_force":
+            continue
+        key = (int(event["fields"]["capture_seq"]), int(event["sim_time_ns"]))
+        value = np.asarray(json.loads(event["fields"]["contact_force_json"]), dtype=np.float64)
+        if value.shape != CONTACT_FORCE_SHAPE or not np.isfinite(value).all():
+            raise ValueError("recorded contact force must be a finite four-finger XYZ matrix")
+        if key in forces:
+            raise ValueError("duplicate contact-force capture identity")
+        forces[key] = value.tolist()
+    if not forces:
+        return
+    for row in rows:
+        key = (row["state_seq"], row["observation_backend_time_ns"])
+        if key not in forces:
+            raise ValueError(f"contact force is missing for observed capture {key}")
+        row["contact_force"] = forces[key]
+        row["contact_force_backend_time_ns"] = key[1]
 
 
 def _observations(
@@ -445,6 +503,17 @@ def _camera_sizes(configuration: dict[str, Any]) -> dict[str, tuple[int, int]]:
     return result
 
 
+def _backend_events(args: argparse.Namespace, episode: Path, context: dict) -> list[dict]:
+    return [
+        event
+        for event in parse_log_events(
+            list(args.backend_log) or sorted(episode.rglob("backend*.log*"))
+        )
+        if event.get("episode_id") == context["episode_id"]
+        and event.get("clock_epoch") == context["clock_epoch"]
+    ]
+
+
 def _quality(
     args: argparse.Namespace,
     episode: Path,
@@ -453,16 +522,8 @@ def _quality(
     times: dict[int, int],
     recipe: dict[str, Any],
     campaign: dict[str, Any],
+    backend_events: list[dict],
 ) -> dict[str, Any]:
-    backend_events = parse_log_events(
-        list(args.backend_log) or sorted(episode.rglob("backend*.log*"))
-    )
-    backend_events = [
-        event
-        for event in backend_events
-        if event.get("episode_id") == context["episode_id"]
-        and event.get("clock_epoch") == context["clock_epoch"]
-    ]
     return quality_summary(
         backend_events,
         summary["phase_observations"],
@@ -644,9 +705,11 @@ def main(argv: list[str] | None = None) -> int:
             metadata["activities"],
             profile=profile,
             max_labels=max_labels,
-            period_ns=int(recipe.get("observation", {}).get(
-                "capture_period_ns", EXPECTED_OBSERVATION_PERIOD_NS
-            )),
+            period_ns=int(
+                recipe.get("observation", {}).get(
+                    "capture_period_ns", EXPECTED_OBSERVATION_PERIOD_NS
+                )
+            ),
             control_grid_ns=metadata.get("control_grid_ns") or 1,
         )
         add_ee_pose_columns(rows, configuration["teleop_settings"], profile.joint_names)
@@ -658,10 +721,15 @@ def main(argv: list[str] | None = None) -> int:
             max_labels,
             profile,
             phases,
-            period_ns=int(recipe.get(action_source, {}).get(
-                "action_period_ns", EXPECTED_OBSERVATION_PERIOD_NS
-            )),
+            period_ns=int(
+                recipe.get(action_source, {}).get(
+                    "action_period_ns", EXPECTED_OBSERVATION_PERIOD_NS
+                )
+            ),
         )
+    _attach_task_outcomes(rows, metadata.get("task_states", []), manifest["episode_id"])
+    backend_events = _backend_events(args, episode, context)
+    _attach_contact_forces(rows, backend_events)
     rgb_index = write_images(
         metadata["frames"],
         out,
@@ -679,7 +747,7 @@ def main(argv: list[str] | None = None) -> int:
     elif action_source == "policy":
         quality = policy_quality(rows, summary)
     else:
-        quality = _quality(args, episode, context, summary, times, recipe, campaign)
+        quality = _quality(args, episode, context, summary, times, recipe, campaign, backend_events)
     _trajectory_flags(rows, camera_names, quality)
     _write_documents(
         out,

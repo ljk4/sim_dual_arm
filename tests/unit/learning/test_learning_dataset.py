@@ -104,9 +104,31 @@ def test_validate_export_accepts_capture_labels_and_checks_png_pixels(config, tm
     assert facts["quality_qualified"] is True
     assert document["action_source"] == "teacher"
     assert facts["control_grid_ns"] == 2_000_000
-    assert [
-        row["label_backend_time_ns"] - row["observation_backend_time_ns"] for row in rows
-    ] == [34_000_000, 34_000_000, 32_000_000]
+    assert [row["label_backend_time_ns"] - row["observation_backend_time_ns"] for row in rows] == [
+        34_000_000,
+        34_000_000,
+        32_000_000,
+    ]
+
+
+@pytest.mark.parametrize("field", ["reward", "done"])
+def test_validate_export_rejects_missing_recorded_task_outcomes(config, tmp_path, field):
+    make_export(
+        attempt_dir=tmp_path / "attempt",
+        config=config,
+        episode_id="synthetic-missing-outcome",
+        seed=1,
+        frames=2,
+        value=0.01,
+        start_ns=1_000_000_000,
+    )
+    export = tmp_path / "attempt/export"
+    path = export / "labels.json"
+    document = json.loads(path.read_text())
+    del document["labels"][0][field]
+    path.write_text(json.dumps(document))
+    with pytest.raises(ExportError, match=rf"\.{field}: requires.*recorded"):
+        _validate_export(export, config, profile_hash(config))
 
 
 @pytest.mark.parametrize("source", ("teleop_gamepad", "policy"))
@@ -115,13 +137,25 @@ def test_non_teacher_source_is_accepted_only_with_real_backend_provenance(
     config, tmp_path, source, test_only
 ):
     attempt = tmp_path / f"{source}-attempt"
-    make_export(attempt_dir=attempt, config=config, episode_id=f"{source}-example", seed=1,
-                frames=2, value=0.01, start_ns=1_000_000_000)
+    make_export(
+        attempt_dir=attempt,
+        config=config,
+        episode_id=f"{source}-example",
+        seed=1,
+        frames=2,
+        value=0.01,
+        start_ns=1_000_000_000,
+    )
     path = attempt / "export/labels.json"
     labels = json.loads(path.read_text())
     labels.update(action_source=source, test_only=test_only)
     path.write_text(json.dumps(labels))
-    entry = {"attempt_id": f"{source}-example", "seed": 1, "attempt_dir": attempt, "global_index": 0}
+    entry = {
+        "attempt_id": f"{source}-example",
+        "seed": 1,
+        "attempt_dir": attempt,
+        "global_index": 0,
+    }
     if test_only:
         with pytest.raises(ExportError, match="test_only=false"):
             dataset_mod._predict_episode(entry, config, profile_hash(config))

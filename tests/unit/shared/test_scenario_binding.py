@@ -49,9 +49,9 @@ def test_valid_binding_resolves_every_declared_reference(scenario):
         "recipes.runtime_policy",
         "recipes.runtime_teleop",
         "recipes.campaign",
-        "recipes.dataset",
-        "recipes.training",
-        "recipes.policy_service",
+        "learning.act.dataset",
+        "learning.act.training",
+        "learning.act.policy_service",
         "interfaces.extension_ros[0]",
     }
     assert resolved.references["profiles.robot"].semantic_sha256 is not None
@@ -59,7 +59,9 @@ def test_valid_binding_resolves_every_declared_reference(scenario):
     assert resolved.references["interfaces.extension_ros[0]"].kind == "directory"
     assert resolved.references["interfaces.extension_ros[0]"].sha256 is None
     for stage in BindingStage:
-        resolved.validate_stage(stage)
+        resolved.validate_stage(
+            stage, policy_family="act" if stage is BindingStage.learning else None
+        )
 
 
 def test_paths_and_records_are_cwd_independent(scenario, tmp_path, monkeypatch):
@@ -74,9 +76,9 @@ def test_paths_and_records_are_cwd_independent(scenario, tmp_path, monkeypatch):
     assert (
         first.references["profiles.robot"].record() == second.references["profiles.robot"].record()
     )
-    assert first.references["profiles.robot"].path == (
-        scenario.root / "profiles/robot.json"
-    ).resolve()
+    assert (
+        first.references["profiles.robot"].path == (scenario.root / "profiles/robot.json").resolve()
+    )
     assert first.requirements("collection") == (
         "profiles.robot",
         "profiles.observation",
@@ -94,22 +96,29 @@ def test_paths_and_records_are_cwd_independent(scenario, tmp_path, monkeypatch):
         ("recipes.simulation_teleop", BindingStage.teleop),
         ("recipes.campaign", BindingStage.collection),
         ("recipes.runtime_teacher", BindingStage.collection),
-        ("recipes.dataset", BindingStage.learning),
-        ("recipes.training", BindingStage.learning),
-        ("learning.adapter", BindingStage.learning),
+        ("learning.act.training", BindingStage.learning),
+        ("learning.act.adapter", BindingStage.learning),
         ("recipes.runtime_policy", BindingStage.inference),
-        ("recipes.policy_service", BindingStage.inference),
+        ("learning.act.policy_service", BindingStage.inference),
         ("interfaces.policy_api", BindingStage.inference),
     ],
 )
 def test_stage_requirements_fail_with_a_clear_field(scenario, field, stage):
     document = scenario.copy()
-    section, name = field.split(".", 1)
-    document[section][name] = None
+    target = document
+    parts = field.split(".")
+    for name in parts[:-1]:
+        target = target[name]
+    target[parts[-1]] = None
     _write(scenario, document)
 
     with pytest.raises(BindingError) as caught:
-        _load(scenario).validate_stage(stage)
+        _load(scenario).validate_stage(
+            stage,
+            policy_family=(
+                "act" if stage is BindingStage.learning or field.startswith("learning.") else None
+            ),
+        )
     assert caught.value.reason == "BINDING_STAGE"
     assert field in str(caught.value)
     assert str(scenario.binding_path.resolve()) in str(caught.value)
@@ -218,20 +227,26 @@ def test_missing_reference_is_rejected(scenario, field, remove):
     [
         (
             "profiles.robot",
-            lambda tree: (tree.root / "profiles/robot.json").unlink()
-            or (tree.root / "profiles/robot.json").mkdir(),
+            lambda tree: (
+                (tree.root / "profiles/robot.json").unlink()
+                or (tree.root / "profiles/robot.json").mkdir()
+            ),
             "expected a file",
         ),
         (
             "recipes.campaign",
-            lambda tree: (tree.root / "configs/campaign.yaml").unlink()
-            or (tree.root / "configs/campaign.yaml").mkdir(),
+            lambda tree: (
+                (tree.root / "configs/campaign.yaml").unlink()
+                or (tree.root / "configs/campaign.yaml").mkdir()
+            ),
             "expected a file",
         ),
         (
             "interfaces.extension_ros[0]",
-            lambda tree: shutil.rmtree(tree.root / "extensions/ros/marvin_teacher_api_msgs")
-            or (tree.root / "extensions/ros/marvin_teacher_api_msgs").write_text("file"),
+            lambda tree: (
+                shutil.rmtree(tree.root / "extensions/ros/marvin_teacher_api_msgs")
+                or (tree.root / "extensions/ros/marvin_teacher_api_msgs").write_text("file")
+            ),
             "expected a directory",
         ),
     ],
@@ -287,18 +302,18 @@ def test_relative_source_roots_cover_end_and_shared_configs(tmp_path):
         "../../../..",
     ]
     document["recipes"]["runtime_teacher"] = "../../../../../runtime/ros2/configs/existing.yaml"
-    document["recipes"]["dataset"] = "../../../../common/configs/shared.yaml"
+    document["learning"]["act"]["dataset"] = "../../../../common/configs/shared.yaml"
     _write(scenario, document)
 
     resolved = _load(scenario)
     assert resolved.references["recipes.runtime_teacher"].path == end_config.resolve()
-    assert resolved.references["recipes.dataset"].path == shared_config.resolve()
+    assert resolved.references["learning.act.dataset"].path == shared_config.resolve()
     assert resolved.source_roots == (
         end_config.parent.resolve(),
         (repository / "shared").resolve(),
     )
     resolved.validate_stage("collection")
-    resolved.validate_stage("learning")
+    resolved.validate_stage("learning", policy_family="act")
 
 
 def test_explicit_cross_scenario_reuse_is_allowed(tmp_path):
@@ -308,15 +323,15 @@ def test_explicit_cross_scenario_reuse_is_allowed(tmp_path):
     document = first.copy()
     document["source_roots"] = [".."]
     document["profiles"] = {
-        name: f"../b/profiles/{name}.json"
-        for name in ("robot", "observation", "action")
+        name: f"../b/profiles/{name}.json" for name in ("robot", "observation", "action")
     }
     first.write(document)
 
     resolved = _load(first)
-    assert resolved.references["profiles.robot"].path == (
-        scenarios / "b/profiles/robot.json"
-    ).resolve()
+    assert (
+        resolved.references["profiles.robot"].path
+        == (scenarios / "b/profiles/robot.json").resolve()
+    )
     assert resolved.source_roots == (scenarios.resolve(),)
     resolved.validate_stage("collection")
 
@@ -382,13 +397,12 @@ def test_stage_requirement_helper_is_stable():
         "recipes.campaign",
         "recipes.simulation_teacher",
     )
-    assert stage_requirements(binding, BindingStage.learning) == (
+    assert stage_requirements(binding, BindingStage.learning, policy_family="act") == (
         "profiles.robot",
         "profiles.observation",
         "profiles.action",
-        "learning.adapter",
-        "recipes.dataset",
-        "recipes.training",
+        "learning.act.adapter",
+        "learning.act.training",
     )
 
     hardware = base_binding()
@@ -401,6 +415,30 @@ def test_stage_requirement_helper_is_stable():
 def test_unknown_stage_is_rejected(scenario):
     with pytest.raises(BindingError, match="unknown stage"):
         _load(scenario).validate_stage("training")
+
+
+def test_online_learning_slot_needs_no_dataset_and_runtime_is_family_independent(scenario):
+    document = scenario.copy()
+    document["learning"] = {
+        "rl": {"implementation": "torchrl", "adapter": "rl", "training": "configs/training.yaml"}
+    }
+    scenario.write(document)
+    resolved = _load(scenario)
+    resolved.validate_stage("learning", policy_family="rl")
+    resolved.validate_stage("inference")
+    assert "learning.rl.dataset" not in resolved.references
+    with pytest.raises(BindingError, match="learning.act"):
+        resolved.validate_stage("learning", policy_family="act")
+    with pytest.raises(BindingError, match="explicit policy_family"):
+        resolved.validate_stage("learning")
+
+
+def test_flat_learning_structure_is_rejected(scenario):
+    document = scenario.copy()
+    document["learning"] = {"implementation": "lerobot", "adapter": "act"}
+    scenario.write(document)
+    with pytest.raises(BindingError, match="BINDING_SCHEMA"):
+        _load(scenario)
 
 
 def test_template_robot_and_task_are_structurally_accepted(scenario):

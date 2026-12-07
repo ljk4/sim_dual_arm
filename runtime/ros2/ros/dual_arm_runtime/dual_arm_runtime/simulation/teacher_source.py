@@ -103,8 +103,12 @@ class TeacherTargetSource:
         )
 
     def predict(
-        self, observation: ExactObservation, chunk_index: int, request_id: str,
-        *, handoff_time_ns: int = 0,
+        self,
+        observation: ExactObservation,
+        chunk_index: int,
+        request_id: str,
+        *,
+        handoff_time_ns: int = 0,
     ) -> Prediction:
         if self._context is None:
             raise ContractError("STREAM_NOT_STARTED", "teacher source has no context")
@@ -152,6 +156,7 @@ class TeacherTargetSource:
             positions=chunk.positions,
             target_count=self.target_count,
             phase=chunk.phase,
+            phase_start_backend_time_ns=chunk.phase_start_sim_time_ns,
             gate_state=chunk.gate_state,
             gate_failure=chunk.gate_failure,
             chunk_digest=chunk.chunk_digest,

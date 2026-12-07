@@ -23,6 +23,7 @@ MARVIN_SHARED_PROFILES = SHARED / "robots/marvin/profiles"
 def sha(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
+
 RECIPES = (
     "hardware_backend",
     "simulation_teacher",
@@ -63,13 +64,25 @@ def base_binding() -> dict[str, Any]:
         "description": "Synthetic phase-02 binding",
         "backend": {"kind": "simulation", "implementation": "mujoco", "task_type": "stack"},
         "runtime": {"implementation": "ros2"},
-        "learning": {"implementation": "lerobot", "adapter": "act"},
+        "learning": {
+            "act": {
+                "implementation": "lerobot",
+                "adapter": "act",
+                "dataset": "configs/dataset.yaml",
+                "training": "configs/training.yaml",
+                "policy_service": "configs/policy_service.yaml",
+            },
+        },
         "profiles": {
             "robot": "profiles/robot.json",
             "observation": "profiles/observation.json",
             "action": "profiles/action.json",
         },
-        "recipes": {name: f"configs/{name}.yaml" for name in RECIPES},
+        "recipes": {
+            name: f"configs/{name}.yaml"
+            for name in RECIPES
+            if name not in {"dataset", "training", "policy_service"}
+        },
         "interfaces": {
             "common_ros": ["robot_api_msgs"],
             "extension_ros": ["extensions/ros/marvin_teacher_api_msgs"],

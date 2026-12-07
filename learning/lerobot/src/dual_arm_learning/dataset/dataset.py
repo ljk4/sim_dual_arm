@@ -43,9 +43,7 @@ def _resolve_episodes(
 ) -> tuple[list[SourceEpisode], list[SourceEpisode]]:
     entries = _select_entries(select, config)
     _train_count, validation_count = config.split_counts(len(entries))
-    validation_slots = set(
-        random.Random(0).sample(range(len(entries)), validation_count)
-    )
+    validation_slots = set(random.Random(0).sample(range(len(entries)), validation_count))
     train_eps: list[SourceEpisode] = []
     validation_eps: list[SourceEpisode] = []
     if progress is not None:
@@ -107,10 +105,17 @@ def _write_datasets(
     profile_id: str,
     progress: ConsoleProgress | None = None,
 ) -> None:
-    if progress is not None:
-        progress.phase(
-            "转换数据集", len(train_eps) + len(validation_eps), unit="条"
+    force_presence = {
+        "contact_force" in row["_vectors"]
+        for episode in (*train_eps, *validation_eps)
+        for row in episode.rows
+    }
+    if len(force_presence) != 1:
+        raise ExportError(
+            "contact force must be present in every source frame or absent throughout"
         )
+    if progress is not None:
+        progress.phase("转换数据集", len(train_eps) + len(validation_eps), unit="条")
     _write_split(
         root=temp / "train",
         repo_id=f"local/{output_name}-train",

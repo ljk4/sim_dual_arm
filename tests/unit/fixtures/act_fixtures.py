@@ -22,9 +22,7 @@ from safetensors.torch import load_file, save_file
 from scenario_fixtures import MARVIN_SHARED_PROFILES
 
 ROOT = Path(__file__).resolve().parents[3]
-PROFILE = (
-    ROOT / "shared/scenarios/marvin/mujoco/stack/profiles/robot/profile.json"
-)
+PROFILE = ROOT / "shared/scenarios/marvin/mujoco/stack/profiles/robot/profile.json"
 OBSERVATION = MARVIN_SHARED_PROFILES / "observations/marvin_rgb_joint.json"
 ACTION = MARVIN_SHARED_PROFILES / "actions/marvin_joint_position.json"
 _CAMERA_SPECS = json.loads(PROFILE.read_text(encoding="utf-8"))["cameras"]
@@ -97,9 +95,7 @@ def make_act_model(root: Path, *, synthetic: bool = True) -> Path:
     processors.mkdir()
     pre.save_pretrained(processors, config_filename="policy_preprocessor.json")
     post.save_pretrained(processors, config_filename="policy_postprocessor.json")
-    pre_file = next(
-        processors.glob("policy_preprocessor_step_*_normalizer_processor.safetensors")
-    )
+    pre_file = next(processors.glob("policy_preprocessor_step_*_normalizer_processor.safetensors"))
     post_file = next(
         processors.glob("policy_postprocessor_step_*_unnormalizer_processor.safetensors")
     )
@@ -110,10 +106,13 @@ def make_act_model(root: Path, *, synthetic: bool = True) -> Path:
         **{f"_preprocessor.{name}": value for name, value in pre_tensors.items()},
         **{f"_postprocessor.{name}": value for name, value in post_tensors.items()},
     }
+    profile = json.loads(PROFILE.read_text(encoding="utf-8"))
+    names = [joint["name"] for joint in profile["joints"]]
+    units = [joint["unit"] for joint in profile["joints"]]
     observation = {
         "state_dim": 16,
-        "state_names": [],
-        "state_units": [],
+        "state_names": names,
+        "state_units": units,
         "cameras": list(CAMERAS),
         "image_height": CAMERA_HEIGHT,
         "image_width": CAMERA_WIDTH,
@@ -121,8 +120,8 @@ def make_act_model(root: Path, *, synthetic: bool = True) -> Path:
     }
     action = {
         "dim": 16,
-        "names": [],
-        "units": [],
+        "names": names,
+        "units": units,
         "chunk_size": 60,
         "action_lead_ns": 50_000_000,
         "fps": 20,

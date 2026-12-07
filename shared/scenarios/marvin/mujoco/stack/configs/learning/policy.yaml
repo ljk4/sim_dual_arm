@@ -1,4 +1,4 @@
-# Marvin stack ACT policy inference service configuration.
+# Marvin stack policy inference service configuration.
 
 model:
   robot_profile_path: ../../profiles/robot/profile.json

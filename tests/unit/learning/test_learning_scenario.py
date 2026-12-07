@@ -5,11 +5,12 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import dual_arm_learning.training.engine as training_engine
 import pytest
 import yaml
 from dual_arm_learning import cli
+from dual_arm_learning import policy_cli as policy_service_cli
 from dual_arm_learning.config import load_dataset_config, load_training_config
-from dual_arm_learning.serving import cli as policy_service_cli
 from learning_scenario_fixtures import (
     convert_args as _convert_args,
 )
@@ -45,12 +46,64 @@ def test_convert_uses_selected_dataset_recipe(tmp_path, monkeypatch):
     assert captured["selection"]["mode"] == "scenario"
     assert captured["selection"]["robot"] == "synthetic_sim"
     assert captured["selection"]["task"] == "stack"
-    assert captured["selection"]["recipe"]["field"] == "recipes.dataset"
+    assert captured["selection"]["recipe"]["field"] == "learning.act.dataset"
     assert captured["selection"]["recipe"]["path"] == str(tree.dataset_recipe.resolve())
     assert captured["selection"]["binding"]["sha256"] == _sha(tree.scenario.binding_path)
     assert captured["overrides"]["select"] == str(tmp_path / "select.json")
     assert captured["overrides"]["output_dir"] == str(tmp_path / "out")
     assert captured["overrides"]["synthetic"] is True
+
+
+def test_learning_families_select_independent_recipes_and_model_prefixes(tmp_path):
+    from dual_arm_learning.scenario import artifact_paths, latest_model, select_scenario
+
+    tree = _make_tree(tmp_path)
+    pi05_recipe = tree.scenario.root / "configs/pi05_training.yaml"
+    pi05_recipe.write_text("{}\n")
+    slot = dict(tree.scenario.document["learning"]["act"])
+    slot.update(adapter="pi05", training="configs/pi05_training.yaml")
+    tree.scenario.document["learning"]["pi05"] = slot
+    tree.scenario.write()
+    for family, expected in (("act", tree.training_recipe), ("pi05", pi05_recipe)):
+        selected = select_scenario(
+            robot="synthetic_sim",
+            backend="mujoco",
+            task="stack",
+            policy_family=family,
+            recipe_field="training",
+            stage="learning",
+            project_root=tree.repo,
+            shared_root=tree.shared,
+        )
+        assert selected.recipe_path == expected.resolve()
+        assert selected.summary()["recipe"]["field"] == f"learning.{family}.training"
+    models = artifact_paths("synthetic_sim", "mujoco", "stack", tree.repo)["models"]
+    for name in ("act_20260101_000000", "pi05_20260201_000000", "act_post_20990101_000000"):
+        (models / name).mkdir(parents=True)
+    for family, stamp in (("act", "20260101_000000"), ("pi05", "20260201_000000")):
+        assert (
+            latest_model("synthetic_sim", "mujoco", "stack", tree.repo, policy_family=family)
+            == models / f"{family}_{stamp}"
+        )
+
+
+def test_supervised_training_rejects_missing_dataset_slot(tmp_path):
+    from dual_arm_learning.scenario import ScenarioSelectionError, select_scenario
+
+    tree = _make_tree(tmp_path)
+    tree.scenario.document["learning"]["act"].pop("dataset")
+    tree.scenario.write()
+    with pytest.raises(ScenarioSelectionError, match="learning.act.dataset"):
+        select_scenario(
+            robot="synthetic_sim",
+            backend="mujoco",
+            task="stack",
+            policy_family="act",
+            recipe_field="training",
+            stage="learning",
+            project_root=tree.repo,
+            shared_root=tree.shared,
+        )
 
 
 def test_convert_requires_explicit_config_or_robot_task(tmp_path, monkeypatch):
@@ -102,44 +155,50 @@ def test_convert_requires_explicit_config_or_robot_task(tmp_path, monkeypatch):
 def test_train_uses_selected_training_recipe_and_canonical_roots(tmp_path, monkeypatch):
     tree = _make_tree(tmp_path)
     captured: dict = {}
-    monkeypatch.setattr(cli, "train", _fake_train(captured))
+    monkeypatch.setattr(training_engine, "train", _fake_train(captured))
     code = cli.main(_scenario_args(tree, "train", "--mode", "smoke"))
     assert code == 0
     config = captured["config"]
     assert config.source == tree.training_recipe.resolve()
     assert config.dataset_config_path == tree.dataset_recipe.resolve()
     assert config.dataset.task_text == "scenario dataset task"
-    assert config.data_root == (
-        tree.repo / "output/synthetic_sim/mujoco/stack/datasets/lerobot"
-    ).resolve()
-    assert config.checkpoint.root == (
-        tree.repo / "output/synthetic_sim/mujoco/stack/models"
-    ).resolve()
-    assert config.logging.root == (
-        tree.repo / "output/synthetic_sim/mujoco/stack/logs/training"
-    ).resolve()
+    assert (
+        config.data_root
+        == (tree.repo / "output/synthetic_sim/mujoco/stack/datasets/lerobot").resolve()
+    )
+    assert (
+        config.checkpoint.root == (tree.repo / "output/synthetic_sim/mujoco/stack/models").resolve()
+    )
+    assert (
+        config.logging.root
+        == (tree.repo / "output/synthetic_sim/mujoco/stack/logs/training").resolve()
+    )
     selection = captured["kwargs"]["selection"]
-    assert selection["recipe"]["field"] == "recipes.training"
+    assert selection["recipe"]["field"] == "learning.act.training"
     assert selection["dataset_recipe"]["path"] == str(tree.dataset_recipe.resolve())
     assert captured["kwargs"]["overrides"]["mode"] == "smoke"
 
 
 @pytest.mark.parametrize("task", ("stack", "handover"))
-def test_hardware_binding_shares_learning_parameters_and_keeps_artifact_roots(
-    task, monkeypatch
-):
+def test_hardware_binding_shares_learning_parameters_and_keeps_artifact_roots(task, monkeypatch):
     root = Path(__file__).resolve().parents[3]
     scenario = root / "shared/scenarios/marvin/mujoco" / task
     dataset_path = scenario / "configs/learning/act_dataset.yaml"
     training_path = scenario / "configs/learning/act_training.yaml"
     artifact_root = root / "output/marvin/tianji" / task
     arguments = [
-        "--robot", "marvin", "--backend", "tianji", "--task", task,
-        "--shared-root", str(root / "shared"),
+        "--robot",
+        "marvin",
+        "--backend",
+        "tianji",
+        "--task",
+        task,
+        "--shared-root",
+        str(root / "shared"),
     ]
     conversion, training = {}, {}
     monkeypatch.setattr(cli, "convert", _fake_convert(conversion))
-    monkeypatch.setattr(cli, "train", _fake_train(training))
+    monkeypatch.setattr(training_engine, "train", _fake_train(training))
 
     assert cli.main(["--project-root", str(root), "convert", *arguments]) == 0
     dataset = conversion["config"]
@@ -184,7 +243,7 @@ def test_train_rejects_training_recipe_with_another_dataset(tmp_path, monkeypatc
     training["data"]["config"] = str(other)
     tree.training_recipe.write_text(yaml.safe_dump(training, sort_keys=False))
     captured: dict = {}
-    monkeypatch.setattr(cli, "train", _fake_train(captured))
+    monkeypatch.setattr(training_engine, "train", _fake_train(captured))
     code = cli.main(_scenario_args(tree, "train", "--mode", "smoke"))
     assert code == 1
     assert captured == {}
@@ -194,15 +253,15 @@ def test_train_rejects_training_recipe_with_another_dataset(tmp_path, monkeypatc
 @pytest.mark.parametrize(
     ("field", "value", "message"),
     [
-        ("implementation", "pytorch", "unsupported learning.implementation"),
-        ("adapter", "diffusion", "unsupported learning.adapter"),
+        ("implementation", "pytorch", "unsupported learning.act.implementation"),
+        ("adapter", "diffusion", "unsupported learning.act.adapter"),
     ],
 )
 def test_unsupported_learning_implementation_is_rejected_before_dispatch(
     tmp_path, monkeypatch, capsys, field, value, message
 ):
     tree = _make_tree(tmp_path)
-    tree.scenario.document["learning"][field] = value
+    tree.scenario.document["learning"]["act"][field] = value
     tree.scenario.write()
     captured: dict = {}
     monkeypatch.setattr(cli, "convert", _fake_convert(captured))
@@ -354,17 +413,14 @@ def _serve_patches(monkeypatch, captured: dict):
     monkeypatch.setattr(
         policy_service_cli,
         "serve_forever",
-        lambda config, adapter, **kwargs: captured.update(
-            config=config, snapshot=kwargs["snapshot"]
-        )
-        or 0,
+        lambda config, adapter, **kwargs: (
+            captured.update(config=config, snapshot=kwargs["snapshot"]) or 0
+        ),
     )
     return Adapter
 
 
-def test_policy_service_uses_recipe_and_explicit_model(
-    tmp_path, model_fixtures, monkeypatch
-):
+def test_policy_service_uses_recipe_and_explicit_model(tmp_path, model_fixtures, monkeypatch):
     tree = _make_tree(tmp_path)
     model = model_fixtures(tmp_path / "model", synthetic=False)
     monkeypatch.setenv("PROJECT_ROOT", str(tree.repo))
@@ -400,9 +456,8 @@ def test_policy_service_uses_recipe_and_explicit_model(
     assert snapshot["model_source"]["source"] == "cli"
     assert snapshot["source"]["model"] == str(config.model_path)
 
-def test_policy_service_auto_picks_latest_model(
-    tmp_path, model_fixtures, monkeypatch
-):
+
+def test_policy_service_auto_picks_latest_model(tmp_path, model_fixtures, monkeypatch):
     tree = _make_tree(tmp_path)
     monkeypatch.setenv("PROJECT_ROOT", str(tree.repo))
     monkeypatch.setenv("DATA_ROOT", str(tree.repo / "output"))
@@ -489,7 +544,7 @@ def test_train_applies_hyperparameters_from_the_recipe(tmp_path, monkeypatch):
     training["modes"]["smoke"]["steps"] = 64
     tree.training_recipe.write_text(yaml.safe_dump(training))
     captured: dict = {}
-    monkeypatch.setattr(cli, "train", _fake_train(captured))
+    monkeypatch.setattr(training_engine, "train", _fake_train(captured))
     assert cli.main(_scenario_args(tree, "train", "--mode", "smoke")) == 0
     assert captured["config"].modes["smoke"].steps == 64
 
@@ -501,8 +556,16 @@ def test_learning_entries_reject_generic_overrides(tmp_path):
     with pytest.raises(SystemExit) as error:
         policy_service_cli.main(
             [
-                "--robot", "synthetic_sim", "--backend", "mujoco", "--task", "stack",
-                "--shared-root", str(tree.shared), "--set", "service.task_text=changed",
+                "--robot",
+                "synthetic_sim",
+                "--backend",
+                "mujoco",
+                "--task",
+                "stack",
+                "--shared-root",
+                str(tree.shared),
+                "--set",
+                "service.task_text=changed",
             ]
         )
     assert error.value.code == 2

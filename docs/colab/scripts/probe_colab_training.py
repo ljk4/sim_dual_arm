@@ -187,6 +187,7 @@ def _resolve_config(args: argparse.Namespace) -> tuple[Any, Any | None]:
             backend=args.backend,
             task=args.task,
             recipe_field="training",
+            policy_family="act",
             stage="learning",
             project_root=root,
             shared_root=args.shared_root,
@@ -244,7 +245,10 @@ def _run_one_step(
     batch: dict[str, Any],
     process_batch_fn: Any,
 ) -> bool:
-    """Run one forward/backward/step attempt. Return True if optimizer stepped, False if GradScaler skipped."""
+    (
+        """Run one forward/backward/step attempt. """
+        """Return True if optimizer stepped, False if GradScaler skipped."""
+    )
     import torch
 
     processed = process_batch_fn(pre, batch, keys)
@@ -282,9 +286,8 @@ def _probe_vram_stage(
     optimizer: Any,
 ) -> tuple[list[dict[str, Any]], int, int, int]:
     import torch
-    from torch.utils.data import default_collate
-
     from dual_arm_learning.training.support import process_batch, sample_keys
+    from torch.utils.data import default_collate
 
     amp_torch_dtype = torch.bfloat16 if amp_dtype == "bfloat16" else torch.float16
     keys = sample_keys(config)
@@ -297,7 +300,10 @@ def _probe_vram_stage(
         candidates = [max(1, cap_bs)]
 
     max_bs = candidates[-1]
-    print(f"[Stage 1/2] 解码 {max_bs} 帧真实样本并探测 GPU 显存上限 (candidates={candidates})...", flush=True)
+    print(
+        f"[Stage 1/2] 解码 {max_bs} 帧真实样本并探测 GPU 显存上限 (candidates={candidates})...",
+        flush=True,
+    )
     samples = [train_dataset[eligible_indices[i]] for i in range(max_bs)]
     base_batch = default_collate(samples)
     sample_bytes = max(1, _batch_tensor_bytes(base_batch) // max_bs)
@@ -376,7 +382,8 @@ def _probe_vram_stage(
             results.append(entry)
             status = "SAFE" if safe else "OVER_TARGET"
             print(
-                f"  bs={bs:3d} | {status:11s} | peak_alloc={peak_vram_gb:5.2f} GiB ({vram_pct:4.1f}%) | "
+                f"  bs={bs:3d} | {status:11s} | "
+                f"peak_alloc={peak_vram_gb:5.2f} GiB ({vram_pct:4.1f}%) | "
                 f"reserved={peak_res_gb:5.2f} GiB | gpu={gpu_samples_per_s:6.1f} samples/s",
                 flush=True,
             )
@@ -438,7 +445,6 @@ def _run_pipeline_trial(
     optimizer: Any,
 ) -> dict[str, Any]:
     import torch
-
     from dual_arm_learning.training.support import loader, process_batch, sample_keys
 
     amp_torch_dtype = torch.bfloat16 if amp_dtype == "bfloat16" else torch.float16
@@ -603,7 +609,8 @@ def _probe_pipeline_stage(
 
     print(
         f"\n[Stage 2/2] 端到端 DataLoader + GPU 流水线扫参 "
-        f"(bs_max={bs_max}, bs_fast={bs_fast}, cpus={cpu_count}, loader_multiplier={loader_multiplier})...",
+        f"(bs_max={bs_max}, bs_fast={bs_fast}, cpus={cpu_count}, "
+        f"loader_multiplier={loader_multiplier})...",
         flush=True,
     )
 
@@ -613,7 +620,11 @@ def _probe_pipeline_stage(
     def run_trial(bs: int, nw: int, pf: int) -> dict[str, Any]:
         key = (bs, nw, pf)
         for existing in trials:
-            if (existing["batch_size"], existing["num_workers"], existing["prefetch_factor"]) == key:
+            if (
+                existing["batch_size"],
+                existing["num_workers"],
+                existing["prefetch_factor"],
+            ) == key:
                 return existing
         seen.add(key)
         res = _run_pipeline_trial(
@@ -650,7 +661,8 @@ def _probe_pipeline_stage(
     if not nw_trials:
         fallback_nw = min(2, cpu_count)
         print(
-            f"  [注意] /dev/shm 或可用内存较紧，回退测试保守配置 (bs={bs_max}, nw={fallback_nw}, pf=2)",
+            "  [注意] /dev/shm 或可用内存较紧，回退测试保守配置 "
+            f"(bs={bs_max}, nw={fallback_nw}, pf=2)",
             flush=True,
         )
         nw_trials.append(run_trial(bs_max, fallback_nw, 2))
@@ -714,13 +726,16 @@ def _print_summary(
     step_ratio = recommended["batch_size"] / max(1, baseline["batch_size"])
     print("\n=== 推荐最优训练参数 ===", flush=True)
     print(
-        f"GPU: {hardware['gpu_name']} ({hardware['vram_gb']} GiB, CC {hardware['compute_capability']}) | "
-        f"CPU: {hardware['cpu_count']} 核 | RAM: {hardware['ram_total_gb']} GiB | /dev/shm: {hardware['shm_free_gb']} GiB",
+        f"GPU: {hardware['gpu_name']} ({hardware['vram_gb']} GiB, "
+        f"CC {hardware['compute_capability']}) | "
+        f"CPU: {hardware['cpu_count']} 核 | RAM: {hardware['ram_total_gb']} GiB | "
+        f"/dev/shm: {hardware['shm_free_gb']} GiB",
         flush=True,
     )
     print(
         f"推荐参数: batch_size={recommended['batch_size']} (默认 {baseline['batch_size']}) | "
-        f"num_workers={recommended['num_workers']} | prefetch_factor={recommended['prefetch_factor']} | "
+        f"num_workers={recommended['num_workers']} | "
+        f"prefetch_factor={recommended['prefetch_factor']} | "
         f"amp_dtype={recommended['amp_dtype']}",
         flush=True,
     )
@@ -780,14 +795,17 @@ def main(argv: list[str] | None = None) -> int:
         )
     print(f"配方: {config.source} | 模式: {config.mode}", flush=True)
     print(
-        f"硬件: {hardware['gpu_name']} ({hardware['vram_gb']} GiB, CC {hardware['compute_capability']}, "
-        f"amp={amp_dtype}) | CPU={cpu_count} 核 | RAM={hardware['ram_available_gb']}/{hardware['ram_total_gb']} GiB | "
+        f"硬件: {hardware['gpu_name']} ({hardware['vram_gb']} GiB, "
+        f"CC {hardware['compute_capability']}, "
+        f"amp={amp_dtype}) | CPU={cpu_count} 核 | "
+        f"RAM={hardware['ram_available_gb']}/{hardware['ram_total_gb']} GiB | "
         f"/dev/shm={hardware['shm_free_gb']}/{hardware['shm_total_gb']} GiB",
         flush=True,
     )
     print(
         f"预算: max_batch_size={args.max_batch_size} | vram_target={args.vram_target:.0%} | "
-        f"ram_target={args.ram_target:.0%} | warmup={args.warmup_steps} | measure={args.measure_steps}",
+        f"ram_target={args.ram_target:.0%} | warmup={args.warmup_steps} | "
+        f"measure={args.measure_steps}",
         flush=True,
     )
 
@@ -888,7 +906,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.output is not None:
         out_path = args.output.resolve()
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        out_path.write_text(
+            json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
         print(f"\n探测报告已写入: {out_path}", flush=True)
 
     return 0

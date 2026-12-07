@@ -6,8 +6,8 @@
 #
 # 路径规则：
 #   - 本文件内的所有路径相对本文件所在目录解析，与调用者 cwd 无关。
-#   - source_roots 必须写成相对本文件目录的路径；profiles、recipes 与
-#     extension_ros 必须位于本文件目录或某个 source_root 之内。
+#   - source_roots 必须写成相对本文件目录的路径；profiles、recipes、learning
+#     槽位的配方与 extension_ros 必须位于本文件目录或某个 source_root 之内。
 #     （若引用 shared/robots/<robot-id>/ 下的公共资产，需包含 "../../../../robots/<robot-id>"）
 #   - artifact_roots 可写绝对路径（容器内通常是 /data），也可写相对路径。
 #   - 学习端 Policy 服务从 output/<robot-id>/<backend-id>/<task-id>/models/ 选择最新模型，
@@ -28,9 +28,13 @@ runtime:
   implementation: REPLACE_ME
 
 learning:
-  # 当前只实现了 lerobot 与 act。
-  implementation: REPLACE_ME
-  adapter: REPLACE_ME
+  act:
+    # 当前只实现了 lerobot 与 act。
+    implementation: REPLACE_ME
+    adapter: REPLACE_ME
+    dataset: configs/REPLACE_ME/dataset.yaml
+    training: configs/REPLACE_ME/training.yaml
+    policy_service: configs/REPLACE_ME/policy_service.yaml
 
 profiles:
   # 公共档案的唯一权威来源。可引用本方案目录内的文件，也可通过
@@ -46,9 +50,6 @@ recipes:
   runtime_teacher: configs/REPLACE_ME/runtime_teacher.yaml
   runtime_policy: configs/REPLACE_ME/runtime_policy.yaml
   campaign: configs/REPLACE_ME/campaign.yaml
-  dataset: configs/REPLACE_ME/dataset.yaml
-  training: configs/REPLACE_ME/training.yaml
-  policy_service: configs/REPLACE_ME/policy_service.yaml
   evaluation: configs/REPLACE_ME/evaluation.yaml
 
 interfaces:

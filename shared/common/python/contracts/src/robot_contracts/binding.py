@@ -67,6 +67,7 @@ _SCENARIO_ID_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_.:-]{0,127}$")
 RESERVED_ROBOT_IDS = frozenset({"build"})
 BackendKind = Literal["simulation", "hardware"]
 ReferenceKind = Literal["file", "directory"]
+PolicyFamily = Annotated[str, Field(strict=True, pattern=r"^[a-z][a-z0-9_]*$")]
 
 _RECIPE_FIELDS = (
     "hardware_backend",
@@ -77,9 +78,6 @@ _RECIPE_FIELDS = (
     "runtime_policy",
     "runtime_teleop",
     "campaign",
-    "dataset",
-    "training",
-    "policy_service",
     "evaluation",
 )
 _PROFILE_FIELDS = ("robot", "observation", "action")
@@ -87,11 +85,9 @@ _BASE_REQUIREMENTS = tuple(f"profiles.{name}" for name in _PROFILE_FIELDS)
 _STAGE_REQUIREMENTS: dict[str, tuple[str, ...]] = {
     "teleop": ("recipes.runtime_teleop",),
     "collection": ("recipes.runtime_teacher", "recipes.campaign"),
-    "learning": ("learning.adapter", "recipes.dataset", "recipes.training"),
+    "learning": (),
     "inference": (
-        "learning.adapter",
         "recipes.runtime_policy",
-        "recipes.policy_service",
         "interfaces.policy_api",
     ),
 }
@@ -130,6 +126,9 @@ class RuntimeSpec(StrictContractModel):
 class LearningSpec(StrictContractModel):
     implementation: NonEmptyStr
     adapter: NonEmptyStr | None = None
+    dataset: NonEmptyStr | None = None
+    training: NonEmptyStr | None = None
+    policy_service: NonEmptyStr | None = None
 
 
 class ProfilesSpec(StrictContractModel):
@@ -147,9 +146,6 @@ class RecipesSpec(StrictContractModel):
     runtime_teacher: NonEmptyStr | None = None
     runtime_policy: NonEmptyStr | None = None
     campaign: NonEmptyStr | None = None
-    dataset: NonEmptyStr | None = None
-    training: NonEmptyStr | None = None
-    policy_service: NonEmptyStr | None = None
     evaluation: NonEmptyStr | None = None
 
 
@@ -174,7 +170,7 @@ class ScenarioBinding(StrictContractModel):
     description: NonEmptyStr | None = None
     backend: BackendSpec
     runtime: RuntimeSpec
-    learning: LearningSpec
+    learning: dict[PolicyFamily, LearningSpec]
     profiles: ProfilesSpec
     recipes: RecipesSpec = Field(default_factory=RecipesSpec)
     interfaces: InterfacesSpec = Field(default_factory=InterfacesSpec)
@@ -232,18 +228,26 @@ class ResolvedBinding:
     artifact_roots: tuple[Path, ...]
     references: Mapping[str, ResolvedReference]
 
-    def requirements(self, stage: BindingStage | str) -> tuple[str, ...]:
-        return stage_requirements(self.binding, stage)
+    def requirements(
+        self, stage: BindingStage | str, *, policy_family: str | None = None
+    ) -> tuple[str, ...]:
+        return stage_requirements(self.binding, stage, policy_family=policy_family)
 
-    def missing(self, stage: BindingStage | str) -> tuple[str, ...]:
+    def missing(
+        self, stage: BindingStage | str, *, policy_family: str | None = None
+    ) -> tuple[str, ...]:
         stage = _coerce_stage(stage)
         return tuple(
-            field for field in self.requirements(stage) if not self._satisfied(field)
+            field
+            for field in self.requirements(stage, policy_family=policy_family)
+            if not self._satisfied(field)
         )
 
-    def validate_stage(self, stage: BindingStage | str) -> None:
+    def validate_stage(
+        self, stage: BindingStage | str, *, policy_family: str | None = None
+    ) -> None:
         stage = _coerce_stage(stage)
-        missing = self.missing(stage)
+        missing = self.missing(stage, policy_family=policy_family)
         if missing:
             raise BindingError(
                 "BINDING_STAGE",
@@ -251,14 +255,26 @@ class ResolvedBinding:
             )
 
     def _satisfied(self, field: str) -> bool:
-        section, name = field.split(".", 1)
-        return getattr(getattr(self.binding, section), name) is not None
+        value: Any = self.binding
+        for name in field.split("."):
+            value = value.get(name) if isinstance(value, dict) else getattr(value, name, None)
+            if value is None:
+                return False
+        return True
 
 
-def stage_requirements(binding: ScenarioBinding, stage: BindingStage | str) -> tuple[str, ...]:
+def stage_requirements(
+    binding: ScenarioBinding, stage: BindingStage | str, *, policy_family: str | None = None
+) -> tuple[str, ...]:
     """Return the ordered structural requirements for one stage."""
     stage = _coerce_stage(stage)
+    if stage is BindingStage.learning and policy_family is None:
+        raise BindingError("BINDING_STAGE", "learning requires an explicit policy_family")
     requirements = (*_BASE_REQUIREMENTS, *_STAGE_REQUIREMENTS[stage.value])
+    if policy_family is not None and stage in (BindingStage.learning, BindingStage.inference):
+        prefix = f"learning.{policy_family}"
+        recipe = "training" if stage is BindingStage.learning else "policy_service"
+        requirements += (f"{prefix}.adapter", f"{prefix}.{recipe}")
     if binding.backend.kind == "simulation":
         requirements += _SIMULATION_REQUIREMENTS.get(stage.value, ())
     return tuple(dict.fromkeys(requirements))
@@ -375,9 +391,7 @@ def _resolve_source_reference(
     return candidate
 
 
-def _reference(
-    field: str, declared: str, path: Path, kind: ReferenceKind
-) -> ResolvedReference:
+def _reference(field: str, declared: str, path: Path, kind: ReferenceKind) -> ResolvedReference:
     digest = sha256_file(path) if kind == "file" else None
     return ResolvedReference(field, declared, path, kind, sha256=digest)
 
@@ -407,9 +421,7 @@ def _load_profile_documents(
         profile = profile_from_document(
             documents["robot"], schema_root, source=resolved["robot"][1]
         )
-        validate_bindings(
-            profile, documents["observation"], documents["action"], schema_root
-        )
+        validate_bindings(profile, documents["observation"], documents["action"], schema_root)
     except ContractError as error:
         raise BindingError("BINDING_SCHEMA", f"{source}: profiles: {error}") from error
     except OSError as error:
@@ -427,8 +439,12 @@ def _load_profile_documents(
                 "BINDING_SCHEMA", f"{source}: {field}: cannot hash document: {error}"
             ) from error
         references[field] = ResolvedReference(
-            field, declared, path, "file",
-            sha256=sha256_file(path), semantic_sha256=semantic_digest,
+            field,
+            declared,
+            path,
+            "file",
+            sha256=sha256_file(path),
+            semantic_sha256=semantic_digest,
         )
     return references
 
@@ -465,9 +481,7 @@ def _load(
     artifact_roots = _root_list(source, binding.artifact_roots, "artifact", binding_dir)
     source_reference_roots = (binding_dir, *source_roots)
 
-    references = _load_profile_documents(
-        source, binding, binding_dir, source_roots, schema_root
-    )
+    references = _load_profile_documents(source, binding, binding_dir, source_roots, schema_root)
 
     for name in _RECIPE_FIELDS:
         declared = getattr(binding.recipes, name)
@@ -475,16 +489,40 @@ def _load(
             continue
         field = f"recipes.{name}"
         path = _resolve_source_reference(
-            source, field, declared, kind="file",
-            roots=source_reference_roots, binding_dir=binding_dir,
+            source,
+            field,
+            declared,
+            kind="file",
+            roots=source_reference_roots,
+            binding_dir=binding_dir,
         )
         references[field] = _reference(field, declared, path, "file")
+
+    for family, spec in binding.learning.items():
+        for name in ("dataset", "training", "policy_service"):
+            declared = getattr(spec, name)
+            if declared is None:
+                continue
+            field = f"learning.{family}.{name}"
+            path = _resolve_source_reference(
+                source,
+                field,
+                declared,
+                kind="file",
+                roots=source_reference_roots,
+                binding_dir=binding_dir,
+            )
+            references[field] = _reference(field, declared, path, "file")
 
     for index, declared in enumerate(binding.interfaces.extension_ros):
         field = f"interfaces.extension_ros[{index}]"
         path = _resolve_source_reference(
-            source, field, declared, kind="directory",
-            roots=source_reference_roots, binding_dir=binding_dir,
+            source,
+            field,
+            declared,
+            kind="directory",
+            roots=source_reference_roots,
+            binding_dir=binding_dir,
         )
         references[field] = _reference(field, declared, path, "directory")
 

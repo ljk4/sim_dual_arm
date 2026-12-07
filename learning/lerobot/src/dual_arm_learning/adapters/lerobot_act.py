@@ -8,9 +8,8 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-
-from ..serving.types import PolicyError
-from .base import PolicyModelAdapter
+from policy_serving.adapter import PolicyModelAdapter
+from policy_serving.types import PolicyError
 
 
 def _vram_peak_mib() -> float | None:
@@ -65,7 +64,11 @@ class ActModelAdapter(PolicyModelAdapter):
         """ACT chunks have no model-side history; a fresh call is already reset."""
 
     def predict_raw_chunk(
-        self, rgb_images: dict[str, np.ndarray], joint_positions: np.ndarray
+        self,
+        rgb_images: dict[str, np.ndarray],
+        joint_positions: np.ndarray,
+        *,
+        task_text: str = "",
     ) -> np.ndarray:
         from ..training.bundle import predict_action_chunk
 

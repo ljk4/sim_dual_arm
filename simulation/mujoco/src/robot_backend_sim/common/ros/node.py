@@ -9,6 +9,7 @@ in :mod:`robot_backend_sim.common.ros.backend_cli`.
 
 from __future__ import annotations
 
+import json
 import math
 import threading
 import time
@@ -155,9 +156,13 @@ class BackendNode(Node):
         self._info_pub = self.create_publisher(BackendInfo, f"{self._root}/info", INFO_QOS)
         sensor_qos = RELIABLE_SENSOR_QOS if self.config.reliable_sensors else SENSOR_QOS
         self._state_pub = self.create_publisher(RobotState, f"{self._root}/state", sensor_qos)
-        self._visual_state_pub = self.create_publisher(
-            Float64MultiArray, f"{self._root}/visualization/mujoco_state", SENSOR_QOS
-        ) if self.config.visualization_enabled else None
+        self._visual_state_pub = (
+            self.create_publisher(
+                Float64MultiArray, f"{self._root}/visualization/mujoco_state", SENSOR_QOS
+            )
+            if self.config.visualization_enabled
+            else None
+        )
         self._camera_pubs = {
             camera.name: self.create_publisher(
                 CameraFrame, f"{self._root}/cameras/{camera.name}/frame", sensor_qos
@@ -466,6 +471,22 @@ class BackendNode(Node):
                 fault_reason="" if self._worker.fault is None else self._worker.fault.reason,
             )
         )
+        if capture.contact_force is not None:
+            self._emit(
+                "backend.observation.contact_force",
+                critical=True,
+                context=EventContext(
+                    episode_id=capture.context.episode_id or None,
+                    clock_epoch=capture.context.clock_epoch,
+                    sim_time_ns=capture.sim_time_ns,
+                ),
+                fields={
+                    "capture_seq": capture.capture_seq,
+                    "contact_force_json": json.dumps(
+                        capture.contact_force, allow_nan=False, separators=(",", ":")
+                    ),
+                },
+            )
 
     def _publish_visual_state(self, capture: object) -> None:
         """Publish one read-only full-physics snapshot for the optional viewer.

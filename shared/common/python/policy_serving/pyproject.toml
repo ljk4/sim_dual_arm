@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dual-arm-policy-serving"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+  "dual-arm-robot-contracts",
+  "dual-arm-run-logging",
+  "numpy>=1.26",
+  "Pillow>=10",
+  "pydantic>=2.0",
+  "grpcio>=1.60",
+  "protobuf>=4.25",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]

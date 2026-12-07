@@ -88,12 +88,18 @@ def test_unknown_field_and_invalid_mode_are_rejected(tmp_path):
         load_training_config(bad, ROOT)
 
 
-def test_encoder_contract_is_strict(tmp_path):
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [("rgb_encoder", {"vcodec": "h264"}), ("video_backend", "pyav"), ("encoder_threads", 4)],
+)
+def test_lossless_image_recipe_rejects_video_encoder_settings(tmp_path, key, value):
     document = yaml.safe_load((SCENARIO / "configs/learning/act_dataset.yaml").read_text())
-    document["lerobot"]["rgb_encoder"]["crf"] = 20
+    assert document["kinematics"] == "shared/robots/marvin/teleop.yaml"
+    assert set(document["lerobot"]) == {"source_revision", "image_writer_threads"}
+    document["lerobot"][key] = value
     bad = tmp_path / "bad-dataset.yaml"
     bad.write_text(yaml.safe_dump(document))
-    with pytest.raises(ConfigError, match="crf"):
+    with pytest.raises(ConfigError, match=key):
         load_dataset_config(bad, ROOT)
 
 
@@ -192,9 +198,7 @@ def test_training_recipe_rejects_removed_image_shift_field(tmp_path):
 def test_visual_augmentation_config_validation(tmp_path):
     base = yaml.safe_load((SCENARIO / "configs/learning/act_training.yaml").read_text())
     no_aug = dict(base)
-    no_aug["training"] = {
-        k: v for k, v in base["training"].items() if k != "visual_augmentation"
-    }
+    no_aug["training"] = {k: v for k, v in base["training"].items() if k != "visual_augmentation"}
     no_aug_path = tmp_path / "no-aug.yaml"
     no_aug_path.write_text(yaml.safe_dump(no_aug))
     assert load_training_config(no_aug_path, ROOT).visual_augmentation.enabled is False

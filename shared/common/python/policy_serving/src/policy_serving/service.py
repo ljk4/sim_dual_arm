@@ -16,10 +16,14 @@ from google.protobuf.message import Message
 from robot_contracts.io import canonical_sha256 as semantic_hash
 from robot_contracts.models import ContractError, RobotProfile, RunContext
 
-from ..adapters.base import PolicyModelAdapter
-from .config import PolicyServiceConfig
-from .pipeline import ChunkedPolicyPipeline, PipelineResult, PredictionBudget
-from .types import (
+from policy_serving.adapter import PolicyModelAdapter
+from policy_serving.config import PolicyServiceConfig
+from policy_serving.pipeline import (
+    ChunkedPolicyPipeline,
+    PipelineResult,
+    PredictionBudget,
+)
+from policy_serving.types import (
     PolicyError,
     ProviderCameraSample,
     ProviderInfo,
@@ -122,8 +126,6 @@ class PolicyService:
         prediction_directory: Path | None = None,
         prediction_max_bytes: int = 268435456,
     ) -> None:
-        if not isinstance(config, PolicyServiceConfig):
-            raise _bad("SCHEMA_MISMATCH", "config must be PolicyServiceConfig")
         self.config = config
         self.adapter = adapter
         self.prediction_directory = prediction_directory
@@ -138,7 +140,7 @@ class PolicyService:
         if not hasattr(self.adapter, "predict_raw_chunk"):
             raise _bad("PROVIDER_MISMATCH", "adapter must implement PolicyModelAdapter")
         if (
-            getattr(self.adapter, "policy_family", None) != "act"
+            getattr(self.adapter, "policy_family", None) != self.config.policy_family
             or getattr(self.adapter, "chunk_size", None) != self.config.chunk_size
             or getattr(self.adapter, "action_dim", None) != len(self.config.action_joint_names)
         ):
@@ -153,9 +155,7 @@ class PolicyService:
     def _policy_info_message(self) -> object:
         from dual_arm_policy import policy_pb2
 
-        fields = {
-            name: getattr(self.info, name) for name in self.info.__dataclass_fields__
-        }
+        fields = {name: getattr(self.info, name) for name in self.info.__dataclass_fields__}
         for name in ("state_joint_names", "action_joint_names", "required_camera_names"):
             fields[name] = list(fields[name])
         return policy_pb2.PolicyInfo(**fields)
@@ -300,6 +300,7 @@ class PolicyService:
                 observation_time_ns=observation.reference_robot_time_ns,
                 cameras=observation.cameras,
                 joint_positions=observation.joints.positions,
+                task_text=observation.task_text,
             )
         except PolicyError:
             raise
@@ -314,9 +315,7 @@ class PolicyService:
         )
         transform = getattr(self.adapter, "transform_prediction", None)
         if callable(transform):
-            prediction = transform(
-                session.session_id, request_id, context, observation, prediction
-            )
+            prediction = transform(session.session_id, request_id, context, observation, prediction)
         return prediction, pipeline_result
 
     def _reply(
@@ -416,6 +415,8 @@ class PolicyService:
         return session
 
     def _validate_observation(self, session: _Session, observation: object) -> ProviderObservation:
+        from dual_arm_policy import policy_pb2
+
         cfg = self.config
         if int(observation.observation_id) < 1:  # type: ignore[attr-defined]
             raise _bad("INVALID_OBSERVATION", "observation_id must be positive")
@@ -456,10 +457,19 @@ class PolicyService:
                 raise _bad("INVALID_OBSERVATION", f"{camera.camera_name}: capture time")
             if (int(camera.width), int(camera.height)) != (cfg.camera_width, cfg.camera_height):
                 raise _bad("INVALID_OBSERVATION", f"{camera.camera_name}: dimensions")
-            if int(camera.encoding) != 1:
-                raise _bad("INVALID_OBSERVATION", f"{camera.camera_name}: encoding is not RAW_RGB8")
+            if int(camera.encoding) not in (
+                policy_pb2.RAW_RGB8,
+                policy_pb2.PNG_RGB8,
+                policy_pb2.JPEG_RGB8,
+            ):
+                raise _bad(
+                    "INVALID_OBSERVATION", f"{camera.camera_name}: unsupported image encoding"
+                )
             payload = bytes(camera.payload)
-            if len(payload) != cfg.camera_width * cfg.camera_height * 3:
+            if (
+                int(camera.encoding) == policy_pb2.RAW_RGB8
+                and len(payload) != cfg.camera_width * cfg.camera_height * 3
+            ):
                 raise _bad("INVALID_OBSERVATION", f"{camera.camera_name}: RGB payload size")
             if not camera.frame_id:
                 raise _bad("INVALID_OBSERVATION", f"{camera.camera_name}: frame_id is empty")
@@ -468,10 +478,15 @@ class PolicyService:
             total_payload += len(payload)
             typed.append(
                 ProviderCameraSample(
-                    str(camera.camera_name), int(camera.frame_seq),
-                    int(camera.captured_at_robot_time_ns), str(camera.frame_id),
-                    str(camera.calibration_digest), int(camera.width), int(camera.height),
-                    int(camera.encoding), payload,
+                    str(camera.camera_name),
+                    int(camera.frame_seq),
+                    int(camera.captured_at_robot_time_ns),
+                    str(camera.frame_id),
+                    str(camera.calibration_digest),
+                    int(camera.width),
+                    int(camera.height),
+                    int(camera.encoding),
+                    payload,
                 )
             )
         if total_payload > cfg.max_message_bytes:
@@ -480,8 +495,11 @@ class PolicyService:
             int(observation.observation_id),
             reference,
             ProviderJointSample(
-                int(joints.state_seq), int(joints.captured_at_robot_time_ns),
-                names, positions, velocities,
+                int(joints.state_seq),
+                int(joints.captured_at_robot_time_ns),
+                names,
+                positions,
+                velocities,
             ),
             tuple(typed),
             str(observation.task_id),
@@ -519,7 +537,9 @@ class PolicyService:
             )
         for index, target in enumerate(targets):
             if target.time_from_observation_ns != (index + 1) * cfg.action_period_ns:
-                raise _bad("INVALID_PREDICTION", f"target[{index}] is off the configured action grid")
+                raise _bad(
+                    "INVALID_PREDICTION", f"target[{index}] is off the configured action grid"
+                )
             positions = tuple(target.positions)
             if len(positions) != len(cfg.action_joint_names):
                 raise _bad(

@@ -87,6 +87,9 @@ def make_export(
                 "observation_backend_time_ns": observation_ns,
                 "label_backend_time_ns": label_ns,
                 "observation_period_ns": label_ns - observation_ns,
+                "task_state_sample_backend_time_ns": observation_ns,
+                "reward": 1.0 if index == frames - 1 else 0.0,
+                "done": index == frames - 1,
                 "chunk_seq": 1,
                 "command_id": "command",
                 "started_backend_time_ns": start_ns,
@@ -161,9 +164,7 @@ def make_select(
     root: Path, config: DatasetConfig, *, first_frames: int = 61, episodes: int = 50
 ) -> Path:
     _, validation_count = config.split_counts(episodes)
-    validation_positions = set(
-        Random(0).sample(range(episodes), validation_count)
-    )
+    validation_positions = set(Random(0).sample(range(episodes), validation_count))
     selected: list[dict[str, Any]] = []
     for index in range(episodes):
         episode_id = f"synthetic-{index:03d}"

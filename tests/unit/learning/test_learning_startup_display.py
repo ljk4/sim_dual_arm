@@ -22,6 +22,7 @@ def test_learning_startup_prints_real_loaded_selection(robot, backend, task, fie
         task=task,
         recipe_field=field,
         stage="learning",
+        policy_family="act",
         project_root=root,
     )
     load = load_dataset_config if field == "dataset" else load_training_config
@@ -34,8 +35,8 @@ def test_learning_startup_prints_real_loaded_selection(robot, backend, task, fie
 
 
 def test_direct_service_config_reaches_loader_through_shared_mount(tmp_path, monkeypatch):
-    from dual_arm_learning.serving import cli as policy_service_cli
-    from dual_arm_learning.serving.config import PolicyConfigError
+    from dual_arm_learning import policy_cli as policy_service_cli
+    from policy_serving.config import PolicyConfigError
 
     app = tmp_path / "app"
     shared = tmp_path / "mounted-shared"
@@ -73,6 +74,7 @@ def test_training_data_root_override_uses_data_mount(monkeypatch):
         task="stack",
         recipe_field="training",
         stage="learning",
+        policy_family="act",
         project_root=root,
     )
     args = argparse.Namespace(

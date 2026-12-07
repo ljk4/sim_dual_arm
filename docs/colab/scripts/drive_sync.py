@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 
@@ -54,7 +55,9 @@ def create_context(
         raise RuntimeError("未找到 rclone，请先安装并配置好 Google Drive remote。")
 
     remote_root = rclone_remote.rstrip("/")
-    probe = subprocess.run(["rclone", "lsd", remote_root], check=False, capture_output=True, text=True)
+    probe = subprocess.run(
+        ["rclone", "lsd", remote_root], check=False, capture_output=True, text=True
+    )
     if probe.returncode != 0:
         raise RuntimeError(f"rclone 无法访问 {remote_root}:\n{probe.stderr}")
 
@@ -85,7 +88,9 @@ def _run_rclone(args: list[str], *, capture: bool = False) -> subprocess.Complet
 
 
 def _remote_files(remote_dir: str) -> set[str]:
-    res = subprocess.run(["rclone", "lsf", remote_dir, "--files-only"], check=False, capture_output=True, text=True)
+    res = subprocess.run(
+        ["rclone", "lsf", remote_dir, "--files-only"], check=False, capture_output=True, text=True
+    )
     if res.returncode != 0:
         return set()
     return {line.strip() for line in res.stdout.splitlines() if line.strip()}
@@ -120,33 +125,40 @@ def remote_file_modtimes(remote_dir: str) -> dict[str, datetime]:
         except ValueError:
             continue
         if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        modtimes[name] = dt.astimezone(timezone.utc)
+            dt = dt.replace(tzinfo=UTC)
+        modtimes[name] = dt.astimezone(UTC)
     return modtimes
 
 
 def list_remote_dirs(remote_dir: str) -> list[str]:
     """List immediate subdirectory names in a remote rclone directory."""
-    res = subprocess.run(["rclone", "lsf", remote_dir, "--dirs-only"], check=False, capture_output=True, text=True)
+    res = subprocess.run(
+        ["rclone", "lsf", remote_dir, "--dirs-only"], check=False, capture_output=True, text=True
+    )
     if res.returncode != 0:
         return []
     return sorted(line.strip().rstrip("/") for line in res.stdout.splitlines() if line.strip())
 
 
-def resolve_model_name(requested: str, candidates: list[str]) -> str:
-    """Resolve `'latest'` or an explicit `act_*` model directory name."""
-    act_dirs = sorted((name for name in candidates if name.startswith("act_")), reverse=True)
+def _model_names(candidates: list[str], *, policy_family: str) -> list[str]:
+    pattern = re.compile(re.escape(policy_family) + r"_\d{8}_\d{6}")
+    return sorted((name for name in candidates if pattern.fullmatch(name)), reverse=True)
+
+
+def resolve_model_name(requested: str, candidates: list[str], *, policy_family: str = "act") -> str:
+    """Resolve the latest or an explicit timestamped model of one policy family."""
+    model_dirs = _model_names(candidates, policy_family=policy_family)
     if requested == "latest":
-        if not act_dirs:
-            raise FileNotFoundError("未找到任何 act_* 模型目录。")
-        return act_dirs[0]
-    if requested not in candidates:
-        raise FileNotFoundError(f"未找到指定模型目录 {requested!r}，可选: {act_dirs}")
+        if not model_dirs:
+            raise FileNotFoundError(f"未找到任何 {policy_family}_<YYYYMMDD_HHMMSS> 模型目录。")
+        return model_dirs[0]
+    if requested not in model_dirs:
+        raise FileNotFoundError(f"未找到指定模型目录 {requested!r}，可选: {model_dirs}")
     return requested
 
 
-def show_status(ctx: SyncContext) -> None:
-    """Print read-only local and Google Drive inventory for datasets and ACT models."""
+def show_status(ctx: SyncContext, *, policy_family: str = "act") -> None:
+    """Print dataset and selected policy-family model inventories."""
     local_raw = ctx.local_task_dir / "datasets" / "raw"
     local_select = local_raw / "formal-select.json"
     local_ds = ctx.local_task_dir / "datasets" / "lerobot"
@@ -155,7 +167,8 @@ def show_status(ctx: SyncContext) -> None:
     if local_select.is_file():
         sel = json.loads(local_select.read_text(encoding="utf-8"))
         print(
-            f"  [raw]     {local_raw} | status={sel.get('status')} | qualified={sel.get('qualified')}"
+            f"  [raw]     {local_raw} | status={sel.get('status')} | "
+            f"qualified={sel.get('qualified')}"
         )
     else:
         print(f"  [raw]     (无) {local_select}")
@@ -173,16 +186,25 @@ def show_status(ctx: SyncContext) -> None:
         print(f"  [lerobot] (无) {local_ds}")
 
     print("\n=== 云端数据集 ===")
-    res = subprocess.run(["rclone", "lsl", f"{ctx.remote_task_dir}/datasets"], check=False, capture_output=True, text=True)
+    res = subprocess.run(
+        ["rclone", "lsl", f"{ctx.remote_task_dir}/datasets"],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
     print(res.stdout.strip() or "  (空或不存在)")
 
     print("\n=== 本地模型 ===")
     local_models_dir = ctx.local_task_dir / "models"
-    local_models = (
-        sorted((p for p in local_models_dir.iterdir() if p.is_dir()), key=lambda p: p.name, reverse=True)
+    local_model_names = (
+        _model_names(
+            [p.name for p in local_models_dir.iterdir() if p.is_dir()],
+            policy_family=policy_family,
+        )
         if local_models_dir.is_dir()
         else []
     )
+    local_models = [local_models_dir / name for name in local_model_names]
     if local_models:
         for p in local_models:
             sf = p / "model.safetensors"
@@ -192,7 +214,9 @@ def show_status(ctx: SyncContext) -> None:
         print("  (无)")
 
     print("\n=== 云端模型 ===")
-    remote_models = sorted((d for d in list_remote_dirs(f"{ctx.remote_task_dir}/models") if d.startswith("act_")), reverse=True)
+    remote_models = _model_names(
+        list_remote_dirs(f"{ctx.remote_task_dir}/models"), policy_family=policy_family
+    )
     if remote_models:
         for name in remote_models:
             print(f"  - {name}")
@@ -221,7 +245,10 @@ def _resolve_local_attempt_dir(attempt_dir_str: str, repo_root: Path, raw_root: 
 
 
 def upload_raw_dataset(ctx: SyncContext) -> None:
-    """Pack `formal-select.json` and each qualified `<attempt>/export` (skipping MCAP) and upload."""
+    (
+        """Pack `formal-select.json` and each qualified `<attempt>/export` """
+        """(skipping MCAP) and upload."""
+    )
     raw_root = (ctx.local_task_dir / "datasets" / "raw").resolve()
     select_file = raw_root / "formal-select.json"
     if not select_file.is_file():
@@ -333,7 +360,9 @@ def upload_dataset(ctx: SyncContext) -> None:
 
     try:
         print(f"正在打包数据集: {local_lerobot} -> {tmp_tar}")
-        subprocess.run(["tar", "-C", str(local_datasets), "-cf", str(tmp_tar), "lerobot"], check=True)
+        subprocess.run(
+            ["tar", "-C", str(local_datasets), "-cf", str(tmp_tar), "lerobot"], check=True
+        )
         size_mb = tmp_tar.stat().st_size / (1024 * 1024)
         print(f"打包完成 ({size_mb:.2f} MiB)，开始上传至 {remote_archive}...")
         _run_rclone(["mkdir", f"{ctx.remote_task_dir}/datasets"])
@@ -379,7 +408,16 @@ def download_dataset(ctx: SyncContext, *, overwrite_local: bool = False) -> Path
         elif "manifest.json" in _remote_files(f"{remote_datasets}/lerobot"):
             extracted_root = staging_dir / "lerobot"
             print(f"未找到 {ctx.dataset_archive}，改用远端已解压目录: {remote_datasets}/lerobot")
-            _run_rclone(["copy", f"{remote_datasets}/lerobot", str(extracted_root), "--transfers", "8", "--progress"])
+            _run_rclone(
+                [
+                    "copy",
+                    f"{remote_datasets}/lerobot",
+                    str(extracted_root),
+                    "--transfers",
+                    "8",
+                    "--progress",
+                ]
+            )
         else:
             raise FileNotFoundError(
                 f"在 {remote_datasets} 未找到 {ctx.dataset_archive} 或 lerobot/manifest.json，"
@@ -417,12 +455,13 @@ def download_model(
     ctx: SyncContext,
     *,
     model_name: str = "latest",
+    policy_family: str = "act",
     sync_training_logs: bool = True,
     overwrite_local: bool = False,
 ) -> Path:
-    """Download an ACT model directory (and optionally training logs) from Google Drive."""
+    """Download one policy-family model directory and optional training logs."""
     remote_models = list_remote_dirs(f"{ctx.remote_task_dir}/models")
-    chosen = resolve_model_name(model_name, remote_models)
+    chosen = resolve_model_name(model_name, remote_models, policy_family=policy_family)
 
     local_model = ctx.local_task_dir / "models" / chosen
     if local_model.exists() and not overwrite_local:
@@ -449,7 +488,16 @@ def download_model(
     if sync_training_logs and chosen in list_remote_dirs(f"{ctx.remote_task_dir}/logs/training"):
         local_log = ctx.local_task_dir / "logs" / "training" / chosen
         local_log.mkdir(parents=True, exist_ok=True)
-        _run_rclone(["copy", f"{ctx.remote_task_dir}/logs/training/{chosen}", str(local_log), "--transfers", "4", "--progress"])
+        _run_rclone(
+            [
+                "copy",
+                f"{ctx.remote_task_dir}/logs/training/{chosen}",
+                str(local_log),
+                "--transfers",
+                "4",
+                "--progress",
+            ]
+        )
         print(f"训练日志已同步: {local_log}")
 
     print(f"模型下载完成: {local_model}")
@@ -467,12 +515,17 @@ def upload_model(
     ctx: SyncContext,
     *,
     model_name: str = "latest",
+    policy_family: str = "act",
     sync_training_logs: bool = True,
 ) -> None:
-    """Upload a local ACT model directory (and optionally training logs) to Google Drive."""
+    """Upload one policy-family model directory and optional training logs."""
     local_models_dir = ctx.local_task_dir / "models"
-    local_dirs = sorted(p.name for p in local_models_dir.iterdir() if p.is_dir()) if local_models_dir.is_dir() else []
-    chosen = resolve_model_name(model_name, local_dirs)
+    local_dirs = (
+        sorted(p.name for p in local_models_dir.iterdir() if p.is_dir())
+        if local_models_dir.is_dir()
+        else []
+    )
+    chosen = resolve_model_name(model_name, local_dirs, policy_family=policy_family)
     local_model = local_models_dir / chosen
     if not (local_model / "model.safetensors").is_file():
         raise FileNotFoundError(f"本地模型目录缺少 model.safetensors: {local_model}")

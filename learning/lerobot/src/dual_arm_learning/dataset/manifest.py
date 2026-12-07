@@ -82,10 +82,20 @@ def _write_split(
     progress: ConsoleProgress | None = None,
     progress_label: str = "",
 ) -> None:
-    from lerobot.configs.video import RGBEncoderConfig
     from lerobot.datasets.lerobot_dataset import LeRobotDataset
+    from robot_teleop.config import load_teleop_settings
+    from robot_teleop.kinematics import EndEffectorKinematics
 
-    features = config.feature_spec()
+    has_force = "contact_force" in episodes[0].rows[0]["_vectors"]
+    features = config.feature_spec(contact_force=has_force)
+    # LeRobot stores task_index while recording; the final Parquet also carries text.
+    features.pop("task")
+    kinematics = EndEffectorKinematics(load_teleop_settings(config.kinematics_path), joint_names)
+    features["observation.ee_pose"]["names"] = [
+        f"{arm}.{axis}"
+        for arm in kinematics.arm_names
+        for axis in ("x", "y", "z", "rx", "ry", "rz")
+    ]
     for key in _NORMALIZED_VECTOR_FEATURES:
         features[key]["names"] = list(joint_names)
     for camera in config.camera_names:
@@ -96,17 +106,8 @@ def _write_split(
         fps=config.fps,
         features=features,
         robot_type=profile_id,
-        use_videos=True,
-        video_backend=config.video_backend,
-        rgb_encoder=RGBEncoderConfig(
-            vcodec=config.rgb_encoder.vcodec,
-            g=config.rgb_encoder.g,
-            crf=config.rgb_encoder.crf,
-            preset=config.rgb_encoder.preset,
-        ),
-        video_files_size_in_mb=_SHARD_SIZE_MB,
+        use_videos=False,
         data_files_size_in_mb=_SHARD_SIZE_MB,
-        encoder_threads=config.encoder_threads,
         image_writer_threads=config.image_writer_threads,
     )
     try:
@@ -130,7 +131,21 @@ def _write_split(
                     "source.episode_index": np.asarray([episode.global_index], dtype=np.int64),
                     "source.seed": np.asarray([episode.seed], dtype=np.int64),
                     "task": config.task_text,
+                    "observation.ee_pose": np.asarray(
+                        [
+                            value
+                            for pose in kinematics.poses(row["_vectors"]["measured"]).values()
+                            for value in pose
+                        ],
+                        dtype=np.float32,
+                    ),
+                    "reward": np.asarray([row["reward"]], dtype=np.float32),
+                    "done": np.asarray([row["done"]], dtype=np.bool_),
                 }
+                if has_force:
+                    frame["observation.contact_force"] = row["_vectors"]["contact_force"].astype(
+                        np.float32
+                    )
                 for camera in config.camera_names:
                     entry = row["rgb"][camera]
                     with Image.open(episode.export_dir / entry["path"]) as image:
@@ -140,14 +155,17 @@ def _write_split(
                         frame[f"observation.images.{camera}"] = np.asarray(image, dtype=np.uint8)
                 dataset.add_frame(frame)
             if progress is not None:
-                progress.detail(f"{progress_label}第 {episode_index + 1} 条 · 编码视频")
-            dataset.save_episode(parallel_encoding=True)
+                progress.detail(f"{progress_label}第 {episode_index + 1} 条 · 写入无损图像")
+            dataset.save_episode()
             if progress is not None:
                 progress.advance()
     finally:
         if progress is not None:
             progress.detail("整理数据集文件")
         dataset.finalize()
+    from .parquet import finalize_lossless_parquet
+
+    finalize_lossless_parquet(root, task_text=config.task_text, max_bytes=_SHARD_SIZE_MB * 1024**2)
     _write_vector_statistics(root)
 
 
@@ -213,7 +231,6 @@ def _write_processors(temp: Path, output_name: str, config: DatasetConfig) -> No
     train_dataset = LeRobotDataset(
         repo_id=f"local/{output_name}-train",
         root=temp / "train",
-        video_backend=config.video_backend,
     )
     stats = train_dataset.meta.stats
     if not stats or "action" not in stats:
@@ -281,6 +298,13 @@ def _manifest_body(
     selection: dict[str, Any] | None = None,
     overrides: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    from robot_contracts.contact_force import (
+        CONTACT_FORCE_AXES,
+        CONTACT_FORCE_FRAME,
+        CONTACT_FORCE_ORDER,
+        CONTACT_FORCE_UNIT,
+    )
+
     manifest = {
         "status": "complete",
         "synthetic": bool(synthetic),
@@ -319,13 +343,8 @@ def _manifest_body(
         "lerobot": {
             "source_revision": config.lerobot_source_revision,
             "source_archive_sha256": source_archive_sha256(config),
-            "rgb_encoder": {
-                "vcodec": config.rgb_encoder.vcodec,
-                "g": config.rgb_encoder.g,
-                "crf": config.rgb_encoder.crf,
-                "preset": config.rgb_encoder.preset,
-            },
-            "video_backend": config.video_backend,
+            "image_encoding": "PNG_RGB8",
+            "data_file_max_bytes": _SHARD_SIZE_MB * 1024**2,
             "fps": config.fps,
             "chunk_size": config.chunk_size,
             "action_lead_ns": config.action_lead_ns,
@@ -334,6 +353,22 @@ def _manifest_body(
         "processors": {
             "root": "processors",
             "training_stats_only": True,
+        },
+        "diagnostics": {
+            "kinematics": str(config.kinematics_path),
+            "ee_pose_representation": "urdf_fk_xyz_rotvec_in_root",
+            "reward": "one_on_recorded_success_terminal_transition_else_zero",
+            "done": "recorded_task_terminal_at_action_label_time",
+            "contact_force": {
+                "frame": CONTACT_FORCE_FRAME,
+                "unit": CONTACT_FORCE_UNIT,
+                "fingers": [f"{side}.finger{index}" for side, index in CONTACT_FORCE_ORDER],
+                "axes": list(CONTACT_FORCE_AXES),
+                "x_component": "signed_closing_axis",
+                "sample_time": "observation.backend_time_ns",
+            }
+            if "contact_force" in train_eps[0].rows[0]["_vectors"]
+            else None,
         },
     }
     if selection is not None:

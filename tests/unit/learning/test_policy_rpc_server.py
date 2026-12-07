@@ -7,8 +7,8 @@ pytest.importorskip("grpc")
 pb2 = pytest.importorskip("dual_arm_policy.policy_pb2")
 grpc = pytest.importorskip("grpc")
 pb2_grpc = pytest.importorskip("dual_arm_policy.policy_pb2_grpc")
-from dual_arm_learning.serving.server import PolicyServer  # noqa: E402
 from fake_provider import FakeProvider, load_fake_config  # noqa: E402
+from policy_serving.server import PolicyServer  # noqa: E402
 
 
 def test_real_grpc_server_uses_the_generated_descriptor():

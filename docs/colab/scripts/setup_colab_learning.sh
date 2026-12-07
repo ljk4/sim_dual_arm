@@ -270,6 +270,7 @@ uv pip install --python "$VENV_PYTHON" \
   "pyarrow>=21.0.0,<30.0.0" \
   "av>=15.0.0,<16.0.0" \
   "jsonlines>=4.0.0,<5.0.0" \
+  "transformers==5.5.4" "sentencepiece==0.2.3" \
   pydantic pyyaml jsonschema pillow matplotlib safetensors grpcio grpcio-tools
 
 # 4. Generate Policy SDK and write .env.learning
@@ -296,7 +297,7 @@ export HF_HUB_OFFLINE=1
 export HF_DATASETS_OFFLINE=1
 export TRANSFORMERS_OFFLINE=1
 export PATH="$UV_INSTALL_DIR:\$PATH"
-export PYTHONPATH="$REPO_ROOT/learning/lerobot/src:$REPO_ROOT/shared/common/python/run_logging/src:$REPO_ROOT/shared/common/python/contracts/src:$LEROBOT_DIR/src:$SDK_OUTPUT"
+export PYTHONPATH="$REPO_ROOT/learning/lerobot/src:$REPO_ROOT/shared/common/python/run_logging/src:$REPO_ROOT/shared/common/python/contracts/src:$REPO_ROOT/shared/common/python/policy_serving/src:$REPO_ROOT/shared/common/python/teleop/src:$LEROBOT_DIR/src:$SDK_OUTPUT"
 EOF
 
 # 5. Self-check
