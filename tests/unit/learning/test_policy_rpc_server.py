@@ -32,3 +32,19 @@ def test_real_grpc_server_uses_the_generated_descriptor():
     finally:
         server.stop(0.2)
         channel.close()
+
+
+def test_real_grpc_listener_rejects_duplicate_port():
+    config, settings = load_fake_config(ROOT / "tests/fakes/policy/fake_policy.yaml")
+    first = PolicyServer(config.model_copy(update={"port": 0}), FakeProvider(config, settings))
+    port = first.start()
+    try:
+        with pytest.raises(RuntimeError, match="bind|绑定"):
+            PolicyServer(config.model_copy(update={"port": port}), FakeProvider(config, settings))
+        with grpc.insecure_channel(f"127.0.0.1:{port}") as channel:
+            info = pb2_grpc.PolicyServiceStub(channel).GetPolicyInfo(
+                pb2.GetPolicyInfoRequest(), timeout=2.0,
+            )
+            assert info.ready
+    finally:
+        first.stop(0.2)

@@ -19,7 +19,7 @@
          │ (若预测异常 → 查训练管线；预测趋势与真值吻合 ↓)
 [Step 3: 推理执行侧隔离与闭环追踪]
    ├── 逐层比对同一观测时间戳下的动作流：
-   │   raw_act → admitted → execution_targets → FollowerReference → ExecutionFeedback
+   │   raw → postprocessed → admitted → FollowerReference → ExecutionFeedback
    └── 定位 ActionWindow 选窗、transition_retiming 整形、Runtime 轨迹生成与 MotionRuntime 跟踪中的拦截点
          │ (解除执行器误拒、速度过冲与等待死锁后，观察物理终态 ↓)
 [Step 4: 仿真物理环境与评价器边界对齐]

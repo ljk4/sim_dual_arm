@@ -30,8 +30,11 @@ from dual_arm_learning.adapters.lerobot_act import (  # noqa: E402
 from dual_arm_learning.policy_config import load_policy_config  # noqa: E402
 from dual_arm_learning.training.bundle import deployment_summary  # noqa: E402
 from policy_serving.config import (  # noqa: E402
+    CameraMask,
+    PreprocessConfig,
     PolicyConfigError,
     PolicyServiceConfig,
+    TemporalEnsembleStep,
 )
 from policy_serving.images import decode_rgb  # noqa: E402
 from policy_serving.pipeline import ChunkedPolicyPipeline  # noqa: E402
@@ -76,14 +79,16 @@ def plain(config: PolicyServiceConfig) -> PolicyServiceConfig:
             "max_prediction_corrections": {},
             "soft_prediction_corrections": {},
             "max_consecutive_soft_overruns": 0,
-            "temporal_ensemble_coeff": None,
+            "postprocess": (),
         }
     )
 
 
 def fused(config: PolicyServiceConfig, coefficient: float = 0.01) -> PolicyServiceConfig:
     """Enable the provider-side ensemble independently of the recipe default."""
-    return config.model_copy(update={"temporal_ensemble_coeff": coefficient})
+    return config.model_copy(update={
+        "postprocess": (TemporalEnsembleStep(type="temporal_ensemble", coeff=coefficient),),
+    })
 
 
 def profile(bundle: Path) -> dict:
@@ -616,9 +621,8 @@ def test_startup_failure_leaves_structured_artifact(tmp_path):
 
 
 def test_temporal_ensemble_is_off_by_default(bundle):
-    assert PolicyServiceConfig.model_fields["temporal_ensemble_coeff"].default is None
-    pipeline = ChunkedPolicyPipeline(RecordingModel(bundle), plain(settings_for(bundle)))
-    assert pipeline._ensemble is None
+    assert PolicyServiceConfig.model_fields["postprocess"].default == ()
+    assert plain(settings_for(bundle)).postprocess == ()
 
 
 def test_temporal_ensemble_fuses_admitted_history_and_records_npz(bundle, tmp_path):
@@ -645,13 +649,14 @@ def test_temporal_ensemble_fuses_admitted_history_and_records_npz(bundle, tmp_pa
 
     executed = second.targets
     with np.load(artifact_path(directory, "s1:p2"), allow_pickle=False) as stored:
-        raw = stored["raw_act"]
+        raw = stored["raw"]
         admitted = stored["admitted"]
         for axis in (7, 15):
             np.testing.assert_allclose(raw[:, axis], config.joint_upper_bounds[axis] + 0.003)
             np.testing.assert_allclose(admitted[:, axis], config.joint_upper_bounds[axis])
-        np.testing.assert_allclose(stored["correction"], admitted - raw)
-        np.testing.assert_array_equal(stored["execution_targets"], executed)
+        np.testing.assert_allclose(stored["raw_correction"][:, (7, 15)], -0.003, atol=1e-8)
+        np.testing.assert_allclose(stored["correction"], admitted - stored["postprocessed"])
+        np.testing.assert_array_equal(stored["admitted"], executed)
         np.testing.assert_array_equal(stored["ensemble_counts"][:58], 2)
         np.testing.assert_array_equal(stored["ensemble_counts"][58:], 1)
         np.testing.assert_array_equal(stored["history_observation_ids"], [1])
@@ -833,7 +838,7 @@ def test_real_recipe_quota_reaches_the_pipeline_and_legal_chunks_are_unchanged(b
     )
     assert np.array_equal(legal.targets, legal.raw)
     with np.load(artifact_path(directory, "s1:legal"), allow_pickle=False) as stored:
-        np.testing.assert_array_equal(stored["raw_act"], legal.raw)
+        np.testing.assert_array_equal(stored["raw"], legal.raw)
         np.testing.assert_array_equal(stored["admitted"], legal.admitted)
         assert not stored["correction"].any() and bool(stored["accepted"])
 
@@ -878,7 +883,7 @@ def test_named_axis_is_projected_in_both_signs_within_its_own_quota(bundle, tmp_
     assert positive.admitted[:, axis].min() == upper[axis]
     assert positive.correction[0, axis] == pytest.approx(-0.0062, abs=1e-6)
     with np.load(artifact_path(directory, "s1:positive"), allow_pickle=False) as stored:
-        np.testing.assert_array_equal(stored["raw_act"], positive.raw)
+        np.testing.assert_array_equal(stored["raw"], positive.raw)
         np.testing.assert_array_equal(stored["admitted"], positive.admitted)
         np.testing.assert_array_equal(stored["correction"], positive.admitted - positive.raw)
 
@@ -925,9 +930,9 @@ def test_over_quota_in_the_final_unselected_point_still_rejects_the_chunk(bundle
         )
     with np.load(artifact_path(directory, "s1:tail"), allow_pickle=False) as stored:
         assert not bool(stored["accepted"])
-        assert stored["raw_act"][-1, axis] == pytest.approx(3.5)
-        np.testing.assert_array_equal(stored["correction"], stored["admitted"] - stored["raw_act"])
-        assert "execution_targets" not in stored.files
+        assert stored["raw"][-1, axis] == pytest.approx(3.5)
+        np.testing.assert_array_equal(stored["correction"], stored["admitted"] - stored["raw"])
+        assert stored["postprocessed"].shape == (0, 16)
 
 
 def test_policy_service_returns_only_profile_bounded_targets_after_projection(bundle, tmp_path):
@@ -1024,8 +1029,8 @@ def test_quota_rejection_cannot_be_hidden_by_temporal_averaging(bundle, tmp_path
         )
     with np.load(artifact_path(directory, "s1:p2"), allow_pickle=False) as stored:
         assert not bool(stored["accepted"])
-        assert stored["raw_act"][0, axis] == pytest.approx(out_of_range)
-        assert "execution_targets" not in stored.files
+        assert stored["raw"][0, axis] == pytest.approx(out_of_range)
+        assert stored["postprocessed"].shape == (0, 16)
 
     third = pipeline.predict(
         identity="s1:p3",
@@ -1039,7 +1044,7 @@ def test_quota_rejection_cannot_be_hidden_by_temporal_averaging(bundle, tmp_path
         np.testing.assert_array_equal(stored["ensemble_counts"][:56], 2)
         np.testing.assert_array_equal(stored["ensemble_counts"][56:], 1)
         np.testing.assert_array_equal(stored["history_observation_ids"], [1])
-        np.testing.assert_array_equal(stored["execution_targets"], third.targets)
+        np.testing.assert_array_equal(stored["admitted"], third.targets)
 
 
 def test_rejected_raw_is_not_hidden_or_added_to_temporal_history(bundle, tmp_path):
@@ -1065,7 +1070,7 @@ def test_rejected_raw_is_not_hidden_or_added_to_temporal_history(bundle, tmp_pat
         )
     with np.load(artifact_path(directory, "s1:p2"), allow_pickle=False) as stored:
         assert not bool(stored["accepted"])
-        assert "execution_targets" not in stored.files
+        assert stored["postprocessed"].shape == (0, 16)
     third = pipeline.predict(
         identity="s1:p3",
         observation_id=3,
@@ -1079,3 +1084,32 @@ def test_rejected_raw_is_not_hidden_or_added_to_temporal_history(bundle, tmp_pat
         np.testing.assert_array_equal(stored["ensemble_counts"][56:], 1)
         np.testing.assert_array_equal(stored["history_observation_ids"], [1])
         np.testing.assert_array_equal(stored["history_observation_time_ns"], [1_000_000_000])
+
+
+
+def test_camera_mask_and_request_cache_do_not_reinfer_or_publish_history_twice(bundle, tmp_path):
+    config = fused(settings_for(bundle))
+    masked = config.camera_names[0]
+    config = config.model_copy(update={
+        "preprocess": PreprocessConfig(mask_cameras=(CameraMask(camera_name=masked, mode="zero"),)),
+    })
+    model = RecordingModel(bundle)
+    service = PolicyService(config, model, prediction_directory=tmp_path)
+    ctx = context(config)
+    session_id = service.open_session(open_request(config, ctx)).session_id
+
+    def request(index):
+        return pb2.PredictRequest(
+            session_id=session_id, request_id=f"predict-{index}",
+            context=pb2.RunContext(**ctx.model_dump(mode="python")),
+            observation=pb2_observation(config, bundle, index, 1_000_000_000 + index * PERIOD_NS),
+        )
+
+    first = request(1)
+    expected = service.predict(first)
+    assert service.predict(first) == expected and model.calls == 1
+    assert model.last_images[masked].dtype == np.float32 and not model.last_images[masked].any()
+    assert model.last_images[config.camera_names[1]][0, 0, 0] == 1.0
+    service.predict(request(2))
+    with np.load(artifact_path(tmp_path, f"{session_id}:predict-2"), allow_pickle=False) as stored:
+        np.testing.assert_array_equal(stored["history_observation_ids"], [1])

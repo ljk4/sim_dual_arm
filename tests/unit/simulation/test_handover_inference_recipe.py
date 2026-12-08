@@ -148,7 +148,7 @@ def test_marvin_binding_declares_learning_and_policy_recipes():
         (SCENARIO / learning["policy_service"]).read_text(encoding="utf-8")
     )
     assert policy_service["service"]["test_only"] is False
-    assert policy_service["model"]["temporal_ensemble_coeff"] is None
+    assert policy_service["model"]["postprocess"] == []
 
 
 def test_marvin_learning_recipe_declares_per_axis_correction_quotas():

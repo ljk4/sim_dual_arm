@@ -110,8 +110,9 @@ def observation_from_exact(
     exact: object,
     profile: RobotProfile,
     policy: PolicyConfig,
+    required_camera_names: tuple[str, ...] | None = None,
 ) -> PolicyObservation:
-    """Copy one exact capture; never synthesise a newer observation ID."""
+    """Pack only required cameras from one full exact capture, leaving it unmodified."""
     from dual_arm_policy import policy_pb2
 
     started = time.monotonic_ns()
@@ -141,8 +142,14 @@ def observation_from_exact(
             "POLICY_OBSERVATION_MISMATCH",
             f"capture velocities width {len(velocities)} != {expected_dim}",
         )
+    try:
+        required = profile.select_cameras(
+            profile.camera_names if required_camera_names is None else required_camera_names
+        )
+    except ValueError as error:
+        raise ContractError("POLICY_OBSERVATION_MISMATCH", str(error)) from error
     cameras: list[PolicyCameraSample] = []
-    for camera in profile.cameras:
+    for camera in required:
         frame = frames[camera.name].payload
         image = frame.image
         if (image.width, image.height) != (camera.width, camera.height):
@@ -222,6 +229,7 @@ class PolicyClient:
         self.model_bundle_digest = ""
         self.processor_digest = ""
         self.info_checked = False
+        self.required_camera_names: tuple[str, ...] | None = None
         self.requests = 0
 
     # ------------------------------------------------------------- transport
@@ -275,6 +283,7 @@ class PolicyClient:
                 "processor_digest": self.processor_digest,
                 "test_only": bool(info.test_only),
                 "chunk_size": int(info.chunk_size),
+                "required_camera_names": ",".join(self.required_camera_names or ()),
                 "action_period_ns": int(info.action_period_ns),
             },
         )
@@ -293,8 +302,6 @@ class PolicyClient:
             raise ContractError("POLICY_INFO_MISMATCH", "info.model_bundle_digest differs")
         if self.processor_digest and processor_digest != self.processor_digest:
             raise ContractError("POLICY_INFO_MISMATCH", "info.processor_digest differs")
-        self.model_bundle_digest = model_digest
-        self.processor_digest = processor_digest
         expected = (
             ("observation_schema_hash", self.policy.observation_schema_hash),
             ("action_schema_hash", self.policy.action_schema_hash),
@@ -310,8 +317,13 @@ class PolicyClient:
             raise ContractError("POLICY_INFO_MISMATCH", "state joint order differs")
         if tuple(info.action_joint_names) != self.profile.joint_names:
             raise ContractError("POLICY_INFO_MISMATCH", "action joint order differs")
-        if tuple(info.required_camera_names) != self.profile.camera_names:
-            raise ContractError("POLICY_INFO_MISMATCH", "camera order differs")
+        cameras = tuple(info.required_camera_names)
+        try:
+            self.profile.select_cameras(cameras)
+        except ValueError as error:
+            raise ContractError("POLICY_INFO_MISMATCH", str(error)) from error
+        if self.required_camera_names is not None and cameras != self.required_camera_names:
+            raise ContractError("POLICY_INFO_MISMATCH", "required camera order differs from handshake")
         if not bool(info.ready):
             raise ContractError("POLICY_NOT_READY", "service is not ready")
         test_only = bool(info.test_only)
@@ -322,6 +334,9 @@ class PolicyClient:
                 "TEST_POLICY_REJECTED",
                 "runtime config does not allow a test-only policy",
             )
+        self.model_bundle_digest = model_digest
+        self.processor_digest = processor_digest
+        self.required_camera_names = cameras
 
     def _rpc(self, name: str, request: object, timeout_s: float) -> object:
         if self._stub is None:
@@ -382,6 +397,9 @@ class PolicyClient:
     def open(self, context: RunContext, open_request_id: str) -> str:
         from dual_arm_policy import policy_pb2
 
+        if self.required_camera_names is None:
+            raise ContractError("POLICY_NOT_CONNECTED", "GetPolicyInfo has not selected model cameras")
+
         request = policy_pb2.OpenSessionRequest(
             context=_context_message(context),
             model_bundle_digest=self.model_bundle_digest,
@@ -438,6 +456,10 @@ class PolicyClient:
     ) -> PolicyPrediction:
         from dual_arm_policy import policy_pb2
 
+        if self.required_camera_names is None or tuple(
+            camera.camera_name for camera in observation.cameras
+        ) != self.required_camera_names:
+            raise ContractError("POLICY_OBSERVATION_MISMATCH", "cameras differ from policy handshake")
         started = time.monotonic_ns()
         message = policy_pb2.Observation(
             observation_id=observation.observation_id,

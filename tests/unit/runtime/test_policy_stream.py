@@ -136,6 +136,7 @@ class _Client:
     def __init__(self, policy, profile):
         self.policy = policy
         self.profile = profile
+        self.required_camera_names = profile.camera_names
 
     def predict(self, context, session_id, request_id, observation, deadline_s=None):
         times = tuple((index + 1) * 50_000_000 for index in range(60))

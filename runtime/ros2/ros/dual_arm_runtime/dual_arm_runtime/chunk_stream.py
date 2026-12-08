@@ -97,7 +97,9 @@ class PolicyTargetSource:
         effective_context = context or self._context or observation.context
         if effective_context is None:
             raise ContractError("STREAM_NOT_STARTED", "policy warm-up has no context")
-        policy_observation = observation_from_exact(observation, self.client.profile, self.policy)
+        policy_observation = observation_from_exact(
+            observation, self.client.profile, self.policy, self.client.required_camera_names
+        )
         self.client.predict(
             effective_context,
             self.client.session_id,
@@ -152,7 +154,9 @@ class PolicyTargetSource:
         del handoff_time_ns
         if self._context is None:
             raise ContractError("STREAM_NOT_STARTED", "policy source has no context")
-        policy_observation = observation_from_exact(observation, self.client.profile, self.policy)
+        policy_observation = observation_from_exact(
+            observation, self.client.profile, self.policy, self.client.required_camera_names
+        )
         reply: PolicyPrediction = self.client.predict(
             self._context,
             self.client.session_id,

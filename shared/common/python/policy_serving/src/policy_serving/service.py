@@ -113,6 +113,7 @@ class _Session:
     reset_cache: OrderedDict[str, tuple[str, object]] = field(default_factory=OrderedDict)
     last_observation_id: int = 0
     predictions: int = 0
+    closed: bool = False
 
 
 class PolicyService:
@@ -262,22 +263,24 @@ class PolicyService:
             raise _bad("SCHEMA_MISMATCH", f"robot profile is invalid: {error}") from error
         if robot.joint_names != cfg.joint_names:
             raise _bad("SCHEMA_MISMATCH", "robot profile joint order differs")
-        if robot.camera_names != cfg.camera_names:
-            raise _bad("SCHEMA_MISMATCH", "robot profile camera order differs")
-        for camera in robot.cameras:
+        try:
+            required = robot.select_cameras(cfg.camera_names)
+        except ValueError as error:
+            raise _bad("SCHEMA_MISMATCH", str(error)) from error
+        for camera in required:
             if (camera.width, camera.height) != (cfg.camera_width, cfg.camera_height):
                 raise _bad("SCHEMA_MISMATCH", f"profile camera {camera.name} dimensions differ")
             if not camera.calibration_digest:
                 raise _bad("SCHEMA_MISMATCH", f"profile camera {camera.name} lacks a digest")
         if tuple(observation.get("joint_names", ())) != cfg.joint_names:
             raise _bad("SCHEMA_MISMATCH", "observation schema joint order differs")
-        if tuple(observation.get("camera_names", ())) != cfg.camera_names:
-            raise _bad("SCHEMA_MISMATCH", "observation schema camera order differs")
+        if tuple(observation.get("camera_names", ())) != robot.camera_names:
+            raise _bad("SCHEMA_MISMATCH", "observation schema camera order differs from full profile")
         if tuple(action.get("joint_names", ())) != cfg.action_joint_names:
             raise _bad("SCHEMA_MISMATCH", "action schema joint order differs")
         if action.get("command_space") != cfg.command_space:
             raise _bad("SCHEMA_MISMATCH", "action schema command space differs")
-        return {camera.name: camera.calibration_digest for camera in robot.cameras}
+        return {camera.name: camera.calibration_digest for camera in required}
 
     def _run_pipeline(
         self,
@@ -314,7 +317,8 @@ class PolicyService:
             pipeline_result, session.session_id, request_id, context, observation
         )
         transform = getattr(self.adapter, "transform_prediction", None)
-        if callable(transform):
+        # Only explicit test services may inject malformed reply envelopes.
+        if self.config.test_only and callable(transform):
             prediction = transform(session.session_id, request_id, context, observation, prediction)
         return prediction, pipeline_result
 
@@ -354,6 +358,8 @@ class PolicyService:
             raise _bad("INVALID_REQUEST", "request_id must not be empty")
         context = _context_value(request.context)  # type: ignore[attr-defined]
         with session.lock:
+            if session.closed:
+                raise _bad("UNKNOWN_SESSION", "session is closed")
             if context != session.context:
                 raise _bad("STALE_CONTEXT", "predict context differs from the open session")
             observation = self._validate_observation(session, request.observation)  # type: ignore[attr-defined]
@@ -566,14 +572,16 @@ class PolicyService:
             raise _bad("INVALID_REQUEST", "reset_id must not be empty")
         context = _context_value(request.new_context)  # type: ignore[attr-defined]
         with session.lock:
-            if len(session.reset_cache) >= self.config.max_request_cache:
-                session.reset_cache.popitem(last=False)
+            if session.closed:
+                raise _bad("UNKNOWN_SESSION", "session is closed")
             cached = session.reset_cache.get(reset_id)
             if cached is not None:
                 digest, reply = cached
                 if digest != _payload_digest(request):  # type: ignore[arg-type]
                     raise _bad("REQUEST_ID_CONFLICT", "reset_id content differs")
                 return reply
+            if len(session.reset_cache) >= self.config.max_request_cache:
+                session.reset_cache.popitem(last=False)
             if context.robot_profile_hash != self.info.robot_profile_hash:
                 raise _bad("STALE_CONTEXT", "reset robot profile differs")
             if context.clock_epoch < session.context.clock_epoch:
@@ -601,9 +609,13 @@ class PolicyService:
         with self._lock:
             session = self._sessions.pop(session_id, None)
         if session is not None:
-            close_hook = getattr(self.adapter, "close", None)
-            if callable(close_hook):
-                with session.lock:
+            with session.lock:
+                session.closed = True
+                session.pipeline.clear_session_state()
+                session.request_cache.clear()
+                session.reset_cache.clear()
+                close_hook = getattr(self.adapter, "close", None)
+                if callable(close_hook):
                     close_hook(session.session_id)
         return policy_pb2.CloseSessionReply(session_id=session_id, closed=True)
 

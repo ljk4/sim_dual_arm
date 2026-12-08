@@ -24,7 +24,8 @@ _MODEL_KEYS = (
     "max_prediction_corrections",
     "soft_prediction_corrections",
     "max_consecutive_soft_overruns",
-    "temporal_ensemble_coeff",
+    "preprocess",
+    "postprocess",
 )
 
 
@@ -83,6 +84,10 @@ def parse_policy_recipe(
     service, model = document.get("service"), document.get("model", {})
     if not isinstance(service, dict) or not isinstance(model, dict):
         raise PolicyConfigError(str(path), "service/model", "must be mappings")
+    if "temporal_ensemble_coeff" in model:
+        raise PolicyConfigError(
+            str(path), "model.temporal_ensemble_coeff", "use model.postprocess with type temporal_ensemble"
+        )
     if strict:
         for section, unknown in (
             ("recipe", document.keys() - {"model", "service", "logging"}),
@@ -145,7 +150,12 @@ def resolve_policy_contract(values: dict[str, Any]) -> dict[str, Any]:
     except ContractError as error:
         raise PolicyConfigError("<profile>", str(error)) from error
     names = profile.joint_names
-    cameras = profile.camera_names
+    cameras = observation_schema.get("cameras")
+    _check(isinstance(cameras, (list, tuple)), "model observation schema lacks the camera name list")
+    try:
+        required = profile.select_cameras(cameras)
+    except ValueError as error:
+        raise PolicyConfigError("<model>", str(error)) from error
     state_dim = len(names)
     units = tuple(joint.unit for joint in profile.joints)
     _check(
@@ -155,11 +165,10 @@ def resolve_policy_contract(values: dict[str, Any]) -> dict[str, Any]:
         and tuple(action_schema.get("units", ())) == units,
         "model joint order/physical units differ from the RobotProfile",
     )
-    _check(bool(profile.cameras), "profile must declare at least one camera")
-    width, height = profile.cameras[0].width, profile.cameras[0].height
+    width, height = required[0].width, required[0].height
     _check(
-        all((camera.width, camera.height) == (width, height) for camera in profile.cameras),
-        "profile cameras must share identical RGB dimensions",
+        all((camera.width, camera.height) == (width, height) for camera in required),
+        "required profile cameras must share identical RGB dimensions",
     )
     chunk_size = int(action_schema["chunk_size"])
     period_ns = int(action_schema["action_lead_ns"])
@@ -172,7 +181,6 @@ def resolve_policy_contract(values: dict[str, Any]) -> dict[str, Any]:
     )
     _check(
         observation_schema.get("state_dim") == state_dim
-        and tuple(observation_schema.get("cameras", ())) == cameras
         and (observation_schema.get("image_width"), observation_schema.get("image_height"))
         == (width, height),
         "model observation schema differs from the RobotProfile joints/cameras/resolution",
@@ -191,6 +199,11 @@ def resolve_policy_contract(values: dict[str, Any]) -> dict[str, Any]:
     _check(
         tuple(observation.get("joint_names", ())) == names,
         "observation_schema: joint order differs",
+    )
+
+    _check(
+        tuple(observation.get("camera_names", ())) == profile.camera_names,
+        "observation_schema: camera order differs from full RobotProfile",
     )
 
     model_digest = sha256_file(model_file)
@@ -212,7 +225,7 @@ def resolve_policy_contract(values: dict[str, Any]) -> dict[str, Any]:
         "joint_lower_bounds": tuple(joint.minimum for joint in profile.joints),
         "joint_upper_bounds": tuple(joint.maximum for joint in profile.joints),
         "action_joint_names": names,
-        "camera_names": cameras,
+        "camera_names": tuple(camera.name for camera in required),
         "camera_width": width,
         "camera_height": height,
         "action_period_ns": period_ns,

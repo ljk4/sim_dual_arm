@@ -1,19 +1,32 @@
 """Compression changes wire bytes while retaining one exact robot capture identity."""
 
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 from pydantic import ValidationError
+from scenario_fixtures import MARVIN_SHARED_PROFILES
 
 pb2 = pytest.importorskip("dual_arm_policy.policy_pb2")
 
-from dual_arm_runtime.policy_client import observation_from_exact  # noqa: E402
+from dual_arm_runtime.policy_client import PolicyClient, observation_from_exact  # noqa: E402
 from dual_arm_runtime.runtime_config import PolicyConfig, load_runtime_configuration  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[3]
 CONFIG = ROOT / "tests/fixtures/simulation/policy_unit.yaml"
+
+
+def _documents():
+    return [
+        json.loads(path.read_text(encoding="utf-8"))
+        for path in (
+            ROOT / "shared/scenarios/marvin/mujoco/stack/profiles/robot/profile.json",
+            MARVIN_SHARED_PROFILES / "observations/marvin_rgb_joint.json",
+            MARVIN_SHARED_PROFILES / "actions/marvin_joint_position.json",
+        )
+    ]
 
 
 def _exact_capture(profile):
@@ -101,3 +114,84 @@ def test_policy_image_config_rejects_unknown_encodings_and_invalid_quality(field
     document[field] = value
     with pytest.raises(ValidationError, match=field):
         PolicyConfig.model_validate(document)
+
+
+
+def test_camera_subset_round_trip_uses_only_policy_payload_and_keeps_full_capture(profile):
+    from fake_provider import FakeProvider, load_fake_config
+    from policy_serving.service import PolicyService
+    from robot_contracts.models import RunContext
+
+    runtime = load_runtime_configuration(CONFIG, ROOT).recipe.policy
+    cfg, settings = load_fake_config(ROOT / "tests/fakes/policy/fake_policy.yaml")
+    chosen = (profile.camera_names[-1], profile.camera_names[0])
+    cfg = cfg.model_copy(update={"camera_names": chosen})
+    provider = FakeProvider(cfg, settings)
+    service = PolicyService(cfg, provider)
+    client = PolicyClient(runtime, profile, *_documents())
+    requests = {}
+
+    def record_open(request, timeout):
+        requests["open"] = request
+        return service.open_session(request)
+
+    def record_prediction(request, timeout):
+        requests["predict"] = request
+        return service.predict(request)
+
+    client._stub = SimpleNamespace(
+        OpenSession=record_open, Predict=record_prediction,
+        CloseSession=lambda request, timeout: service.close_session(request),
+    )
+    client._validate_info(service.info_reply())
+    context = RunContext(profile.robot_id, profile.digest, "backend", "clock", 1, "episode", 1)
+    exact = _exact_capture(profile)
+    # No mutation of the complete input capture that remains available to the recorder.
+    frames = exact.frames.copy()
+    try:
+        client.open(context, "subset-open")
+        encoded = observation_from_exact(exact, profile, runtime, client.required_camera_names)
+        result = client.predict(context, client.session_id, "subset-infer", encoded)
+        assert result.observation_id == encoded.observation_id
+        assert tuple(exact.frames) == profile.camera_names
+        assert exact.frames == frames
+        assert tuple(camera.camera_name for camera in requests["predict"].observation.cameras) == chosen
+        assert tuple(json.loads(requests["open"].observation_schema_json)["camera_names"]) == profile.camera_names
+        assert sum(len(camera.payload) for camera in encoded.cameras) < sum(
+            len(frame.payload.image.data) for frame in frames.values()
+        )
+    finally:
+        client.close()
+
+
+@pytest.mark.parametrize("mode", ["empty", "duplicate", "unknown", "changed_order"])
+def test_get_info_and_open_pin_camera_order_and_reject_bad_subsets(profile, mode):
+    from fake_provider import load_fake_config
+    from dataclasses import asdict
+    from policy_serving.types import ProviderInfo
+    from robot_contracts.models import ContractError, RunContext
+
+    runtime = load_runtime_configuration(CONFIG, ROOT).recipe.policy
+    cfg, _ = load_fake_config(ROOT / "tests/fakes/policy/fake_policy.yaml")
+    full = profile.camera_names
+    chosen = (full[-1], full[0])
+    cfg = cfg.model_copy(update={"camera_names": chosen})
+    fields = asdict(ProviderInfo.from_config(cfg))
+    client = PolicyClient(runtime, profile, *_documents())
+    invalid = {"empty": (), "duplicate": (full[0], full[0]),
+               "unknown": ("not_in_profile",), "changed_order": chosen[::-1]}[mode]
+    if mode == "changed_order":
+        client._validate_info(pb2.PolicyInfo(**fields))
+        fields["required_camera_names"] = invalid
+        client._stub = SimpleNamespace(OpenSession=lambda request, timeout: pb2.OpenSessionReply(
+            context=request.context, policy=pb2.PolicyInfo(**fields), session_id="reordered",
+        ))
+        ctx = RunContext(profile.robot_id, profile.digest, "backend", "clock", 1, "episode", 1)
+        with pytest.raises(ContractError, match="camera order"):
+            client.open(ctx, "changed")
+        assert client.required_camera_names == chosen and client.session_id == ""
+    else:
+        fields["required_camera_names"] = invalid
+        with pytest.raises(ContractError, match="camera"):
+            client._validate_info(pb2.PolicyInfo(**fields))
+        assert client.required_camera_names is None

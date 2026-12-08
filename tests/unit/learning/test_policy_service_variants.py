@@ -76,7 +76,8 @@ def test_variant_loads_by_short_name_and_keeps_cli_and_binding(service, monkeypa
                     profile, tree.service_recipe.parent / "variants"
                 ),
                 "device": "cuda",
-                "temporal_ensemble_coeff": None,
+                "preprocess": {"mask_cameras": [{"camera_name": "cam_high", "mode": "mean"}]},
+                "postprocess": [{"type": "temporal_ensemble", "coeff": 0.2}],
             },
         },
     )
@@ -99,7 +100,8 @@ def test_variant_loads_by_short_name_and_keeps_cli_and_binding(service, monkeypa
     assert config.device == "cpu"
     assert config.model_path == model.resolve()
     assert config.robot_profile_path == profile.resolve()
-    assert config.temporal_ensemble_coeff is None
+    assert config.preprocess.mask_cameras[0].mode == "mean"
+    assert config.postprocess[0].coeff == 0.2
     assert captured["logs"] == logs
     snapshot = captured["snapshot"]
     assert snapshot["service"]["port"] == 50123
@@ -250,3 +252,74 @@ def test_direct_config_rejects_latest_before_loading(tmp_path, monkeypatch, caps
     assert error.value.code == 2
     assert "--config cannot be combined with --latest" in capsys.readouterr().err
     assert not (tmp_path / "logs").exists()
+
+
+@pytest.mark.parametrize("value", ["0", "65536", "-1", "not-a-port", "7.5"])
+def test_port_outside_listener_range_is_rejected_by_cli(value, capsys):
+    with pytest.raises(SystemExit) as error:
+        policy_cli.parse_arguments(["--port", value])
+    assert error.value.code == 2
+    assert "port must be an integer in 1..65535" in capsys.readouterr().err
+
+
+def test_scenario_port_wins_variant_and_separates_same_second_logs(service, monkeypatch, capsys):
+    tree, _, args, existing_logs = service
+    args = args[:args.index("--run-id")]
+    _variant(tree, {"service": {"port": 50100}})
+    monkeypatch.setattr(policy_cli.time, "strftime", lambda _: "20261208_120000")
+    launches = []
+
+    class Adapter:
+        def summary(self):
+            return {}
+
+    def capture(config, _adapter, **kwargs):
+        launches.append((config, kwargs["log_directory"], kwargs["run_id"], kwargs["snapshot"]))
+        return 0
+
+    monkeypatch.setattr(policy_cli, "load_act_adapter", lambda config: Adapter())
+    monkeypatch.setattr(policy_cli, "serve_forever", capture)
+    for port in ("50101", "50102"):
+        assert policy_cli.main([*args, "--variant", "preview", "--port", port]) == 0
+    assert policy_cli.main([*args, "--variant", "preview"]) == 0
+    startup = capsys.readouterr().out
+    for (config, logs, run_id, snapshot), port in zip(launches, (50101, 50102, 50100), strict=True):
+        assert config.port == port
+        assert snapshot["service"]["port"] == port
+        suffix = f"_p{port}" if port != 50100 else ""
+        assert run_id == f"policy_20261208_120000{suffix}"
+        assert logs == existing_logs.parent / run_id
+        if port != 50100:
+            assert snapshot["overrides"]["port"] == {"value": port, "source": "argument"}
+        else:
+            assert "port" not in snapshot.get("overrides", {})
+        assert f"{config.bind_address}:{port}" in startup
+
+
+@pytest.mark.parametrize("port", ["1", "65535"])
+def test_direct_recipe_accepts_port_endpoints_and_records_the_override(service, monkeypatch, port):
+    tree, model, _, _ = service
+    launches = []
+
+    class Adapter:
+        def summary(self):
+            return {}
+
+    def capture(config, _adapter, **kwargs):
+        launches.append((config, kwargs["snapshot"], kwargs["log_directory"]))
+        return 0
+
+    monkeypatch.setattr(policy_cli, "load_act_adapter", lambda config: Adapter())
+    monkeypatch.setattr(policy_cli, "serve_forever", capture)
+    logs = tree.repo / "direct-logs"
+    assert policy_cli.main([
+        "--config", str(tree.service_recipe),
+        "--model", str(model),
+        "--port", port,
+        "--output-dir", str(logs),
+        "--robot-profile", str(tree.scenario.root / "profiles" / "robot.json"),
+    ]) == 0
+    config, snapshot, actual_logs = launches[0]
+    assert config.port == snapshot["service"]["port"] == int(port)
+    assert snapshot["overrides"]["port"] == {"value": int(port), "source": "argument"}
+    assert actual_logs == logs

@@ -32,6 +32,10 @@ def admit_action_chunk(
     """Project named axes to the profile bounds and enforce Tier-1/Tier-2 overrun limits."""
     original = np.asarray(raw, dtype=np.float64)
     admitted = original.copy()
+    if original.ndim != 2 or original.shape[0] < 1 or original.shape[1] != len(names):
+        return Admission(admitted, np.zeros_like(original), False, "invalid action chunk shape")
+    if not np.isfinite(original).all():
+        return Admission(admitted, np.zeros_like(original), False, "non-finite action chunk")
     hard_reason = ""
     soft_reason = ""
     soft_map = soft_corrections or {}
@@ -66,15 +70,16 @@ def save_prediction(
     *,
     bytes_used: int,
     max_bytes: int,
-    execution_targets=None,
+    postprocessed,
+    raw_correction=None,
     ensemble_counts=None,
     history_observation_ids=None,
     history_observation_time_ns=None,
     fsync: bool = False,
 ) -> tuple[Path, int]:
-    """Atomically save raw/admitted arrays; never put tensors in ordinary logs."""
+    """Atomically save the three prediction stages and their admission evidence."""
     extras = {
-        "execution_targets": execution_targets,
+        "raw_correction": raw_correction,
         "ensemble_counts": ensemble_counts,
         "history_observation_ids": history_observation_ids,
         "history_observation_time_ns": history_observation_time_ns,
@@ -89,7 +94,8 @@ def save_prediction(
         with temporary.open("xb") as stream:
             np.savez_compressed(
                 stream,
-                raw_act=np.asarray(raw),
+                raw=np.asarray(raw),
+                postprocessed=np.asarray(postprocessed),
                 admitted=decision.positions,
                 correction=decision.correction,
                 accepted=decision.accepted,

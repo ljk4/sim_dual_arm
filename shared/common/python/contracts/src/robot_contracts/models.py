@@ -101,6 +101,21 @@ class RobotProfile(StrictContractModel):
     camera_names = property(lambda self: tuple(camera.name for camera in self.cameras))
     initial_positions = property(lambda self: tuple(joint.initial for joint in self.joints))
 
+    def select_cameras(self, names: Sequence[str]) -> tuple[CameraSpec, ...]:
+        """Select a nonempty, unique subset in the requested order."""
+        if (
+            isinstance(names, str)
+            or not names
+            or any(not isinstance(name, str) or not name for name in names)
+            or len(set(names)) != len(names)
+        ):
+            raise ValueError("required camera names must be nonempty and unique")
+        by_name = {camera.name: camera for camera in self.cameras}
+        unknown = set(names) - by_name.keys()
+        if unknown:
+            raise ValueError(f"required cameras not in RobotProfile: {', '.join(sorted(unknown))}")
+        return tuple(by_name[name] for name in names)
+
     @property
     def coordinated_axis_groups(self) -> tuple[tuple[int, ...], ...]:
         """Group revolute manipulator joints by side prefix; linear axes stay independent."""

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import asdict
 from pathlib import Path
-from typing import Annotated, Any, ClassVar
+from typing import Annotated, Any, ClassVar, Literal
 
 from pydantic import BeforeValidator, Field, field_validator, model_validator
 from robot_contracts import validation as rv
@@ -20,6 +20,74 @@ FloatVector = Annotated[
     tuple[rv.StrictFloat, ...], BeforeValidator(rv.as_tuple), Field(min_length=1)
 ]
 NameTuple = Annotated[tuple[rv.SafeIdStr, ...], BeforeValidator(rv.as_tuple), Field(min_length=1)]
+
+
+class CameraMask(rv.StrictMappingModel):
+    camera_name: rv.SafeIdStr
+    mode: Literal["zero", "mean", "noise"]
+    seed: rv.NonNegativeInt | None = None
+
+    @model_validator(mode="after")
+    def _noise_seed(self) -> CameraMask:
+        if (self.mode == "noise") != (self.seed is not None):
+            raise rv.contract_error("seed", "an explicit seed is required for noise and only used there")
+        return self
+
+
+class PreprocessConfig(rv.StrictMappingModel):
+    mask_cameras: Annotated[tuple[CameraMask, ...], BeforeValidator(rv.as_tuple)] = ()
+
+
+class TemporalEnsembleStep(rv.StrictMappingModel):
+    type: Literal["temporal_ensemble"]
+    coeff: Annotated[rv.StrictFloat, Field(ge=0.0, le=1.0)]
+
+
+class BoundaryBlendStep(rv.StrictMappingModel):
+    type: Literal["boundary_blend"]
+    steps: rv.PositiveInt
+
+
+class LowpassEmaStep(rv.StrictMappingModel):
+    type: Literal["lowpass_ema"]
+    alpha: Annotated[rv.PositiveFloat, Field(le=1.0)]
+    joint_names: Annotated[tuple[rv.SafeIdStr, ...], BeforeValidator(rv.as_tuple)] = ()
+
+
+class GripperHysteresisStep(rv.StrictMappingModel):
+    type: Literal["gripper_hysteresis"]
+    joint_names: NameTuple
+    close_threshold: rv.StrictFloat
+    open_threshold: rv.StrictFloat
+    close_target: rv.StrictFloat
+    open_target: rv.StrictFloat
+
+    @model_validator(mode="after")
+    def _levels(self) -> GripperHysteresisStep:
+        if not self.close_target <= self.close_threshold < self.open_threshold <= self.open_target:
+            raise rv.contract_error(
+                "gripper_hysteresis",
+                "requires close_target <= close_threshold < open_threshold <= open_target",
+            )
+        return self
+
+
+class DeltaClampStep(rv.StrictMappingModel):
+    type: Literal["delta_clamp"]
+    joint_names: NameTuple
+    max_step_si: dict[rv.SafeIdStr, rv.PositiveFloat]
+
+    @model_validator(mode="after")
+    def _limits(self) -> DeltaClampStep:
+        if set(self.joint_names) != set(self.max_step_si):
+            raise rv.contract_error("max_step_si", "requires exactly one SI step limit for each joint_names entry")
+        return self
+
+
+PostprocessStep = Annotated[
+    TemporalEnsembleStep | BoundaryBlendStep | LowpassEmaStep | GripperHysteresisStep | DeltaClampStep,
+    Field(discriminator="type"),
+]
 
 
 class PolicyServiceConfig(rv.StrictMappingModel):
@@ -64,7 +132,8 @@ class PolicyServiceConfig(rv.StrictMappingModel):
     max_prediction_corrections: dict[str, rv.NonNegativeFloat] = Field(default_factory=dict)
     soft_prediction_corrections: dict[str, rv.NonNegativeFloat] = Field(default_factory=dict)
     max_consecutive_soft_overruns: Annotated[int, Field(strict=True, ge=0, le=10)] = 0
-    temporal_ensemble_coeff: rv.StrictFloat | None = None
+    preprocess: PreprocessConfig = Field(default_factory=PreprocessConfig)
+    postprocess: Annotated[tuple[PostprocessStep, ...], BeforeValidator(rv.as_tuple)] = ()
 
     @field_validator("logging", mode="before")
     @classmethod
@@ -98,10 +167,31 @@ class PolicyServiceConfig(rv.StrictMappingModel):
                     f"{axis}: soft limit {soft_limit:g} must be >= "
                     f"max_prediction_corrections {hard_quota:g}",
                 )
-        if self.temporal_ensemble_coeff is not None and not (
-            0.0 <= self.temporal_ensemble_coeff <= 1.0
-        ):
-            raise rv.contract_error("temporal_ensemble_coeff", "must be in [0, 1]")
+        if len(set(self.camera_names)) != len(self.camera_names):
+            raise rv.contract_error("camera_names", "camera names must be unique")
+        masks = tuple(mask.camera_name for mask in self.preprocess.mask_cameras)
+        if len(set(masks)) != len(masks) or not set(masks) <= set(self.camera_names):
+            raise rv.contract_error("preprocess.mask_cameras", "requires unique cameras from the model")
+        if sum(isinstance(step, TemporalEnsembleStep) for step in self.postprocess) > 1:
+            raise rv.contract_error(
+                "postprocess", "temporal_ensemble may appear at most once for unambiguous prediction diagnostics"
+            )
+        for index, step in enumerate(self.postprocess):
+            location = f"postprocess.{index}"
+            if isinstance(step, BoundaryBlendStep) and step.steps > self.chunk_size:
+                raise rv.contract_error(f"{location}.steps", "must not exceed chunk_size")
+            if isinstance(step, (LowpassEmaStep, GripperHysteresisStep, DeltaClampStep)):
+                axes = step.joint_names
+                if len(set(axes)) != len(axes) or not set(axes) <= set(self.action_joint_names):
+                    raise rv.contract_error(f"{location}.joint_names", "requires unique action axes")
+            if isinstance(step, GripperHysteresisStep):
+                for axis in step.joint_names:
+                    pos = self.action_joint_names.index(axis)
+                    if not (
+                        self.joint_lower_bounds[pos] <= step.close_target
+                        and step.open_target <= self.joint_upper_bounds[pos]
+                    ):
+                        raise rv.contract_error(location, f"{axis}: gripper targets exceed hard limits")
         return self
 
     @property

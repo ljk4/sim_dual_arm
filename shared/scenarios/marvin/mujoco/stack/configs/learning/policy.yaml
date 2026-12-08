@@ -15,7 +15,9 @@ model:
     right_joint6: 0.02
     right_joint7: 0.02
   max_consecutive_soft_overruns: 2
-  temporal_ensemble_coeff: null
+  preprocess:
+    mask_cameras: []
+  postprocess: []
 
 service:
   bind_address: 127.0.0.1

@@ -390,3 +390,98 @@ def test_bad_camera_payload_and_old_context_are_rejected():
                 observation=observation(config),
             )
         )
+
+
+
+def test_rpc_hysteresis_state_is_per_session_and_retries_do_not_advance(monkeypatch):
+    from policy_serving.config import GripperHysteresisStep
+
+    config, settings = load_fake_config(CONFIG)
+    axis_name = config.joint_names[-1]
+    axis = config.joint_names.index(axis_name)
+    step = GripperHysteresisStep(
+        type="gripper_hysteresis", joint_names=(axis_name,), close_threshold=0.02,
+        open_threshold=0.06, close_target=0.01, open_target=0.07,
+    )
+    config = config.model_copy(update={"postprocess": (step,), "max_request_cache": 1})
+    adapter = FakeProvider(config, settings)
+    command = 0.01
+    calls = 0
+
+    def predict_raw(images, state, *, task_text=""):
+        nonlocal calls
+        calls += 1
+        bounded = np.clip(
+            state.astype(np.float64), config.joint_lower_bounds, config.joint_upper_bounds,
+        )
+        targets = np.tile(bounded, (config.chunk_size, 1))
+        targets[:, axis] = command
+        return targets
+
+    monkeypatch.setattr(adapter, "predict_raw_chunk", predict_raw)
+    service = PolicyService(config, adapter)
+    left_context, right_context = context(config), context(config, episode_id="episode-right")
+    left = service.open_session(open_request(config, left_context)).session_id
+    right = service.open_session(open_request(config, right_context, "open-right")).session_id
+
+    def request(session, ctx, obs_id, key):
+        observed = observation(config, reference_ns=1_000_000_000 + obs_id * config.action_period_ns)
+        observed.observation_id = obs_id
+        observed.joints.positions[axis] = 0.07
+        return pb2.PredictRequest(
+            session_id=session, request_id=key, context=ctx, observation=observed,
+        )
+
+    first = request(left, left_context, 1, "initial-left")
+    assert service.predict(first).action.targets[0].positions[axis] == pytest.approx(0.01)
+    command = 0.04
+    assert service.predict(first).action.targets[0].positions[axis] == pytest.approx(0.01)
+    assert calls == 1
+    assert service.predict(request(right, right_context, 1, "initial-right")).action.targets[0].positions[
+        axis
+    ] == pytest.approx(0.07)
+    assert service.predict(request(left, left_context, 2, "continue-left")).action.targets[0].positions[
+        axis
+    ] == pytest.approx(0.01)
+
+    new = context(config, clock_epoch=2)
+    reset = pb2.ResetSessionRequest(session_id=left, reset_id="reset-left", new_context=new)
+    service.reset_session(reset)
+    command = 0.01
+    service.predict(request(left, new, 1, "close-after-reset"))
+    service.reset_session(reset)  # Only the cached reply, even when max_request_cache == 1.
+    command = 0.04
+    assert service.predict(request(left, new, 2, "continue-after-reset")).action.targets[0].positions[
+        axis
+    ] == pytest.approx(0.01)
+
+    retained = service._session(left)  # Simulate a request that got its pointer before CloseSession.
+    service.close_session(pb2.CloseSessionRequest(session_id=left))
+    assert not retained.request_cache and not retained.reset_cache
+    service.close_session(pb2.CloseSessionRequest(session_id=right))
+    monkeypatch.setattr(service, "_session", lambda _: retained)
+    with pytest.raises(PolicyError, match="UNKNOWN_SESSION"):
+        service.predict(request(left, new, 3, "queued-after-close"))
+
+
+def test_non_test_service_does_not_offer_a_post_admission_reply_hook(monkeypatch):
+    config, settings = load_fake_config(CONFIG)
+    config = config.model_copy(update={"test_only": False})
+    adapter = FakeProvider(config, settings)
+    touched = []
+
+    def forbidden(*args):
+        touched.append(args)
+        raise AssertionError("a production reply cannot be changed after admission")
+
+    monkeypatch.setattr(adapter, "transform_prediction", forbidden)
+    service = PolicyService(config, adapter)
+    ctx = context(config)
+    opened = service.open_session(open_request(config, ctx))
+    reply = service.predict(pb2.PredictRequest(
+        session_id=opened.session_id, request_id="production-shape",
+        context=ctx, observation=observation(config),
+    ))
+    assert not touched
+    assert len(reply.action.targets) == config.chunk_size
+    service.close_session(pb2.CloseSessionRequest(session_id=opened.session_id))

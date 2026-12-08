@@ -79,6 +79,16 @@ def _scalar_fields(value: dict[str, object]) -> dict[str, object]:
     }
 
 
+def _port_number(value: str) -> int:
+    try:
+        port = int(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("port must be an integer in 1..65535") from error
+    if not 1 <= port <= 65535:
+        raise argparse.ArgumentTypeError("port must be an integer in 1..65535")
+    return port
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=None, help="direct policy recipe path")
@@ -93,6 +103,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--task", help="task id for --robot/--backend")
     parser.add_argument("--policy-family", choices=("act", "pi05"), default="act")
+    parser.add_argument("--port", type=_port_number, help="override the policy service listening port")
     parser.add_argument("--tokenizer-dir", type=Path, help="local Pi05 tokenizer directory")
     parser.add_argument("--num-inference-steps", type=int, default=None)
     parser.add_argument("--compile-model", action="store_true")
@@ -172,8 +183,9 @@ def _snapshot(
     return record
 
 
-def _default_run_id() -> str:
-    return f"policy_{time.strftime('%Y%m%d_%H%M%S')}"
+def _default_run_id(port: int | None = None) -> str:
+    base = f"policy_{time.strftime('%Y%m%d_%H%M%S')}"
+    return base if port is None else f"{base}_p{port}"
 
 
 def _serve(
@@ -346,7 +358,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--shared-root requires --robot/--backend/--task")
     if args.latest and target is None:
         parser.error("--latest requires --robot/--backend/--task")
-    args.run_id = args.run_id or os.environ.get("ACT_RUN_ID") or _default_run_id()
+    args.run_id = args.run_id or os.environ.get("ACT_RUN_ID") or _default_run_id(args.port)
     if args.output_dir is None:
         env_output_dir = os.environ.get("ACT_OUTPUT_DIR")
         if env_output_dir:
@@ -426,6 +438,9 @@ def main(argv: list[str] | None = None) -> int:
             )
         if config.model_path is None and not config.test_only:
             raise ModelError("--model is required for a non-test policy service")
+        if args.port is not None:
+            config = config.model_copy(update={"port": args.port})
+            overrides["port"] = {"value": args.port, "source": "argument"}
         stage = "load_warm"
         print("=== 策略推理服务启动 ===", flush=True)
         if selection is not None:

@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import socket
 import subprocess
 import time
 from pathlib import Path
@@ -238,3 +239,52 @@ def _service_smoke(fixture, ids, packages, debug):
                     except subprocess.TimeoutExpired:
                         process.kill()
                         process.wait(timeout=5)
+    _parallel_port_smoke(argv, env, fixture, ids, packages, debug)
+
+
+def _parallel_port_smoke(argv, env, fixture, ids, packages, debug):
+    import grpc
+
+    # Reserve two distinct ports in this container's private network namespace.
+    with socket.socket() as first, socket.socket() as second:
+        for sock in (first, second):
+            sock.bind(("127.0.0.1", 0))
+        ports = [sock.getsockname()[1] for sock in (first, second)]
+    env = env | {"ACT_OUTPUT_DIR": "", "ACT_RUN_ID": ""}
+    logs_root = fixture.repo / "output" / "/".join(ids) / "logs" / "policy-service"
+    running = {}
+    model = packages["trim_static"]
+    try:
+        for port in ports:
+            trace = debug / f"serve-port-{port}.log"
+            with trace.open("w") as output:
+                running[port] = subprocess.Popen(
+                    [*argv, "--model", model.name, "--port", str(port)],
+                    cwd=ROOT, env=env, stdout=output, stderr=subprocess.STDOUT,
+                )
+        for port, process in running.items():
+            trace = debug / f"serve-port-{port}.log"
+            listening = f"listening on 127.0.0.1:{port}"
+            deadline = time.monotonic() + 35
+            while process.poll() is None and time.monotonic() < deadline:
+                if listening in trace.read_text():
+                    break
+                time.sleep(0.1)
+            assert listening in trace.read_text(), trace.read_text()
+            with grpc.insecure_channel(f"127.0.0.1:{port}") as channel:
+                grpc.channel_ready_future(channel).result(timeout=5)
+            (log_dir,) = logs_root.glob(f"*_p{port}")
+            saved = json.loads((log_dir / "resolved_contract.json").read_text())
+            assert saved["service"]["port"] == port
+            assert saved["overrides"]["port"] == {"value": port, "source": "argument"}
+        assert all(process.poll() is None for process in running.values())
+    finally:
+        for process in running.values():
+            if process.poll() is None:
+                process.terminate()
+        for process in running.values():
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)

@@ -23,7 +23,9 @@ model:
     left_gripper_width: 0.03
     right_gripper_width: 0.03
   max_consecutive_soft_overruns: 2
-  temporal_ensemble_coeff: null
+  preprocess:
+    mask_cameras: []
+  postprocess: []
 
 service:
   bind_address: 127.0.0.1

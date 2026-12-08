@@ -31,7 +31,7 @@ STREAM_CONFIG = ROOT / "shared/scenarios/marvin/mujoco/stack/profiles/control/ma
 def _isolate_observation_codec(monkeypatch):
     """Keep this admission test independent of protobuf and camera wire encoding."""
 
-    def domain_observation(exact, profile, policy):
+    def domain_observation(exact, profile, policy, _required_camera_names):
         joints = exact.state.payload.joints
         return PolicyObservation(
             observation_id=exact.observation_id,
@@ -78,6 +78,7 @@ class _DelayedClient:
     def __init__(self, policy, profile, io, delays_ns):
         self.policy = policy
         self.profile = profile
+        self.required_camera_names = profile.camera_names
         self.io = io
         self.delays_ns = iter(delays_ns)
         self.calls = 0

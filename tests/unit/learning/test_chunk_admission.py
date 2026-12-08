@@ -121,15 +121,16 @@ def test_admission_evidence_reuses_raw_admitted_and_correction_fields(tmp_path: 
     result = admit_action_chunk(raw, NAMES, LOWER, UPPER, GRIPPER_QUOTA)
     assert result.accepted
     path, size = save_prediction(
-        tmp_path, "session:request", raw, result, bytes_used=0, max_bytes=100000
+        tmp_path, "session:request", raw, result, postprocessed=raw, bytes_used=0, max_bytes=100000
     )
     with np.load(path, allow_pickle=False) as stored:
-        np.testing.assert_array_equal(stored["raw_act"], raw)
+        np.testing.assert_array_equal(stored["raw"], raw)
         np.testing.assert_array_equal(stored["admitted"], result.positions)
         np.testing.assert_array_equal(stored["correction"], result.correction)
         assert bool(stored["accepted"]) and str(stored["reason"]) == ""
         assert set(stored.files) == {
-            "raw_act",
+            "raw",
+            "postprocessed",
             "admitted",
             "correction",
             "accepted",
@@ -137,13 +138,13 @@ def test_admission_evidence_reuses_raw_admitted_and_correction_fields(tmp_path: 
         }
     assert size > 0
     with pytest.raises(ValueError, match="byte budget"):
-        save_prediction(tmp_path, "too-big", raw, result, bytes_used=0, max_bytes=1)
+        save_prediction(tmp_path, "too-big", raw, result, postprocessed=raw, bytes_used=0, max_bytes=1)
 
 
 def test_optional_temporal_arrays_are_saved_in_the_same_artifact(tmp_path: Path):
     raw = np.zeros((60, 16), dtype=np.float32)
     result = admit_action_chunk(raw, NAMES, LOWER, UPPER, GRIPPER_QUOTA)
-    execution = np.full((60, 16), 0.25, dtype=np.float64)
+    postprocessed = np.full((60, 16), 0.25, dtype=np.float64)
     counts = np.arange(60, dtype=np.int64) % 4 + 1
     path, _ = save_prediction(
         tmp_path,
@@ -152,15 +153,15 @@ def test_optional_temporal_arrays_are_saved_in_the_same_artifact(tmp_path: Path)
         result,
         bytes_used=0,
         max_bytes=100000,
-        execution_targets=execution,
+        postprocessed=postprocessed,
         ensemble_counts=counts,
         history_observation_ids=np.asarray([1, 2], dtype=np.int64),
         history_observation_time_ns=np.asarray([10, 20], dtype=np.int64),
     )
     with np.load(path, allow_pickle=False) as stored:
-        np.testing.assert_array_equal(stored["raw_act"], raw)
+        np.testing.assert_array_equal(stored["raw"], raw)
         np.testing.assert_array_equal(stored["admitted"], result.positions)
-        np.testing.assert_array_equal(stored["execution_targets"], execution)
+        np.testing.assert_array_equal(stored["postprocessed"], postprocessed)
         np.testing.assert_array_equal(stored["ensemble_counts"], counts)
         np.testing.assert_array_equal(stored["history_observation_ids"], [1, 2])
         np.testing.assert_array_equal(stored["history_observation_time_ns"], [10, 20])

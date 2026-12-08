@@ -405,3 +405,30 @@ def test_official_processors_round_trip_relative_arms_absolute_grippers_and_stat
     torch.testing.assert_close(batch["action"][0, :, 7], torch.full((50,), 0.045))
     torch.testing.assert_close(batch["action"][0, :, 15], torch.full((50,), 0.08))
     torch.testing.assert_close(post(batch["action"]), absolute)
+
+
+def test_pi05_camera_subset_resolves_full_public_hash_and_rebuilds_features(prepared):
+    from act_fixtures import ACTION, OBSERVATION, PROFILE
+    from dual_arm_learning.pi05_package import pi05_config
+    from dual_arm_learning.policy_config import load_policy_config
+    from robot_contracts.io import canonical_sha256
+
+    model_file, metadata = read_model_metadata(prepared.model_dir)
+    observation = json.loads(metadata["observation_schema_json"])
+    chosen = (observation["cameras"][-1], observation["cameras"][0])
+    observation["cameras"] = list(chosen)
+    metadata["observation_schema_json"] = json.dumps(observation)
+    safetensors.save_file(prepared.tensors, model_file, metadata=metadata)
+    service_cfg = load_policy_config(
+        ROOT / "shared/scenarios/marvin/mujoco/stack/configs/learning/policy.yaml",
+        model_path=prepared.model_dir,
+        robot_profile_path=PROFILE,
+        observation_schema_path=OBSERVATION,
+        action_schema_path=ACTION,
+        require_formal=False,
+        device="cpu",
+    )
+    assert service_cfg.policy_family == "pi05" and service_cfg.camera_names == chosen
+    assert service_cfg.observation_schema_hash == canonical_sha256(json.loads(OBSERVATION.read_text()))
+    rebuilt = pi05_config(metadata, device="cpu")
+    assert list(rebuilt.image_features) == [f"observation.images.{name}" for name in chosen]

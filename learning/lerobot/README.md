@@ -31,6 +31,9 @@
 - `scripts/train.sh`：默认 ACT，`--policy-family pi05` 选择 Pi05。用 `--tag <label>` 标记实验；模型目录为 `models/<family>_<YYYYMMDD_HHMMSS>[_<tag>][_<ckpt>]/`，每包只有 `model.safetensors` 与 `training_args.yaml`。ACT `full` 可用 `--sample-filter <rule.yaml>` 替换锚点规则，或用 `--no-sample-filter` 禁用；两者互斥，Pi05 不使用这套过滤。
 - 配方可设 `checkpoint.export: [best, last]` 与/或 `checkpoint.save_every_steps: 1000`。`best` 需要实际验证，不支持无验证模式；周期快照后缀为 `_s<step>`。不声明选项时仍只产出最小单包。日志、指标与终态摘要单独写入 `logs/training/`。容器没有 `.git` 时可注入 `TRAINING_GIT_COMMIT`，否则血缘记录为 `unknown`。
 - `scripts/serve_policy.sh`：同范式只有一个完整模型时自动选中；多个时须传 `--model <短目录名或路径>` 或 `--latest`（互斥）。短名仅在当前场景的 `models/` 查找；显式路径也可指向 `model.safetensors`。
+  `--port <1..65535>` 覆盖配方监听端口，不改监听地址；默认日志路径附加 `_p<端口>`，同秒启动可分别保存配置与日志。
+- 策略可以要求 Profile 相机的有序子集，Runtime 仅在推理请求中投影，原始采集和录制仍全视角；跨端握手继续校验完整 Profile 与 ObservationSchema。
+- 配方可选择 `model.preprocess.mask_cameras` 遮挡模型输入，以及按顺序执行 `model.postprocess`。两者默认为空。最终安全检查固定执行；`--save-predictions` 的 `raw`、`postprocessed`、`admitted` 是诊断数据，不是实际执行回执。
 - `scripts/test.sh`：运行容器内 `pytest` 测试。
 
 数据集包含三路 RGB、16 维 `observation.state` / `observation.velocity`、16 维绝对 SI `action`、双臂 `observation.ee_pose`、`task` 文本与 `reward` / `done`。EE 为使用同一 URDF 与 TCP 配置、由测得关节位置计算的根坐标系 `xyz + rotvec`，每臂 6 维。`done` 按 `label_time` 对齐录包中的 `TaskState.terminal`；跨过首个成功任务状态的标签 `reward=1`，其余为 `0`。缺少图像、关节、运动学或任务状态来源时拒绝转换。

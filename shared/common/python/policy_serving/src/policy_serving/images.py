@@ -37,13 +37,13 @@ def encode_rgb(
     return output.getvalue()
 
 
-def decode_rgb(
+def decode_rgb8(
     payload: bytes,
     width: int,
     height: int,
     encoding: str = "RAW_RGB8",
 ) -> np.ndarray:
-    """Decode to CHW float32 in [0,1], checking actual dimensions and RGB format."""
+    """Decode to CHW uint8, checking actual dimensions and RGB format."""
     if encoding == "RAW_RGB8":
         expected = width * height * 3
         if len(payload) != expected:
@@ -67,4 +67,16 @@ def decode_rgb(
             raise
         except (OSError, ValueError) as error:
             raise PolicyError("INVALID_OBSERVATION", f"cannot decode RGB image: {error}") from error
-    return hwc.transpose(2, 0, 1).astype(np.float32) / np.float32(255.0)
+    return hwc.transpose(2, 0, 1)
+
+
+def rgb8_to_float(pixels: np.ndarray) -> np.ndarray:
+    """Normalize CHW RGB8 for an existing policy adapter."""
+    return pixels.astype(np.float32) / np.float32(255.0)
+
+
+def decode_rgb(
+    payload: bytes, width: int, height: int, encoding: str = "RAW_RGB8"
+) -> np.ndarray:
+    """Decode to CHW float32 in [0,1]."""
+    return rgb8_to_float(decode_rgb8(payload, width, height, encoding))

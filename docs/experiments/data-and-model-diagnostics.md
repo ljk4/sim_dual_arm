@@ -56,7 +56,7 @@
 - **问题根因**：在 Handover 的一次实验中，示教 `left_joint7` 的最小值距下限 `-1.5708 rad` 仅 `4.25e-7 rad`。ACT 在预测块尾部的过冲触发了整块限位检查。排查时应同时比较完整预测和实际执行选窗。
 - **设计准则与实现**：
   - 学习端使用方案级按轴映射 `max_prediction_corrections: dict[str, NonNegativeFloat]`。具体额度由各方案的 `policy.yaml` 声明，未配置的轴默认额度为 `0`。
-  - 对完整 60 点逐轴检查：越界量在配置额度内时投影回 RobotProfile 硬限位并记录 `correction = admitted - raw_act`；未配置轴越界或超出额度时整块拒绝。
+  - 对完整 60 点逐轴检查：越界量在配置额度内时投影回 RobotProfile 硬限位并记录 `correction = admitted - postprocessed`；未配置轴越界或超出额度时整块拒绝。
   - **严格先准入后融合**：单块预测必须先独立通过准入才允许进入时间融合与请求缓存，严禁利用历史平均掩盖单块越界，拒绝时不污染融合历史、不返回旧动作。
 
 ### 4.2 绝对时间戳时间融合与凸包钳制

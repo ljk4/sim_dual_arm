@@ -31,7 +31,7 @@ CAMERA_HEIGHT = _CAMERA_SPECS[0]["height"]
 CAMERA_WIDTH = _CAMERA_SPECS[0]["width"]
 
 
-def _stats() -> dict[str, Any]:
+def _stats(cameras: tuple[str, ...] = CAMERAS) -> dict[str, Any]:
     stats: dict[str, Any] = {}
     for key, dim in (("observation.state", 16), ("action", 16)):
         stats[key] = {
@@ -40,7 +40,7 @@ def _stats() -> dict[str, Any]:
             "min": torch.full((dim,), -1.0),
             "max": torch.full((dim,), 1.0),
         }
-    for camera in CAMERAS:
+    for camera in cameras:
         stats[f"observation.images.{camera}"] = {
             "mean": torch.zeros(3, 1, 1),
             "std": torch.ones(3, 1, 1),
@@ -68,7 +68,9 @@ def _act_config_values() -> dict[str, Any]:
     }
 
 
-def make_act_model(root: Path, *, synthetic: bool = True) -> Path:
+def make_act_model(
+    root: Path, *, synthetic: bool = True, cameras: tuple[str, ...] = CAMERAS
+) -> Path:
     """Create a real, loadable model package."""
     root.mkdir(parents=True, exist_ok=False)
     inputs = {
@@ -77,7 +79,7 @@ def make_act_model(root: Path, *, synthetic: bool = True) -> Path:
             f"observation.images.{camera}": PolicyFeature(
                 FeatureType.VISUAL, (3, CAMERA_HEIGHT, CAMERA_WIDTH)
             )
-            for camera in CAMERAS
+            for camera in cameras
         },
     }
     config = ACTConfig(
@@ -89,7 +91,7 @@ def make_act_model(root: Path, *, synthetic: bool = True) -> Path:
     )
     policy = ACTPolicy(config)
 
-    full_stats = _stats()
+    full_stats = _stats(cameras)
     pre, post = make_default_pre_post_processors(config, full_stats, normalizer_device="cpu")
     processors = root / ".processors"
     processors.mkdir()
@@ -113,7 +115,7 @@ def make_act_model(root: Path, *, synthetic: bool = True) -> Path:
         "state_dim": 16,
         "state_names": names,
         "state_units": units,
-        "cameras": list(CAMERAS),
+        "cameras": list(cameras),
         "image_height": CAMERA_HEIGHT,
         "image_width": CAMERA_WIDTH,
         "channels": 3,
