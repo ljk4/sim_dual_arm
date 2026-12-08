@@ -218,6 +218,7 @@ class EpisodeLifecycle(Protocol):
     test_only: bool
     retain_policy_connection: bool
     policy_connection: PolicyClient | None
+    policy_identity: dict[str, str | list[str] | None]
 
     def close_policy_connection(self) -> None: ...
 

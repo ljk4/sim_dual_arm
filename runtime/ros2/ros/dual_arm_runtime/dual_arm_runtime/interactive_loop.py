@@ -18,6 +18,7 @@ from dual_arm_runtime.offline.evaluation.report import (
     classify_episode,
     read_artifact,
     summarize_episodes,
+    summarize_policy_identity,
 )
 from dual_arm_runtime.shutdown import EXIT_RUNTIME_FAILURE
 
@@ -43,12 +44,14 @@ class InteractiveLoop:
         classification: ClassificationConfig,
         *,
         allow_recovery: bool,
+        experiment: dict[str, Any] | None = None,
     ) -> None:
         self.session_dir = session_dir
         self.episode_root = episode_root
         self.classification = classification
         self.seed = seed
         self.allow_recovery = allow_recovery
+        self.experiment = experiment or {}
         self.episodes: list[dict[str, Any]] = []
         self.started = time.monotonic()
         self.episode_started = self.started
@@ -69,6 +72,8 @@ class InteractiveLoop:
                 "seed_start": self.seed,
                 "elapsed_s": round(time.monotonic() - self.started, 3),
                 "stopped_early": stopped_early,
+                **self.experiment,
+                **summarize_policy_identity(self.episodes),
                 **summarize_episodes(self.episodes, self.classification),
             },
             ensure_ascii=False,

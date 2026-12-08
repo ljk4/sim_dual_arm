@@ -829,6 +829,16 @@ def main() -> None:
             loop = InteractiveLoop(
                 session_dir, args.output_dir, configuration.recipe.reset.seed, classification,
                 allow_recovery=configuration.recipe.homing.on_fault == "prompt",
+                experiment={
+                    "policy_endpoint": configuration.recipe.policy.endpoint,
+                    "runtime_variant": args.variant,
+                    "backend_variant": None,
+                    "record_mode": configuration.recipe.recording.mode,
+                    "homing": {
+                        "on_start": configuration.recipe.homing.on_start,
+                        "on_finish": configuration.recipe.homing.on_finish,
+                    },
+                },
             )
             loop.write_report()
         except (OSError, ValueError) as error:

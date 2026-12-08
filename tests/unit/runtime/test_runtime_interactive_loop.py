@@ -205,3 +205,38 @@ def test_unknown_label_command_shows_choices_and_preserves_pending_label(tmp_pat
 
     assert loop.tick(node, lambda: False)
     assert not loop.awaiting_label
+
+
+def test_reports_observed_policy_identity_without_guessing_for_mixed_sessions(tmp_path, monkeypatch):
+    node, loop = _fixture(tmp_path, monkeypatch, ["start", "skip", "start", "skip"])
+    loop.experiment = {
+        "policy_endpoint": "policy:50052",
+        "runtime_variant": "telemetry",
+        "record_mode": "off",
+        "homing": {"on_start": False, "on_finish": True},
+    }
+    loop.write_report()
+    assert _read(loop)["model_bundle_digest"] is None
+    for digest in ("a" * 64, "b" * 64):
+        loop.tick(node, lambda: False)
+        node.complete()
+        summary = Path(node.record_directory) / "summary.json"
+        payload = json.loads(summary.read_text())
+        summary.write_text(json.dumps({
+            **payload,
+            "model_bundle_digest": digest,
+            "processor_digest": "c" * 64,
+            "required_camera_names": ["wrist_right", "wrist_left"],
+        }))
+        loop.tick(node, lambda: False)
+        report = _read(loop)
+        assert report["episodes"][-1]["model_bundle_digest"] == digest
+        assert report["runtime_variant"] == "telemetry"
+        assert report["homing"] == {"on_start": False, "on_finish": True}
+        if digest.startswith("a"):
+            assert report["model_bundle_digest"] == digest
+            assert report["required_camera_names"] == ["wrist_right", "wrist_left"]
+        else:
+            assert report["model_bundle_digest"] is None
+            assert report["processor_digest"] is None
+            assert report["succeeded"] == 2

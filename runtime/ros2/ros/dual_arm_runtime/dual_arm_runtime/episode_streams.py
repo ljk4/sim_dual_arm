@@ -42,6 +42,11 @@ def run_policy(
                 runner.policy_connection = client
         client.requests = 0
         session_id = client.open(actual_context, f"{episode_id}-open")
+        runner.policy_identity = {
+            "model_bundle_digest": client.model_bundle_digest or None,
+            "processor_digest": client.processor_digest or None,
+            "required_camera_names": list(client.required_camera_names or ()) or None,
+        }
         runner.emit(
             "policy.session.ready",
             context=EventContext(episode_id=episode_id, clock_epoch=actual_context.clock_epoch),

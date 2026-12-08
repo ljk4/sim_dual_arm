@@ -12,6 +12,7 @@ from robot_contracts.project_paths import project_path
 from dual_arm_runtime.offline.collection.campaign_ledger import CampaignError
 from dual_arm_runtime.offline.collection.collect_attempt import REFERENCES, check_ros_sdk
 from dual_arm_runtime.offline.collection.scenario_selection import select_inference
+from dual_arm_runtime.run_logging import validate_run_id
 from dual_arm_runtime.offline.parallel_common import (
     backend_config_for_simulation,
     parse_worker_prep_args,
@@ -32,7 +33,11 @@ def prepare_workers(
     runtime_config: Path,
     backend_config: Path,
     selection: dict[str, Any] | None = None,
+    *,
+    backend_run_id: str | None = None,
 ) -> Path:
+    if backend_run_id is not None:
+        validate_run_id(backend_run_id)
     validate_worker_bounds(workers, domain_base)
     project, directory = project.resolve(), directory.resolve()
     if not directory.is_relative_to(project_path("output", project)):
@@ -72,6 +77,7 @@ def prepare_workers(
         backend_config=backend_config_sim,
         recipes=recipes,
         selection=selection,
+        backend_run_id=backend_run_id,
         overrides=lambda domain_id, namespace: {
             "domain_id": domain_id,
             "namespace": namespace,
@@ -83,7 +89,7 @@ def prepare_workers(
 
 
 def main() -> int:
-    parser, args = parse_worker_prep_args(__doc__ or "")
+    parser, args = parse_worker_prep_args(__doc__ or "", with_backend_run_id=True)
     code = check_ros_sdk(
         ROOT,
         robot=args.robot,
@@ -117,6 +123,7 @@ def main() -> int:
             runtime_config,
             backend_config,
             selection,
+            backend_run_id=args.backend_run_id,
         )
     except (CampaignError, OSError, ValueError, KeyError, TypeError) as error:
         parser.error(str(error))

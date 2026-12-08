@@ -316,7 +316,15 @@ def finish(runner: EpisodeLifecycle, episode_id: str) -> None:
                 )
                 runtime = runner.current_runtime_result()
                 summary.update(runtime_outcome=runtime.outcome.value, runtime_reason=runtime.reason)
-            write_json_atomic(path / "summary.json", summary)
+            homing = runner.configuration.recipe.homing
+            write_json_atomic(path / "summary.json", {
+                **summary,
+                "model_bundle_digest": None,
+                "processor_digest": None,
+                "required_camera_names": None,
+                **runner.policy_identity,
+                "homing": {"on_start": homing.on_start, "on_finish": homing.on_finish},
+            })
         except Exception as error:
             runner.append_fault(f"EPISODE_SUMMARY_WRITE_FAILED: {error}")
     runner.clear_run_context()

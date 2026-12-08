@@ -124,6 +124,7 @@ def write_worker_manifest(
     selection: dict[str, Any] | None,
     overrides: Callable[[int, str], dict[str, Any]],
     extra_entry: Callable[[], dict[str, Any]] | None = None,
+    backend_run_id: str | None = None,
 ) -> Path:
     directory.mkdir(parents=True, exist_ok=False)
     entries = []
@@ -152,6 +153,7 @@ def write_worker_manifest(
         runtime_document["robot_namespace"] = namespace
         runtime_path = worker_dir / "runtime.yaml"
         runtime_path.write_text(yaml.safe_dump(runtime_document, sort_keys=False), encoding="utf-8")
+        backend_run = worker_dir / "backend-runs" / (backend_run_id or "backend")
         entry: dict[str, Any] = {
             "id": worker_id,
             "domain_id": domain_id,
@@ -160,8 +162,9 @@ def write_worker_manifest(
             "output_root": str(worker_dir),
             "runtime_config": str(runtime_path),
             "backend_config": backend_config,
-            "backend_log": str(worker_dir / "backend-runs/backend/log"),
-            "backend_ready": str(worker_dir / "backend-runs/backend/ready.json"),
+            "backend_log": str(backend_run / "log"),
+            "backend_ready": str(backend_run / "ready.json"),
+            **({"backend_run_id": backend_run_id} if backend_run_id else {}),
             "run_root": simulation_path(worker_dir / "backend-runs", project, backend_impl),
             "binding": binding,
             "recipes": recipes,
@@ -192,6 +195,7 @@ def parse_worker_prep_args(
     description: str,
     *,
     with_source: bool = False,
+    with_backend_run_id: bool = False,
 ) -> tuple[argparse.ArgumentParser, argparse.Namespace]:
     parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--directory", type=Path, required=True)
@@ -206,6 +210,8 @@ def parse_worker_prep_args(
     parser.add_argument("--binding-sha256")
     parser.add_argument("--runtime-config", type=Path)
     parser.add_argument("--backend-config", type=Path)
+    if with_backend_run_id:
+        parser.add_argument("--backend-run-id", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if any(value is not None for value in (args.robot, args.backend, args.task)):
         if not (args.robot and args.backend and args.task):

@@ -253,8 +253,16 @@ def test_batch_report_writes_readable_unicode(tmp_path):
         "--manifest", str(manifest), "--recordings", str(tmp_path / "recordings"),
         "--runs-root", str(tmp_path / "runs"), "--console-root", str(tmp_path / "console"),
         "--report", str(report), "--batch-id", "test", "--episodes", "0", "--seed-start", "1",
+        "--runtime-metadata", json.dumps({
+            "policy_endpoint": "example.test:50051",
+            "record_mode": "full",
+            "homing": {"on_start": False, "on_finish": False},
+        }),
     ]) == 0
 
     text = report.read_text(encoding="utf-8")
     assert stage in text
-    assert json.loads(text)["stages"][stage]["total"] == 0
+    report_document = json.loads(text)
+    assert report_document["stages"][stage]["total"] == 0
+    assert report_document["model_bundle_digest"] is None
+    assert report_document["policy_endpoint"] == "example.test:50051"

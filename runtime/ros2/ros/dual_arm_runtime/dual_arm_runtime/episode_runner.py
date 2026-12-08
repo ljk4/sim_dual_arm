@@ -63,6 +63,7 @@ class EpisodeRunner:
         self.retain_policy_connection = retain_policy_connection
         self._shutdown_pending = shutdown_pending
         self.policy_connection: PolicyClient | None = None
+        self.policy_identity: dict[str, str | list[str] | None] = {}
         self.elapsed_s = 0.0
         self.test_only = configuration.recipe.test_only
         self._io = io
@@ -354,6 +355,7 @@ class EpisodeRunner:
             self._frozen_task_fact = None
             self._done.clear()
             self.elapsed_s = 0.0
+            self.policy_identity = {}
             self.test_only = self._configuration.recipe.test_only
             try:
                 check_health(self._log)

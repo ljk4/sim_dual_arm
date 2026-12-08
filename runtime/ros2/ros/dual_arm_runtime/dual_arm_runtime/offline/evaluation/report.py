@@ -187,7 +187,24 @@ def classify_episode(
         "recording_complete": recording_complete,
         "recording_failure_reason": recording_failure,
         "record_directory": str(episode_dir),
+        "model_bundle_digest": summary.get("model_bundle_digest"),
+        "processor_digest": summary.get("processor_digest"),
+        "required_camera_names": summary.get("required_camera_names"),
+        "homing": summary.get("homing"),
     }
+
+
+def summarize_policy_identity(episodes: list[dict[str, Any]]) -> dict[str, Any]:
+    """Expose a run-level identity only for unambiguous observed handshake values."""
+    identity = dict.fromkeys(("model_bundle_digest", "processor_digest", "required_camera_names"))
+    observed = [episode for episode in episodes if episode.get("model_bundle_digest")]
+    for key in identity:
+        values = [episode[key] for episode in observed if episode.get(key)]
+        if values and all(value == values[0] for value in values):
+            identity[key] = values[0]
+    if not identity["model_bundle_digest"]:
+        return dict.fromkeys(identity)
+    return identity
 
 
 def summarize_episodes(

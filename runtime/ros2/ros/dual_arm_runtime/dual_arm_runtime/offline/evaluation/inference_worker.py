@@ -10,17 +10,21 @@ import sys
 import threading
 import time
 import traceback
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
 from robot_contracts.io import write_json_atomic
 
+from dual_arm_runtime.offline.evaluation.inference_preflight import effective_runtime_metadata
 from dual_arm_runtime.offline.evaluation.report import (
     GENERIC_CLASSIFICATION,
     ClassificationConfig,
     classify_episode,
     load_classification,
+    read_artifact,
     summarize_episodes,
+    summarize_policy_identity,
 )
 from dual_arm_runtime.offline.progress import (
     ascii_bar,
@@ -32,6 +36,37 @@ from dual_arm_runtime.offline.progress import (
 )
 
 ROOT = Path(os.environ.get("PROJECT_ROOT") or Path(__file__).resolve().parents[7])
+
+
+def _episode_identity(run_dir: Path, episode_summary: dict[str, Any]) -> dict[str, Any]:
+    if episode_summary.get("model_bundle_digest"):
+        return summarize_policy_identity([episode_summary])
+
+    verified = []
+    for log in run_dir.glob("logs/runtime/*/events.*.jsonl"):
+        try:
+            stream = log.open(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        with stream:
+            for line in stream:
+                try:
+                    event = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(event, dict) or (
+                    event.get("event"), event.get("reason")
+                ) != ("policy.info", "POLICY_INFO_VERIFIED"):
+                    continue
+                fields = event.get("fields")
+                if not isinstance(fields, dict):
+                    continue
+                names = fields.get("required_camera_names")
+                verified.append({
+                    **fields,
+                    "required_camera_names": names.split(",") if isinstance(names, str) and names else None,
+                })
+    return summarize_policy_identity(verified)
 
 
 def _format_duration(seconds: float | None) -> str:
@@ -49,10 +84,15 @@ class InferencePool:
         args: argparse.Namespace,
         workers: list[dict[str, Any]],
         classification: ClassificationConfig,
+        *,
+        selection: dict[str, Any] | None = None,
+        runtime_metadata: dict[str, Any] | None = None,
     ) -> None:
         self.args = args
         self.workers = workers
         self.classification = classification
+        self.selection = selection or {}
+        self.runtime_metadata = runtime_metadata or {}
         self.recordings = args.recordings
         self.runs_root = args.runs_root
         self.lock = threading.Lock()
@@ -117,14 +157,26 @@ class InferencePool:
     def _episode_command(
         self, worker: dict[str, Any], run_id: str, seed: int
     ) -> list[str]:
+        variant = self.args.runtime_variant
+        recipe_args = (
+            ["--config", str(worker["runtime_config"])]
+            if variant is None
+            else [
+                "--robot", self.selection["robot"],
+                "--backend", self.selection["backend"],
+                "--task", self.selection["task"],
+                "--shared-root", str(self.args.shared_root),
+                "--variant", variant,
+                "--robot-namespace", worker["namespace"],
+            ]
+        )
         return [
             sys.executable,
             "-m",
             "dual_arm_runtime.runtime_node",
             "--project-root",
             str(ROOT),
-            "--config",
-            str(worker["runtime_config"]),
+            *recipe_args,
             "--once",
             "--run-id",
             run_id,
@@ -137,6 +189,7 @@ class InferencePool:
                 if self.args.policy_endpoint is not None
                 else []
             ),
+            *(["--record-mode", self.args.record_mode] if self.args.record_mode is not None else []),
             "--output-dir",
             str(self.recordings),
             "--runs-output",
@@ -168,7 +221,11 @@ class InferencePool:
                 check=False,
             )
         wall_s = time.monotonic() - started
-        classified = classify_episode(self.recordings / run_id, result.returncode, self.classification)
+        episode_dir = self.recordings / run_id
+        episode_summary = read_artifact(episode_dir / "summary.json")
+        classified = classify_episode(
+            episode_dir, result.returncode, self.classification, summary=episode_summary
+        )
         record = {
             "index": index,
             "worker": worker["id"],
@@ -179,6 +236,7 @@ class InferencePool:
             "wall_s": round(wall_s, 3),
             "console_log": str(console),
             **classified,
+            **_episode_identity(self.runs_root / run_id, episode_summary),
         }
         with self.lock:
             self.episodes.append(record)
@@ -278,6 +336,17 @@ class InferencePool:
     def summary(self) -> dict[str, Any]:
         return {
             "batch_id": self.args.batch_id,
+            "runtime_variant": self.args.runtime_variant,
+            "backend_variant": self.args.backend_variant,
+            **self.runtime_metadata,
+            **summarize_policy_identity(self.episodes),
+            "failure_reason_counts": dict(
+                Counter(
+                    item.get("failure_reason") or "无原因"
+                    for item in self.episodes
+                    if not item["succeeded"]
+                )
+            ),
             "requested": self.args.episodes,
             "workers": len(self.workers),
             "seed_start": self.args.seed_start,
@@ -298,6 +367,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--episodes", type=int, required=True)
     parser.add_argument("--seed-start", type=int, required=True)
     parser.add_argument("--policy-endpoint", metavar="HOST:PORT")
+    parser.add_argument("--runtime-variant")
+    parser.add_argument("--backend-variant")
+    parser.add_argument("--shared-root", type=Path)
+    parser.add_argument("--runtime-metadata", type=json.loads, help=argparse.SUPPRESS)
+    recording = parser.add_mutually_exclusive_group()
+    recording.add_argument("--record-mode", choices=("full", "telemetry_only", "off"))
+    recording.add_argument("--no-record", dest="record_mode", action="store_const", const="off")
     parser.add_argument("--max-failures", type=int, default=None)
     args = parser.parse_args(argv)
     document = json.loads(args.manifest.read_text(encoding="utf-8"))
@@ -306,16 +382,26 @@ def main(argv: list[str] | None = None) -> int:
         print("inference: worker manifest has no workers", file=sys.stderr)
         return 2
     selection = document.get("selection") or {}
+    if args.runtime_variant and (selection.get("mode") != "scenario" or args.shared_root is None):
+        parser.error("--runtime-variant requires a scenario manifest and --shared-root")
     recipes = selection.get("recipes") or {}
     evaluation = recipes.get("evaluation")
     if isinstance(evaluation, dict) and evaluation.get("path"):
         classification = load_classification(Path(evaluation["path"]))
     else:
         classification = GENERIC_CLASSIFICATION
+    try:
+        runtime_metadata = args.runtime_metadata or effective_runtime_metadata(
+            args, Path(workers[0]["runtime_config"]), selection, ROOT
+        )
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
     args.recordings.mkdir(parents=True, exist_ok=True)
     args.runs_root.mkdir(parents=True, exist_ok=True)
     args.console_root.mkdir(parents=True, exist_ok=True)
-    pool = InferencePool(args, workers, classification)
+    pool = InferencePool(
+        args, workers, classification, selection=selection, runtime_metadata=runtime_metadata,
+    )
     if os.environ.get("INFERENCE_HOST_MANAGED") != "1":
         print(
             f"并行评估开始：{len(workers)} 个 worker | 共 {args.episodes} 局 | "

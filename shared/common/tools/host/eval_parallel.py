@@ -63,6 +63,13 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument(
         "--backend-config", default=None, help="direct simulation policy recipe"
     )
+    result.add_argument("--runtime-variant", metavar="NAME|PATH", help="scenario Runtime variant")
+    result.add_argument("--backend-variant", metavar="NAME|PATH", help="scenario backend variant")
+    recording = result.add_mutually_exclusive_group()
+    recording.add_argument(
+        "--record-mode", choices=("full", "telemetry_only", "off"), help="override Runtime recording mode"
+    )
+    recording.add_argument("--no-record", dest="record_mode", action="store_const", const="off")
     result.add_argument(
         "--policy-endpoint", metavar="HOST:PORT", help="Policy Service gRPC address"
     )
@@ -75,6 +82,24 @@ class DockerWorkers(BaseDockerWorkers):
     def __init__(self, args: argparse.Namespace, directory: Path, batch_id: str) -> None:
         super().__init__(args, directory, batch_name=batch_id)
         self.batch_id = batch_id
+        # A scenario backend wrapper appends a timestamp unless the ID already
+        # ends in one. Use the same exact directory in readiness and launch.
+        self.backend_run_id = (
+            time.strftime("backend-%Y%m%dT%H%M%SZ", time.gmtime()) if args.backend_variant else None
+        )
+
+    def _variant_path(self, value: str) -> str:
+        if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", value):
+            return value
+        return host_path_to_container(value, self.args.project_root)
+
+    def _backend_recipe_arguments(self, worker: dict) -> list[str]:
+        if self.args.backend_variant is None:
+            return super()._backend_recipe_arguments(worker)
+        return [
+            *self._selection_arguments(), "--role", "policy",
+            "--variant", self._variant_path(self.args.backend_variant),
+        ]
 
     def _selection_arguments(self) -> list[str]:
         if self.args.robot is not None:
@@ -97,6 +122,21 @@ class DockerWorkers(BaseDockerWorkers):
             host_path_to_container(self.args.backend_config, self.args.project_root),
         ]
 
+    def _runtime_overrides(self) -> list[str]:
+        return [
+            *(
+                ["--runtime-variant", self._variant_path(self.args.runtime_variant)]
+                if self.args.runtime_variant is not None
+                else []
+            ),
+            *(["--record-mode", self.args.record_mode] if self.args.record_mode is not None else []),
+            *(
+                ["--policy-endpoint", self.args.policy_endpoint]
+                if self.args.policy_endpoint is not None
+                else []
+            ),
+        ]
+
     def preflight(self) -> dict:
         self.ensure_runtime()
         result = subprocess.run(
@@ -108,6 +148,7 @@ class DockerWorkers(BaseDockerWorkers):
                     "--project-root",
                     "/app",
                     *self._selection_arguments(),
+                    *self._runtime_overrides(),
                 ]
             ),
             check=False,
@@ -140,6 +181,7 @@ class DockerWorkers(BaseDockerWorkers):
                     "--domain-base",
                     str(self.args.domain_base),
                     *self._worker_selection_arguments(plan),
+                    *(["--backend-run-id", self.backend_run_id] if self.backend_run_id else []),
                 ]
             ),
             check=False,
@@ -196,9 +238,32 @@ class DockerWorkers(BaseDockerWorkers):
                 str(self.args.episodes),
                 "--seed-start",
                 str(self.args.seed_start),
+                *self._runtime_overrides(),
                 *(
-                    ["--policy-endpoint", self.args.policy_endpoint]
-                    if self.args.policy_endpoint is not None
+                    ["--shared-root", shared_root_to_container(self.args.shared_root, self.args.project_root)]
+                    if self.args.runtime_variant is not None
+                    else []
+                ),
+                *(
+                    ["--backend-variant", self.args.backend_variant]
+                    if self.args.backend_variant is not None
+                    else []
+                ),
+                *(
+                    [
+                        "--runtime-metadata",
+                        json.dumps(
+                            {
+                                **self.plan["runtime_metadata"],
+                                **(
+                                    {"runtime_variant": self.args.runtime_variant}
+                                    if self.args.runtime_variant is not None
+                                    else {}
+                                ),
+                            }
+                        ),
+                    ]
+                    if self.plan is not None
                     else []
                 ),
                 *(
@@ -240,8 +305,16 @@ def _print_startup_info(args: argparse.Namespace, plan: dict, directory: Path) -
         flush=True,
     )
     print(f"批次目录: {directory.parent}", flush=True)
-    if args.policy_endpoint is not None:
-        print(f"策略服务: {args.policy_endpoint}", flush=True)
+    runtime = plan.get("runtime_metadata") or {}
+    print(
+        f"Runtime 变体: {args.runtime_variant or '基线'} | "
+        f"Backend 变体: {args.backend_variant or '基线'} | "
+        f"录制: {runtime.get('record_mode') or args.record_mode or '配方'}",
+        flush=True,
+    )
+    endpoint = runtime.get("policy_endpoint") or args.policy_endpoint
+    if endpoint is not None:
+        print(f"策略服务: {endpoint}", flush=True)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -255,6 +328,8 @@ def main(argv: list[str] | None = None) -> int:
     else:
         if args.shared_root is not None:
             cli.error("--shared-root requires --robot/--backend/--task")
+        if args.runtime_variant is not None or args.backend_variant is not None:
+            cli.error("--runtime-variant and --backend-variant require --robot/--backend/--task")
         if args.runtime_config is None or args.backend_config is None:
             cli.error(
                 "one of --robot/--backend/--task or --runtime-config/--backend-config is required"

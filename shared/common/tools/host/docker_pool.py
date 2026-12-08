@@ -403,6 +403,9 @@ class BaseDockerWorkers:
             host_path_to_container(self.args.backend_config, self.args.project_root),
         ]
 
+    def _backend_recipe_arguments(self, worker: dict) -> list[str]:
+        return ["--config", worker["backend_config"]]
+
     def start_backend(self, worker: dict) -> str:
         name = f"sim-dual-arm-{self.batch_name}-{worker['id']}"
         self.created.append(name)
@@ -429,15 +432,14 @@ class BaseDockerWorkers:
             "WAYLAND_DISPLAY=",
             backend_service,
             "scripts/backend.sh",
-            "--config",
-            worker["backend_config"],
+            *self._backend_recipe_arguments(worker),
             "--namespace",
             worker["namespace"],
             "--no-visualization",
             "--output-dir",
             worker["run_root"],
             "--run-id",
-            "backend",
+            worker.get("backend_run_id", "backend"),
         ]
         subprocess.run(
             command,

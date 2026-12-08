@@ -134,3 +134,43 @@ def test_cleanup_truncates_multiline_failure_reason_to_stop_limit(tmp_path, monk
     assert "\n" not in cleanup_reason and "\t" not in cleanup_reason
     assert 0 < len(cleanup_reason) <= 128
     assert cleanup_reason.startswith("POLICY_RPC_INVALID_ARGUMENT:")
+
+
+def test_episode_report_persists_only_an_opened_policy_identity(tmp_path, monkeypatch):
+    from dual_arm_runtime.chunk_stream import PolicyStreamRunner
+    from dual_arm_runtime.policy_client import PolicyClient
+
+    runner, _, _, recorder = _runner(tmp_path, monkeypatch)
+    policy = runner.configuration.recipe.policy.model_copy(update={"termination_mode": "finite_chunks"})
+    runner._configuration = runner.configuration.model_copy(update={
+        "recipe": runner.configuration.recipe.model_copy(update={"policy": policy})
+    })
+    monkeypatch.setattr(PolicyClient, "connect", lambda _: None)
+    monkeypatch.setattr(PolicyClient, "close", lambda _: None)
+    monkeypatch.setattr(PolicyStreamRunner, "run", lambda _: None)
+
+    def open_session(client, *_):
+        client.model_bundle_digest = "a" * 64
+        client.processor_digest = "b" * 64
+        client.required_camera_names = ("right_wrist", "left_wrist")
+        return "session"
+
+    monkeypatch.setattr(PolicyClient, "open", open_session)
+    opened_id = runner.start("task")
+    assert runner.join_worker(3)
+    opened = json.loads((tmp_path / opened_id / "summary.json").read_text())
+    assert opened["model_bundle_digest"] == "a" * 64
+    assert opened["processor_digest"] == "b" * 64
+    assert opened["required_camera_names"] == ["right_wrist", "left_wrist"]
+
+    def reject_open(*_):
+        raise ContractError("POLICY_OPEN_FAILED")
+
+    monkeypatch.setattr(PolicyClient, "open", reject_open)
+    rejected_id = runner.start("task")
+    assert runner.join_worker(3)
+    rejected = json.loads((tmp_path / rejected_id / "summary.json").read_text())
+    assert rejected["model_bundle_digest"] is None
+    assert rejected["required_camera_names"] is None
+    assert rejected["recording_complete"] is None
+    recorder.assert_not_called()
