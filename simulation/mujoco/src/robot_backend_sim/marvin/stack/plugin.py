@@ -16,6 +16,7 @@ from robot_backend_sim.common.tasks.base import (
 )
 from robot_backend_sim.common.tasks.plugin_base import BaseTeacherTaskPlugin
 from robot_backend_sim.marvin.robot_config import MARVIN_TEACHER_CAPABILITY
+from robot_backend_sim.marvin.stack.collection_phases import StackCollectionPhases
 from robot_backend_sim.marvin.stack.config import (
     StackTaskConfig,
     load_task_config,
@@ -24,6 +25,7 @@ from robot_backend_sim.marvin.stack.config import (
 from robot_backend_sim.marvin.stack.evaluator import (
     StackTaskRuntime,
     TaskBinding,
+    TaskObservation,
     capture_task_observation,
     make_task_binding,
 )
@@ -152,6 +154,9 @@ class StackTaskPlugin(BaseTeacherTaskPlugin):
         if binding is None:
             raise _error("TASK_NOT_READY", "task plugin has no bound scene")
         return capture_task_observation(scene, binding, self.config)
+
+    def collection_phase_tracker(self, observation: TaskObservation) -> StackCollectionPhases:
+        return StackCollectionPhases(observation, self.config)
 
     def on_capture(self, capture: object, observation: object) -> None:
         if not self.teacher_enabled or self._runtime is None or observation is None:

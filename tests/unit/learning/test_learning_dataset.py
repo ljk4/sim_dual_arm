@@ -5,7 +5,8 @@ from types import SimpleNamespace
 
 import pytest
 from dual_arm_learning.config import load_dataset_config
-from dual_arm_learning.dataset import ExportError, _validate_export, configure_local_caches
+from dual_arm_learning.dataset import _validate_export, configure_local_caches
+from robot_dataset_io.errors import ExportError
 from dual_arm_learning.dataset import dataset as dataset_mod
 from learning_fixtures import make_export, profile_hash
 from model_helpers import replace

@@ -9,7 +9,7 @@ from pathlib import Path
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from .common import ExportError
+from robot_dataset_io.errors import ExportError
 
 
 def finalize_lossless_parquet(root: Path, *, task_text: str, max_bytes: int) -> None:

@@ -1,0 +1,8 @@
+# Opt in to the same hardware EGL runtime as the simulation service.
+services:
+  rl:
+    runtime: nvidia
+    gpus: all
+    environment:
+      NVIDIA_VISIBLE_DEVICES: all
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility,graphics

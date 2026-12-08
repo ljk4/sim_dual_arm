@@ -1,0 +1,28 @@
+# RL teacher: isolated CPU smoke by default, with ROS-free source mounts.
+name: sim-dual-arm
+
+services:
+  rl:
+    image: sim-dual-arm/rl:current
+    build: .
+    container_name: sim-dual-arm-rl
+    network_mode: host
+    user: "1000:1000"
+    working_dir: /app
+    init: true
+    restart: "no"
+    stop_grace_period: 10s
+    pull_policy: never
+    runtime: runc
+    shm_size: 1gb
+    env_file: ../configs/container.env
+    volumes:
+      - ../:/app:ro
+      - ../../../simulation/mujoco:/simulation:ro
+      - ../../../learning/lerobot:/learning:ro
+      - ../../../third_party:/third_party:ro
+      - ../../../shared:/shared:ro
+      - ../../../output:/data
+      - ../../../output/build:/data/build:ro
+      - ../../../output/build/generated/policy-sdk:/opt/policy-sdk:ro
+      - ../../../shared/common/tools/docker/container_bashrc.sh:/etc/bash.bashrc:ro

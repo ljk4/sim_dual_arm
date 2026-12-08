@@ -1,7 +1,6 @@
 """LeRobot dataset conversion, export validation, manifest building and sample filtering."""
 
 from .dataset import (
-    ExportError,
     SourceEpisode,
     _predict_episode,
     _profile_document,
@@ -18,7 +17,6 @@ from .dataset import (
 )
 
 __all__ = [
-    "ExportError",
     "SourceEpisode",
     "_predict_episode",
     "_profile_document",

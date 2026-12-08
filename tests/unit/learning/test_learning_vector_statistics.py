@@ -5,7 +5,7 @@ import json
 import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
-from dual_arm_learning.dataset.manifest import _stable_vector_statistics, _write_vector_statistics
+from robot_dataset_io.writer import _stable_vector_statistics, _write_vector_statistics
 
 
 def test_centered_statistics_preserve_float32_quantized_small_variance():

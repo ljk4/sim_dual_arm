@@ -6,7 +6,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 from dual_arm_learning.config import load_dataset_config
-from dual_arm_learning.dataset import ExportError
+from robot_dataset_io.errors import ExportError
 from dual_arm_learning.dataset import dataset as dataset_mod
 from dual_arm_learning.dataset.export import _predict_episode, _validate_row_vectors
 from learning_fixtures import make_export, profile_hash, sha256_bytes, write_json
@@ -205,7 +205,7 @@ def test_real_lerobot_writer_and_resharding_preserve_optional_force(
     pa = pytest.importorskip("pyarrow")
     pq = pytest.importorskip("pyarrow.parquet")
     lerobot = pytest.importorskip("lerobot.datasets.lerobot_dataset")
-    from dual_arm_learning.dataset import parquet as parquet_mod
+    from robot_dataset_io import parquet as parquet_mod
 
     for name, value in {
         "HF_HOME": str(config.cache_root),

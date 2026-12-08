@@ -11,10 +11,10 @@ import numpy as np
 from PIL import Image
 from robot_contracts.capture_clock import is_adjacent_capture, sample_duration_ns
 from robot_contracts.project_paths import project_path
+from robot_dataset_io.errors import ExportError
 
 from ..config import PNG_SHA, DatasetConfig
 from .common import (
-    ExportError,
     file_sha256,
     load_json_document,
     require_chunk,

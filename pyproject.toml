@@ -11,6 +11,7 @@ select = ["E", "F", "I", "B", "UP"]
 testpaths = ["tests/unit"]
 pythonpath = [
   "shared/common/python/contracts/src",
+  "shared/common/python/dataset_io/src",
   "shared/common/python/policy_serving/src",
   "shared/common/python/run_logging/src",
   "shared/common/python/trajectory/src",
@@ -19,5 +20,6 @@ pythonpath = [
   "hardware/tianji/src",
   "runtime/ros2/ros/dual_arm_runtime",
   "learning/lerobot/src",
+  "learning/rl/src",
   "tests/fakes/policy",
 ]

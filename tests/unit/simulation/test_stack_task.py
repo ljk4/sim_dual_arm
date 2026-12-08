@@ -12,7 +12,8 @@ SIM_SRC = ROOT / "simulation/mujoco/src"
 if str(SIM_SRC) not in sys.path:
     sys.path.insert(0, str(SIM_SRC))
 
-from robot_backend_sim.marvin.stack.config import load_task_config  # noqa: E402
+from robot_backend_sim.marvin.stack.collection_phases import StackCollectionPhases  # noqa: E402
+from robot_backend_sim.marvin.stack.config import BEHAVIOUR_PHASES, load_task_config  # noqa: E402
 from robot_backend_sim.marvin.stack.evaluator import (  # noqa: E402
     ObjectState,
     StackTaskRuntime,
@@ -353,3 +354,68 @@ def test_prepare_and_start_idempotency_and_conflict(config):
             sim_time_ns=0,
             wall_ns=0,
         )
+
+
+def test_collection_phases_require_ordered_measured_evidence(config):
+    runtime, _ = _runtime(config)
+    initial_center = (0.42, -0.30, TABLE_TOP + 0.02)
+    initial = observation(
+        source=replace(observation().source, center=initial_center),
+        source_table_normal_force_n=0.4,
+        source_target_normal_force_n=0.0,
+    )
+    tracker = StackCollectionPhases(initial, config)
+    phases = [tracker.phase]
+
+    def update(now, expected, center=initial_center, **changes):
+        defaults = {
+            "source_target_normal_force_n": 0.0,
+            "source_table_normal_force_n": 0.0,
+            "right_tcp_to_source_m": 0.02,
+            "right_gripper_opening_m": 0.040,
+        }
+        defaults.update(changes)
+        sample = observation(
+            sim_time_ns=now,
+            source=replace(initial.source, center=center),
+            **defaults,
+        )
+        phase = tracker(sample, runtime.tick(sample, now))
+        assert phase == expected
+        if phase != phases[-1]:
+            phases.append(phase)
+
+    update(1, "pregrasp", right_tcp_to_source_m=0.22)
+    update(2, "grasp")
+    hold = {"finger_contact_count": 2, "right_finger_source_contacts": 2,
+            "right_finger_source_min_force_n": config.gates.hold_min_force_n}
+    update(3, "grasp", right_finger_source_contacts=1,
+           right_finger_source_min_force_n=10.0)
+    update(4, "close", **hold)
+    lifted = initial_center[:2] + (initial_center[2] + config.gates.lift_height_m + 0.01,)
+    update(5, "close", center=lifted)  # An airborne object without a grip is not a lift.
+    update(6, "lift", center=lifted, **hold)
+    update(7, "transport", center=(0.55, -0.30, lifted[2]), **hold)
+    placed = (0.55, -0.30, SOURCE_Z)
+    update(8, "lower", center=placed, **hold)
+    update(9, "lower", center=placed, right_gripper_opening_m=0.090)
+    update(10, "open", center=placed, right_gripper_opening_m=0.058,
+           source_target_normal_force_n=0.4)
+    update(11, "open", center=placed, right_gripper_opening_m=0.090,
+           source_target_normal_force_n=0.4)
+    update(12, "retreat", center=placed, right_gripper_opening_m=0.090,
+           right_tcp_to_source_m=0.05, source_target_normal_force_n=0.4)
+    update(13, "stable", center=placed, right_gripper_opening_m=0.090,
+           right_tcp_to_source_m=0.12, source_target_normal_force_n=0.4)
+    assert tuple(phases) == BEHAVIOUR_PHASES
+    assert not runtime.state.succeeded  # The unchanged two-second success gate remains separate.
+
+
+def test_collection_phases_do_not_reuse_a_successful_placement_as_a_sequence(config):
+    runtime, _ = _runtime(config)
+    already_placed = observation()
+    tracker = StackCollectionPhases(already_placed, config)
+    for now in (0, 2_000_000_000):
+        sample = replace(already_placed, sim_time_ns=now)
+        assert tracker(sample, runtime.tick(sample, now)) == "pregrasp"
+    assert runtime.state.succeeded  # Success alone does not produce any required phase.

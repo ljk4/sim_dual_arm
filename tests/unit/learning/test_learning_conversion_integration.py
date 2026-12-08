@@ -11,7 +11,8 @@ from pathlib import Path
 
 import pytest
 from dual_arm_learning.config import load_dataset_config, load_training_config
-from dual_arm_learning.dataset import ExportError, convert
+from dual_arm_learning.dataset import convert
+from robot_dataset_io.errors import ExportError
 from dual_arm_learning.training.manifest import verify_dataset_manifest
 from learning_fixtures import make_select
 from model_helpers import replace

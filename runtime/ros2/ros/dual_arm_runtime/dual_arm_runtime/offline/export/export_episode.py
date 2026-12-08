@@ -20,7 +20,7 @@ from robot_contracts.project_paths import project_path  # noqa: E402
 
 from dual_arm_runtime.offline.collection.campaign_ledger import CampaignError  # noqa: E402
 from dual_arm_runtime.offline.export.export_media import write_images  # noqa: E402
-from dual_arm_runtime.offline.export.export_quality import (  # noqa: E402
+from robot_dataset_io.quality import (  # noqa: E402
     chunk_gate_metadata,
     parse_log_events,
     phase_observations,

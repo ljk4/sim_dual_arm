@@ -12,10 +12,11 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from robot_contracts.project_paths import project_path
+from robot_dataset_io.errors import ExportError
 
 from .config import ConfigError, load_dataset_config, load_training_config
 from .console_progress import OperatorConsole
-from .dataset import ExportError, convert
+from .dataset import convert
 from .dataset.sample_filter import FilterError
 from .scenario import (
     ScenarioSelectionError,

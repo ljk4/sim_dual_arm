@@ -265,6 +265,9 @@ uv pip install --python "$VENV_PYTHON" \
 # and the runtime/conversion/serving dependencies required by dual_arm_learning.
 uv pip install --python "$VENV_PYTHON" \
   -e "$LEROBOT_DIR" \
+  -e "$REPO_ROOT/shared/common/python/contracts" \
+  -e "$REPO_ROOT/shared/common/python/teleop" \
+  -e "$REPO_ROOT/shared/common/python/dataset_io" \
   "datasets>=4.8.0,<5.0.0" \
   "pandas>=2.0.0,<3.0.0" \
   "pyarrow>=21.0.0,<30.0.0" \
@@ -297,7 +300,7 @@ export HF_HUB_OFFLINE=1
 export HF_DATASETS_OFFLINE=1
 export TRANSFORMERS_OFFLINE=1
 export PATH="$UV_INSTALL_DIR:\$PATH"
-export PYTHONPATH="$REPO_ROOT/learning/lerobot/src:$REPO_ROOT/shared/common/python/run_logging/src:$REPO_ROOT/shared/common/python/contracts/src:$REPO_ROOT/shared/common/python/policy_serving/src:$REPO_ROOT/shared/common/python/teleop/src:$LEROBOT_DIR/src:$SDK_OUTPUT"
+export PYTHONPATH="$REPO_ROOT/learning/lerobot/src:$REPO_ROOT/shared/common/python/run_logging/src:$REPO_ROOT/shared/common/python/contracts/src:$REPO_ROOT/shared/common/python/dataset_io/src:$REPO_ROOT/shared/common/python/policy_serving/src:$REPO_ROOT/shared/common/python/teleop/src:$LEROBOT_DIR/src:$SDK_OUTPUT"
 EOF
 
 # 5. Self-check

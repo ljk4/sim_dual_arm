@@ -9,12 +9,14 @@ import shutil
 import time
 import uuid
 from pathlib import Path
+
 from typing import Any
+
+from robot_dataset_io.errors import ExportError
 
 from ..config import DatasetConfig
 from ..console_progress import ConsoleProgress
 from .common import (
-    ExportError,
     canonical_hash,
     configure_local_caches,
     file_sha256,
@@ -230,7 +232,6 @@ def convert(
 
 
 __all__ = [
-    "ExportError",
     "SourceEpisode",
     "canonical_hash",
     "configure_local_caches",

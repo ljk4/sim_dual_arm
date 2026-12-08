@@ -12,7 +12,7 @@ pq = pytest.importorskip("pyarrow.parquet")
 datasets = pytest.importorskip("datasets")
 io_utils = pytest.importorskip("lerobot.datasets.io_utils")
 
-from dual_arm_learning.dataset.parquet import finalize_lossless_parquet  # noqa: E402
+from robot_dataset_io.parquet import finalize_lossless_parquet  # noqa: E402
 
 IMAGE_KEY = "observation.images.test_camera"
 TASK = "将方块放入盒子。 Place the block in the box."

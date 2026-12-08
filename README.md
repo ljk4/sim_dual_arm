@@ -16,6 +16,7 @@ Stack 与 Handover 均按各自配方的固定物块位姿复位。采集和评�
 - **`simulation/mujoco/`**：MuJoCo 物理仿真后端（容器名 `mujoco`），负责机器人动力学、三路 EGL 相机渲染、已提交轨迹的安全校验与执行、接触判定和程序示教。
 - **`runtime/ros2/`**：ROS 2 运行中枢（容器名 `runtime`），负责观测同步、控制租约、Policy 和 Teacher 的轨迹生成与提交、MCAP 录制与离线审计。
 - **`learning/lerobot/`**：ROS-free 学习与策略服务端（容器名 `lerobot`），负责数据集转换、ACT 混合精度训练、模型（`model.safetensors` + `training_args.yaml`）写出与 gRPC Policy 推理服务。
+- **[`learning/rl/`](learning/rl/README.md)**：零 ROS 特权 RL-as-Teacher 学习端（容器名 `rl`），提供 Gymnasium / VectorEnv、TorchRL PPO 短流程、mink IK 和本地 checkpoint 部署。
 - **`hardware/tianji/`**：天机双臂、90C 夹爪与相机驱动、设备配置与独立 Docker 环境（容器名 `tianji`）；真机 ROS 2 接入与 Sim2Real 路线详见 [架构扩展与演进指南](docs/features/架构扩展与演进指南.md)。
 - **`shared/common/`**：公共层，存放跨端接口契约（Policy Protobuf、ROS 2 IDL、JSON Schema）、共享 Python 包与通用工具（含宿主机并行编排），与具体机器人、后端、任务或算法无关。
 - **`shared/robots/<robot-id>/`**：机器人本体公共资产（URDF、STL 网格、跨后端共享档案与机器人级 ROS 扩展，如 `shared/robots/marvin/`）。
@@ -45,7 +46,7 @@ cd sim_dual_arm
 mkdir -p output/build/ros-dev output/build/generated/policy-sdk
 ```
 
-仓库根目录通过 [`env.sh`](env.sh) 统一管理 `runtime`、`mujoco`、`lerobot`、`tianji` 四个 Docker 环境；`env.sh` 完整子命令以及全部宿主机与容器内脚本的参数说明和示例见 [脚本入口与使用指南](docs/features/脚本入口与使用指南.md)。
+仓库根目录通过 [`env.sh`](env.sh) 统一管理 `runtime`、`mujoco`、`lerobot`、`rl`、`tianji` 五个 Docker 环境；`rl` 使用独立 CPU 环境执行有限工程 smoke，入口见 [RL 学习端](learning/rl/README.md)。`env.sh` 完整子命令以及全部宿主机与容器内脚本的参数说明和示例见 [脚本入口与使用指南](docs/features/脚本入口与使用指南.md)。
 
 所有运行与构建产物统一存放在 `output/`（不纳入 Git）：
 - `output/build/`：存放 `runtime` 构建的生成 SDK（`ros-dev/` 与 `generated/policy-sdk/`）。
@@ -312,8 +313,8 @@ scripts/run_policy.sh -i --robot marvin --backend mujoco --task handover --seed 
 
 - **阶段一**：机器人级通用底座（光照/阴影修复、木纹桌面与背景墙、`render_segmentation` 实景背景合成、全仓统一 `30 Hz / 640×480`、三层 DR 与通用双指接触力提取）；
 - **阶段二**：上提公共 `policy_serving`、多槽位 `binding`、扩展版无损 LeRobot Parquet，基于内置 `lerobot-act-v0.6.1` 接入 $\pi_{0.5}$ 训练、跨机工作站 gRPC 推理与 Sim-Real Co-training 引擎；
-- **阶段三**：落地零 ROS `rl_env` 与 `learning/rl/`（Colab 特权 RL-as-Teacher），建新双臂强接触任务并开展强 DR 并行 EGL 无损采数；
-- **阶段四**：真机左爪复装与实物道具标定、20～50 条真机遥操锚定采数、云端 $\pi_{0.5}$ 混合微调与四步漏斗真机闭环验收。
+- **阶段三**：落地零 ROS `rl_env` 与 `learning/rl/`（特权 RL-as-Teacher），完成通用并行 EGL 采数、无损导出与工程短 smoke；具体新任务在总计划 §6.0 落地，作为完整训练前置；
+- **阶段四**：真机通用硬件/FK收口、相机成像锁定、遥操录制/导出及 Co-training 部署与四步漏斗工具链；新道具标定与任务短验收在 §6.0，正式采数、完整混合微调与真实闭环效果在 §6.2～§6.5。
 
 ---
 

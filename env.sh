@@ -27,7 +27,11 @@ usage() {
   runtime       ROS 2 运行端   (runtime/ros2/docker/docker-compose.yml)
   mujoco        MuJoCo 仿真端  (simulation/mujoco/docker/docker-compose.yml)
   lerobot       LeRobot 学习端 (learning/lerobot/docker/docker-compose.yml)
+  rl            强化学习端    (learning/rl/docker/docker-compose.yml)
   tianji        天机硬件端     (hardware/tianji/docker/docker-compose.yml)
+
+RL 并行渲染 (用于 ./env.sh rl / up rl):
+  RL_EGL=1                       显式挂载 NVIDIA GPU / EGL；默认保留 CPU 容器
 
 构建镜像源环境变量 (用于 ./env.sh build <env>):
   DOCKER_MIRROR=<host>            跳过探测，直接使用指定镜像源 (如 docker.m.daocloud.io)
@@ -56,6 +60,12 @@ resolve_env() {
       BASE_IMAGE_DIRECT="huggingface/lerobot-gpu:latest"
       BASE_IMAGE_REPO="huggingface/lerobot-gpu:latest"
       ;;
+    rl)
+      COMPOSE_FILE="$ROOT_DIR/learning/rl/docker/docker-compose.yml"
+      SERVICE="rl"
+      BASE_IMAGE_DIRECT="sim-dual-arm/lerobot:current"
+      BASE_IMAGE_REPO="$BASE_IMAGE_DIRECT"
+      ;;
     tianji)
       COMPOSE_FILE="$ROOT_DIR/hardware/tianji/docker/docker-compose.yml"
       SERVICE="tianji"
@@ -67,12 +77,15 @@ resolve_env() {
       exit 1
       ;;
     *)
-      echo "错误: 未知环境 '$1'。可用环境: runtime, mujoco, lerobot, tianji" >&2
+      echo "错误: 未知环境 '$1'。可用环境: runtime, mujoco, lerobot, rl, tianji" >&2
       exit 1
       ;;
   esac
 
   COMPOSE_ARGS=(-f "$COMPOSE_FILE")
+  if [[ "$SERVICE" == "rl" && "${RL_EGL:-0}" == "1" ]]; then
+    COMPOSE_ARGS+=(-f "$ROOT_DIR/learning/rl/docker/egl.compose.yml")
+  fi
   if [[ "$SERVICE" == "runtime" && -d /dev/input ]]; then
     local input_gid="${RUNTIME_INPUT_GID:-}"
     if [[ -z "$input_gid" ]]; then
@@ -126,6 +139,15 @@ cmd_up() {
 
 cmd_build() {
   resolve_env "${1:-}"
+  if [[ "$SERVICE" == "rl" ]]; then
+    if ! docker image inspect "$BASE_IMAGE_DIRECT" >/dev/null 2>&1; then
+      echo "错误: RL 构建需要已有本地基础镜像 $BASE_IMAGE_DIRECT" >&2
+      return 1
+    fi
+    echo "复用本地学习端镜像构建 RL 环境: $BASE_IMAGE_DIRECT"
+    docker compose "${COMPOSE_ARGS[@]}" build --build-arg "BASE_IMAGE=$BASE_IMAGE_DIRECT" "$SERVICE"
+    return $?
+  fi
   local mirror=""
   local probe_timeout="${DOCKER_PROBE_TIMEOUT_S:-10}"
   local -a mirrors=()
@@ -261,7 +283,7 @@ main() {
       usage
       ;;
     list)
-      echo "runtime mujoco lerobot tianji"
+      echo "runtime mujoco lerobot rl tianji"
       ;;
     ps)
       docker compose -p "$PROJECT_NAME" ps
@@ -294,7 +316,7 @@ main() {
       shift
       cmd_viewer "$@"
       ;;
-    runtime|mujoco|lerobot|tianji)
+    runtime|mujoco|lerobot|rl|tianji)
       cmd_enter "$1"
       ;;
     *)

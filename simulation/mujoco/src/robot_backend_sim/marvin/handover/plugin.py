@@ -16,6 +16,7 @@ from robot_backend_sim.common.tasks.base import (
     TaskPrepareSnapshot,
 )
 from robot_backend_sim.common.tasks.plugin_base import BaseTeacherTaskPlugin
+from robot_backend_sim.marvin.handover.collection_phases import HandoverCollectionPhases
 from robot_backend_sim.marvin.handover.evaluator import HandoverTaskRuntime
 from robot_backend_sim.marvin.handover.gate import HandoverFeedback
 from robot_backend_sim.marvin.handover.observation import (
@@ -114,6 +115,12 @@ class HandoverTaskPlugin(BaseTeacherTaskPlugin):
         else:
             self._runtime.binding = binding
             self._runtime.layout = layout
+
+    def collection_phase_tracker(self, observation: object) -> HandoverCollectionPhases:
+        del observation
+        if self._layout is None:
+            raise _error("TASK_NOT_READY", "task plugin has no bound layout")
+        return HandoverCollectionPhases(self.config, self._layout)
 
     def reset(self, reason: str) -> TaskState:
         if self._bound_scene is not None:

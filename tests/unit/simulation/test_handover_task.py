@@ -24,6 +24,9 @@ sys.path.insert(0, str(ROOT / "simulation/mujoco/src"))
 from robot_backend_sim.marvin.handover.scene_config import load_marvin_scene_config  # noqa: E402
 from robot_backend_sim.common.config.motion_config import load_control_config  # noqa: E402
 from robot_backend_sim.marvin.handover.scene import build_marvin_scene  # noqa: E402
+from robot_backend_sim.marvin.handover.collection_phases import (  # noqa: E402
+    HandoverCollectionPhases,
+)
 from robot_backend_sim.marvin.handover.evaluator import HandoverTaskRuntime  # noqa: E402
 from robot_backend_sim.marvin.handover.gate import HandoverFeedback  # noqa: E402
 from robot_backend_sim.marvin.handover.observation import (  # noqa: E402
@@ -1040,3 +1043,94 @@ def _complete_policy_dual_phase(runtime: HandoverTaskRuntime) -> int:
     assert state.phase == "RUNNING", state.metrics
     assert state.metrics["handover_sequence"]["dual_airborne_stable"] is True
     return time_ns
+
+
+@pytest.mark.parametrize("handoff_style", ["sequential", "near_box", "concurrent"])
+def test_collection_phases_need_measured_release_clearance_and_box_support(handoff_style):
+    runtime = _runtime(())
+    tracker = HandoverCollectionPhases(TASK, LAYOUT)
+    phase_order = [tracker.phase]
+
+    def check(phase, observation, *, proof=(), contained=False, box_force=0.0):
+        metrics = {
+            "handover_sequence": {
+                name: name in proof
+                for name in ("left_airborne_stable", "dual_airborne_stable", "complete")
+            },
+            "block_contained": contained,
+            "box_bottom_support_force_n": box_force,
+        }
+        state = runtime.state.model_copy(update={"metrics": metrics})
+        assert tracker(observation, state) == phase
+        if phase_order[-1] != phase:
+            phase_order.append(phase)
+
+    left_proof = ("left_airborne_stable",)
+    dual_proof = (*left_proof, "dual_airborne_stable")
+    right_proof = (*dual_proof, "complete")
+    check("left_approach", _observation(0, left_single=True))
+    check("left_grasp", _observation(1, left_holding=True, supports=(TABLE_SUPPORT,)))
+    check("left_grasp", _airborne(2, left_holding=True, supports=(TABLE_SUPPORT,)))
+    check("left_lift", _airborne(3, left_holding=True, right_tcp_offset=(0, -0.20, 0)))
+    check("left_lift", _airborne(4, left_holding=True))
+    check("handover_approach", _airborne(5, left_holding=True), proof=left_proof)
+    check("handover_approach", _airborne(6, left_holding=True, right_single=True))
+    check("dual_hold", _airborne(7, left_holding=True, right_holding=True, left_open=CLOSE))
+    check("dual_hold", _airborne(8, right_holding=True, left_open=OPEN))
+    over_box = (*PLACED_CENTER[:2], 0.93)
+    handoff_center = over_box if handoff_style == "near_box" else AIRBORNE_CENTER
+    check("left_release", _observation(
+        9, block_center=handoff_center, right_holding=True, left_open=0.060
+    ), proof=dual_proof)
+    check("left_retreat", _observation(
+        10, block_center=handoff_center, right_holding=True,
+        left_tcp_offset=(0, 0.067, 0.035)
+    ), proof=right_proof)
+    while_retreating = (
+        (0.55, 0.10, 0.93) if handoff_style == "sequential" else over_box
+    )
+    check("left_retreat", _observation(
+        11, block_center=while_retreating, right_holding=True
+    ), proof=right_proof)
+    transport_center = (
+        (0.60, 0.0, 0.93) if handoff_style == "sequential" else over_box
+    )
+    check("right_transport", _observation(
+        12, right_holding=True, block_center=transport_center, left_tcp_offset=(0, 0.13, 0)
+    ), proof=right_proof)
+    # The block remains physically above the rim; do not require containment
+    # before admitting opening or loss of contact over the box.
+    mouth = (*PLACED_CENTER[:2], LAYOUT.box_rim_z + 0.04)
+    check("right_place", _observation(
+        100_000_000, right_holding=True, right_open=CLOSE, block_center=mouth
+    ), proof=right_proof)
+    off_box = (0.90, 0.0, mouth[2])
+    check("right_place", _observation(102_000_000, block_center=off_box), proof=right_proof)
+    check("right_release", _observation(104_000_000, block_center=mouth))
+    check("right_release", _observation(
+        106_000_000, block_center=PLACED_CENTER, supports=(BOX_BOTTOM_SUPPORT,)
+    ), contained=True, box_force=3.0)
+    # 134 ms is the first 2 ms physics tick at/after the 4th 30 Hz sample.
+    check("right_release", _observation(
+        134_000_000, block_center=PLACED_CENTER, supports=(BOX_BOTTOM_SUPPORT,)
+    ), contained=True, box_force=3.0)
+    check("right_release", _observation(
+        136_000_000, block_center=PLACED_CENTER, supports=(BOX_WALL_SUPPORT,)
+    ), contained=True)
+    first_quiet_ns = 138_000_000
+    check("right_release", _observation(
+        first_quiet_ns, block_center=PLACED_CENTER, supports=(BOX_BOTTOM_SUPPORT,)
+    ), contained=True, box_force=3.0)
+    dwell_ns = round(TASK.gates.stable_duration_s * 1e9)
+    check("right_release", _observation(
+        first_quiet_ns + dwell_ns - 2_000_000,
+        block_center=PLACED_CENTER, supports=(BOX_BOTTOM_SUPPORT,)
+    ), contained=True, box_force=3.0)
+    check("stable", _observation(
+        first_quiet_ns + dwell_ns,
+        block_center=PLACED_CENTER, supports=(BOX_BOTTOM_SUPPORT,)
+    ), contained=True, box_force=3.0)
+    assert phase_order == [
+        "left_approach", "left_grasp", "left_lift", "handover_approach", "dual_hold",
+        "left_release", "left_retreat", "right_transport", "right_place", "right_release", "stable",
+    ]

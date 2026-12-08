@@ -12,12 +12,9 @@ import numpy as np
 from robot_contracts.io import canonical_sha256 as canonical_hash
 from robot_contracts.io import sha256_file as file_sha256
 from robot_contracts.project_paths import project_path
+from robot_dataset_io.errors import ExportError
 
 from ..config import PNG_SHA, DatasetConfig
-
-
-class ExportError(ValueError):
-    """A source export failed an auditable precondition."""
 
 
 def load_json_document(path: Path) -> dict[str, Any]:
@@ -129,7 +126,6 @@ def resolve_export_dir(attempt_dir: Path, pattern: str) -> Path:
 
 
 __all__ = [
-    "ExportError",
     "canonical_hash",
     "configure_local_caches",
     "file_sha256",
