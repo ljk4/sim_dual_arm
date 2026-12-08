@@ -7,9 +7,9 @@ import os
 from pathlib import Path
 
 import yaml
-from dual_arm_runtime.offline.evaluation.inference_worker import (
-    _classification,
+from dual_arm_runtime.offline.evaluation.report import (
     _stage_state,
+    classify_episode,
     load_classification,
 )
 from dual_arm_runtime.offline.evaluation.inference_workers import prepare_workers
@@ -90,7 +90,7 @@ def test_episode_classification_reads_recorded_artifacts(tmp_path):
     (episode / "manifest.json").write_text(
         json.dumps({"recording": {"complete": True}, "runtime": {"outcome": "stopped"}})
     )
-    result = _classification(recordings, "run-1", 0, CONFIG)
+    result = classify_episode(recordings / "run-1", 0, CONFIG)
     assert result["succeeded"] is True
     assert result["failure_stage"] == ""
     assert result["record_directory"] == str(episode)
@@ -99,7 +99,7 @@ def test_episode_classification_reads_recorded_artifacts(tmp_path):
 def test_missing_artifacts_report_execution_failure(tmp_path):
     recordings = tmp_path / "recordings"
     recordings.mkdir()
-    result = _classification(recordings, "missing-run", 1, CONFIG)
+    result = classify_episode(recordings / "missing-run", 1, CONFIG)
     assert result["succeeded"] is False
     assert result["failure_stage"] == "执行异常"
 
@@ -146,10 +146,8 @@ def test_prepare_workers_isolates_namespaces_and_domains(tmp_path):
 
 def test_inference_pool_tty_progress_stays_on_single_line(tmp_path, monkeypatch, capsys):
     from dual_arm_runtime.offline import progress as offline_progress
-    from dual_arm_runtime.offline.evaluation.inference_worker import (
-        GENERIC_CLASSIFICATION,
-        InferencePool,
-    )
+    from dual_arm_runtime.offline.evaluation.inference_worker import InferencePool
+    from dual_arm_runtime.offline.evaluation.report import GENERIC_CLASSIFICATION
 
     monkeypatch.setenv("RECORD_PROGRESS_TTY", "1")
     monkeypatch.setenv("COLUMNS", "80")
@@ -194,3 +192,69 @@ def test_inference_pool_tty_progress_stays_on_single_line(tmp_path, monkeypatch,
     pool._render_progress()
     narrow = capsys.readouterr().out.split("\r\x1b[2K")[-1]
     assert offline_progress.display_width(narrow) < 50
+
+
+def test_classification_off_requires_consistent_artifacts_and_no_failure(tmp_path):
+    task_path = tmp_path / "task_result.json"
+    summary_path = tmp_path / "summary.json"
+    outcome = {
+        "recording_mode": "off",
+        "recording_complete": None,
+        "recording_failure_reason": "",
+        "runtime_outcome": "stopped",
+    }
+    task_path.write_text(json.dumps({"task": {"state": "SUCCEEDED"}, **outcome}))
+    summary_path.write_text(json.dumps(outcome))
+    classified = classify_episode(tmp_path, 0, CONFIG)
+    assert classified["succeeded"] is True
+    assert classified["recording_complete"] is None
+    assert not classify_episode(tmp_path, 1, CONFIG)["succeeded"]
+
+    for changes in (
+        {"runtime_outcome": "interrupted"},
+        {"runtime_outcome": "completed"},
+        {"recording_failure_reason": "write failed"},
+        {"recording_complete": True},
+    ):
+        summary_path.write_text(json.dumps(outcome | changes))
+        assert not classify_episode(tmp_path, 0, CONFIG)["succeeded"]
+    summary_path.unlink()
+    assert not classify_episode(tmp_path, 0, CONFIG)["succeeded"]
+
+
+def test_classification_telemetry_still_requires_complete_manifest(tmp_path):
+    (tmp_path / "task_result.json").write_text(json.dumps({"task": {"state": "SUCCEEDED"}}))
+    for complete in (True, False, "true"):
+        (tmp_path / "manifest.json").write_text(
+            json.dumps({
+                "recording": {"mode": "telemetry_only", "complete": complete},
+                "runtime": {"outcome": "stopped"},
+            })
+        )
+        result = classify_episode(tmp_path, 0, CONFIG)
+        assert result["recording_mode"] == "telemetry_only"
+        assert result["succeeded"] is (complete is True)
+
+
+def test_batch_report_writes_readable_unicode(tmp_path):
+    from dual_arm_runtime.offline.evaluation.inference_worker import main
+
+    stage = "稳定确认"
+    recipe = tmp_path / "evaluation.yaml"
+    recipe.write_text(f"stages:\n  - name: {stage}\n    succeeded: true\n", encoding="utf-8")
+    manifest = tmp_path / "workers.json"
+    manifest.write_text(json.dumps({
+        "workers": [{"id": "test"}],
+        "selection": {"recipes": {"evaluation": {"path": str(recipe)}}},
+    }), encoding="utf-8")
+    report = tmp_path / "report.json"
+
+    assert main([
+        "--manifest", str(manifest), "--recordings", str(tmp_path / "recordings"),
+        "--runs-root", str(tmp_path / "runs"), "--console-root", str(tmp_path / "console"),
+        "--report", str(report), "--batch-id", "test", "--episodes", "0", "--seed-start", "1",
+    ]) == 0
+
+    text = report.read_text(encoding="utf-8")
+    assert stage in text
+    assert json.loads(text)["stages"][stage]["total"] == 0

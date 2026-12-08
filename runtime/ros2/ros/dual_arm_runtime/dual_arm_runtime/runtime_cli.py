@@ -16,9 +16,21 @@ from typing import Any
 import rclpy
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.signals import SignalHandlerOptions
-from robot_contracts.project_paths import recordings_root, runs_root
+from robot_contracts.io import write_json_atomic
+from robot_contracts.project_paths import (
+    container_data_root,
+    debug_root,
+    recordings_root,
+    runs_root,
+)
 from robot_run_logging import EventContext
 
+from dual_arm_runtime.interactive_loop import InteractiveLoop
+from dual_arm_runtime.offline.evaluation.report import (
+    GENERIC_CLASSIFICATION,
+    load_classification,
+    read_artifact,
+)
 from dual_arm_runtime.run_logging import (
     check_health,
     emit_best_effort,
@@ -108,12 +120,22 @@ def _parse_arguments(argv: list[str] | None = None) -> tuple[argparse.Namespace,
     parser.add_argument("--run-id", default=None)
     parser.add_argument("--episode-id", default=os.environ.get("RUNTIME_EPISODE_ID", ""))
     parser.add_argument("--runs-output", type=Path, default=None)
-    parser.add_argument("--once", action="store_true")
+    execution = parser.add_mutually_exclusive_group()
+    execution.add_argument("--once", action="store_true")
+    execution.add_argument(
+        "--loop", action="store_true", help="keep an interactive policy evaluation session"
+    )
+    recording = parser.add_mutually_exclusive_group()
+    recording.add_argument("--record-mode", choices=("full", "telemetry_only", "off"))
+    recording.add_argument("--no-record", dest="record_mode", action="store_const", const="off")
+    homing = parser.add_mutually_exclusive_group()
+    homing.add_argument("--auto-home", dest="auto_home", action="store_true", default=None)
+    homing.add_argument("--no-auto-home", dest="auto_home", action="store_false")
     parser.add_argument(
         "-i",
         "--interactive",
         action="store_true",
-        help="prompt for confirmation before resetting/starting and hold IDLE until Ctrl-C",
+        help="require operator confirmation; use with --once or --loop",
     )
     parser.add_argument(
         "--seed",
@@ -140,8 +162,15 @@ def _parse_arguments(argv: list[str] | None = None) -> tuple[argparse.Namespace,
         parser.error("--variant requires --robot/--backend/--task and --role policy")
     if args.robot_namespace is not None and args.robot is None:
         parser.error("--robot-namespace requires --robot/--backend/--task")
-    if args.interactive and not args.once:
-        parser.error("--interactive requires --once")
+    if args.interactive and not (args.once or args.loop):
+        parser.error("--interactive requires --once or --loop")
+    if args.loop:
+        if not args.interactive:
+            parser.error("--loop requires -i/--interactive")
+        if args.role != "policy" or args.robot is None:
+            parser.error("--loop requires a policy --robot/--backend/--task scenario")
+        if args.episode_dir is not None or args.episode_id:
+            parser.error("--loop cannot be used with --episode-dir or --episode-id")
     if args.seed is not None and not 0 <= args.seed <= 2**63 - 1:
         parser.error("--seed must be within [0, 2^63-1]")
     return args, ros_args
@@ -190,6 +219,8 @@ def _load_configuration(args: argparse.Namespace):
                 project_root=args.project_root,
                 policy_endpoint=args.policy_endpoint,
                 selection=resolved.selection,
+                record_mode=args.record_mode,
+                auto_home=args.auto_home,
             )
         if args.shared_root is not None:
             raise ValueError("--shared-root requires --robot/--backend/--task")
@@ -199,6 +230,8 @@ def _load_configuration(args: argparse.Namespace):
             seed=args.seed,
             default_seed=_random_seed() if args.seed is None else None,
             policy_endpoint=args.policy_endpoint,
+            record_mode=args.record_mode,
+            auto_home=args.auto_home,
         )
     except Exception as error:
         _initialization_error(error)
@@ -241,6 +274,7 @@ class _RuntimeProcess:
         self.shutdown_deadline: float | None = None
         self.record_directory = ""
         self.episode_id = ""
+        self.interactive_loop: InteractiveLoop | None = None
 
     def set_fatal(self, error: BaseException) -> None:
         self.fatal_error = True
@@ -308,6 +342,8 @@ class _RuntimeProcess:
                 run_id=self.run_id,
                 initial_episode_id=self.args.episode_id or None,
                 episode_output=self.args.episode_dir,
+                retain_policy_connection=self.args.loop,
+                shutdown_pending=lambda: self.signal_state.requested,
             )
             self.executor = SingleThreadedExecutor()
             self.executor.add_node(self.node)
@@ -440,6 +476,10 @@ class _RuntimeProcess:
                 if self._shutdown_step():
                     break
                 continue
+            if self.interactive_loop is not None and not self.interactive_loop.tick(
+                node, lambda: self.signal_state.requested or node.shutdown_requested
+            ):
+                break
             try:
                 assert self.executor is not None
                 self.executor.spin_once(timeout_sec=0.1)
@@ -475,6 +515,9 @@ class _RuntimeProcess:
             self.run_loop()
             self._await_worker()
             self._set_exit_code()
+            if self.interactive_loop is not None:
+                self.interactive_loop.collect_finished(node=self.node, exit_code=self.exit_code)
+                self.interactive_loop.write_report(stopped_early=self.signal_state.requested)
             if not self.stopping_logged:
                 self.emit_stopping(self.current_failure_code(), "process leaving main")
         except BaseException as error:
@@ -622,7 +665,8 @@ def _print_configuration_summary(
     print(
         f"动作来源: {recipe.action_source} | 命名空间: {recipe.robot_namespace} | "
         f"终止模式: {getattr(stream, 'termination_mode', '-')} | "
-        f"seed: {recipe.reset.seed}",
+        f"seed: {recipe.reset.seed} | 录制: {recipe.recording.mode} | "
+        f"归位: 启动={recipe.homing.on_start}, 结束={recipe.homing.on_finish}",
         flush=True,
     )
     print(f"输出目录: {args.output_dir}", flush=True)
@@ -720,9 +764,21 @@ def _format_task_outcome(record_directory: str) -> str:
 def main() -> None:
     args, ros_args = _parse_arguments()
     configuration = _load_configuration(args)
+    session_root = (
+        debug_root(container_data_root(), args.robot, args.backend, args.task) / "eval-sessions"
+        if args.loop
+        else None
+    )
     try:
         if args.output_dir is None:
-            args.output_dir = recordings_root(args.robot, args.backend, args.task)
+            if session_root is not None:
+                args.output_dir = session_root
+            elif configuration.recipe.recording.mode == "off":
+                args.output_dir = debug_root(
+                    container_data_root(), args.robot, args.backend, args.task
+                ) / "eval-episodes"
+            else:
+                args.output_dir = recordings_root(args.robot, args.backend, args.task)
         runs_output = (
             args.runs_output
             if args.runs_output is not None
@@ -732,7 +788,7 @@ def main() -> None:
             if args.run_id is None:
                 run_id = validate_run_id(
                     _unique_run_id(
-                        args.output_dir,
+                        session_root if session_root is not None else args.output_dir,
                         runs_output,
                         _interactive_run_id_base(args, configuration),
                     )
@@ -741,7 +797,7 @@ def main() -> None:
                 run_id = validate_run_id(args.run_id)
             if args.episode_id:
                 validate_run_id(args.episode_id)
-            else:
+            elif not args.loop:
                 args.episode_id = run_id
         else:
             if args.run_id is None:
@@ -757,7 +813,28 @@ def main() -> None:
                 args.episode_id = run_id
     except ValueError as error:
         raise SystemExit(f"invalid run/episode id: {error}") from error
-    if args.interactive:
+    loop = None
+    if session_root is not None:
+        session_dir = session_root / run_id
+        if args.output_dir == session_root:
+            args.output_dir = session_dir / "episodes"
+        try:
+            if configuration.recipe.action_source != "policy":
+                raise ValueError("--loop requires action_source: policy")
+            evaluation = configuration.selection.get("evaluation_recipe")
+            classification = (
+                load_classification(Path(evaluation)) if evaluation else GENERIC_CLASSIFICATION
+            )
+            session_dir.mkdir(parents=True, exist_ok=False)
+            loop = InteractiveLoop(
+                session_dir, args.output_dir, configuration.recipe.reset.seed, classification,
+                allow_recovery=configuration.recipe.homing.on_fault == "prompt",
+            )
+            loop.write_report()
+        except (OSError, ValueError) as error:
+            _initialization_error(error)
+        print(f"交互评估报告: {session_dir / 'report.json'}", flush=True)
+    elif args.interactive:
         _confirm_start(args, configuration, run_id)
     try:
         session = initialize_run(
@@ -777,6 +854,7 @@ def main() -> None:
         install_signal_handlers(signal_state),
         ros_args,
     )
+    process.interactive_loop = loop
     try:
         process.execute()
     finally:
@@ -788,10 +866,19 @@ def main() -> None:
         process_outcome=process_outcome,
         logging_closed=logging_closed,
     )
-    summary_path = session.run_directory / "summary.json"
-    summary_path.write_text(
-        json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    episode_summary = (
+        read_artifact(Path(process.record_directory) / "summary.json")
+        if process.record_directory
+        else {}
     )
+    mode = configuration.recipe.recording.mode
+    summary.update(
+        recording_mode=mode,
+        recording_complete=episode_summary.get("recording_complete"),
+        recording_failure_reason=episode_summary.get("recording_failure_reason", ""),
+        runtime_outcome=episode_summary.get("runtime_outcome", ""),
+    )
+    write_json_atomic(session.run_directory / "summary.json", summary)
     outcome_zh = {
         "succeeded": "正常结束",
         "failed": "执行失败",

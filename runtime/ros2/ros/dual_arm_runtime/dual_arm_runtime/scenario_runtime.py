@@ -176,6 +176,9 @@ def resolve_scenario_runtime(
     }
     if variant_source is not None:
         selection["recipe_variant"] = variant_source
+    evaluation = resolved.references.get("recipes.evaluation")
+    if evaluation is not None:
+        selection["evaluation_recipe"] = str(evaluation.path)
     _override_profile_paths(document, resolved)
     if role == "teleop":
         teleop = dict(document.get("teleop") or {})

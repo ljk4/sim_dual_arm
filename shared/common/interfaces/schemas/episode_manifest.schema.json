@@ -60,6 +60,7 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "mode": {"enum": ["full", "telemetry_only"]},
         "complete": {
           "type": "boolean"
         },

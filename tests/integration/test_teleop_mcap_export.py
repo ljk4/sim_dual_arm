@@ -193,7 +193,8 @@ def _episode(configuration, pilot, episode_number):
     )
     assert committed == raw and list((raw / "recording").glob("*.mcap"))
     manifest = json.loads((raw / "manifest.json").read_text())
-    assert manifest["test_only"] and manifest["recording"]["complete"]
+    assert manifest["test_only"]
+    assert manifest["recording"] == {"mode": "full", "complete": True, "failure_reason": ""}
     assert manifest["runtime"] == {"outcome": "stopped", "reason": "TASK_SUCCEEDED"}
     assert manifest["message_counts"][f"{NAMESPACE}/execution_feedback"] == 3
     assert [manifest["message_counts"][topic] for topic in frame_topics.values()] == [

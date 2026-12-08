@@ -172,6 +172,69 @@ class TeleopConfig(StrictMappingModel):
     joy_topic: NonEmptyStr = "/teleop/joy"
 
 
+class HomingConfig(StrictMappingModel):
+    """Opt-in bounded joint-space return, with no automatic fault recovery."""
+
+    on_start: bool = False
+    on_finish: bool = False
+    target: NonEmptyStr | _VECTOR = "profile_initial"
+    poses: dict[NonEmptyStr, _VECTOR] = Field(default_factory=dict)
+    velocity_scale: Annotated[PositiveFloat, Field(le=1.0)] = 0.2
+    accel_scale: Annotated[PositiveFloat, Field(le=1.0)] = 0.2
+    gripper_policy: Literal["keep", "open_before", "open_after"] = "keep"
+    gripper_openings: dict[NonEmptyStr, StrictFloat] = Field(default_factory=dict)
+    gripper_joint_names: Annotated[tuple[NonEmptyStr, ...], BeforeValidator(as_tuple)] = ()
+    on_fault: Literal["hold", "prompt"] = "hold"
+
+    @property
+    def enabled(self) -> bool:
+        return self.on_start or self.on_finish
+
+    def target_positions(self, profile: RobotProfile) -> tuple[float, ...]:
+        if isinstance(self.target, tuple):
+            return self.target
+        if self.target == "profile_initial":
+            return profile.initial_positions
+        if self.target not in self.poses:
+            raise _error("homing.target", f"unknown named pose: {self.target!r}")
+        return self.poses[self.target]
+
+    def gripper_axes(self, profile: RobotProfile) -> tuple[str, ...]:
+        # Profiles currently have no actuator-role field. Hold every linear axis
+        # by default; a recipe may explicitly identify its gripper axes instead.
+        return self.gripper_joint_names or tuple(j.name for j in profile.joints if j.unit == "m")
+
+    def validate_profile(self, profile: RobotProfile) -> None:
+        def check_vector(label: str, values: tuple[float, ...]) -> None:
+            if len(values) != len(profile.joints):
+                raise _error(label, "must contain one SI position per Profile joint")
+            for joint, value in zip(profile.joints, values, strict=True):
+                if not joint.minimum <= value <= joint.maximum:
+                    raise _error(label, f"{joint.name!r} is outside its Profile position limits")
+
+        if "profile_initial" in self.poses:
+            raise _error("homing.poses", "'profile_initial' is reserved")
+        for name, positions in self.poses.items():
+            check_vector(f"homing.poses.{name}", positions)
+        check_vector("homing.target", self.target_positions(profile))
+        grippers = self.gripper_axes(profile)
+        if len(set(grippers)) != len(grippers):
+            raise _error("homing.gripper_joint_names", "must be unique")
+        if any(name not in profile.joint_names for name in grippers):
+            raise _error("homing.gripper_joint_names", "must name Profile joints")
+        if self.gripper_policy != "keep" and not self.gripper_openings:
+            raise _error("homing.gripper_openings", "opening requires explicit axis names and values")
+        if self.gripper_policy == "keep" and self.gripper_openings:
+            raise _error("homing.gripper_openings", "opening values require open_before or open_after")
+        for joint in profile.joints:
+            if joint.name in self.gripper_openings:
+                value = self.gripper_openings[joint.name]
+                if not joint.minimum <= value <= joint.maximum:
+                    raise _error("homing.gripper_openings", f"{joint.name!r} is outside its limits")
+        if not set(self.gripper_openings) <= set(grippers):
+            raise _error("homing.gripper_openings", "must name configured gripper axes")
+
+
 class RuntimeRecipe(StrictMappingModel):
     robot_profile: NonEmptyStr
     observation_schema: NonEmptyStr
@@ -200,6 +263,7 @@ class RuntimeRecipe(StrictMappingModel):
     follower: FollowerConfig | None = Field(default=None, exclude=True)
     logging: LogSettings = LogSettings()
     recording: RecordingSettings = RecordingSettings()
+    homing: HomingConfig = HomingConfig()
 
     @model_validator(mode="before")
     @classmethod
@@ -222,6 +286,15 @@ class RuntimeRecipe(StrictMappingModel):
             raise contract_error("renew_interval_ns", "must be less than half of lease_duration_ns")
         if self.control.terminal_timeout_s <= self.command_timeout_s:
             raise contract_error("control.terminal_timeout_s", "must exceed command_timeout_s")
+        if self.homing.on_start and self.reset.enabled:
+            raise contract_error(
+                "homing.on_start", "cannot run with reset.enabled: true; use a variant to disable reset"
+            )
+        if self.action_source != "policy":
+            if self.homing.enabled:
+                raise contract_error("homing", "teacher and teleop_gamepad do not allow homing")
+            if self.recording.mode != "full":
+                raise contract_error("recording.mode", "teacher and teleop_gamepad require full recording")
         if self.action_source == "policy" and self.policy is None:
             raise contract_error("policy", "policy section requires a policy block")
         if self.action_source == "teacher" and self.teacher is None:
@@ -370,6 +443,8 @@ def load_runtime_configuration(
     seed: int | None = None,
     default_seed: int | None = None,
     policy_endpoint: str | None = None,
+    record_mode: str | None = None,
+    auto_home: bool | None = None,
 ) -> RuntimeConfiguration:
     path = project_path(config_path, project_root).resolve()
     document = _load(path)
@@ -388,6 +463,8 @@ def load_runtime_configuration(
         base_dir=path.parent,
         project_root=project_root,
         policy_endpoint=policy_endpoint,
+        record_mode=record_mode,
+        auto_home=auto_home,
     )
 
 
@@ -398,6 +475,8 @@ def load_runtime_configuration_document(
     base_dir: Path,
     project_root: Path,
     policy_endpoint: str | None = None,
+    record_mode: str | None = None,
+    auto_home: bool | None = None,
     selection: dict[str, Any] | None = None,
 ) -> RuntimeConfiguration:
     """Validate one already-resolved in-memory recipe.
@@ -463,10 +542,20 @@ def load_runtime_configuration_document(
         "control_constraints": str(control_path),
         "follower": follower,
     }
+    for name, overrides in (
+        ("recording", {} if record_mode is None else {"mode": record_mode}),
+        ("homing", {} if auto_home is None else {"on_start": auto_home, "on_finish": auto_home}),
+    ):
+        if overrides:
+            current = document.get(name, {})
+            if not isinstance(current, dict):
+                raise _error(f"{label}.{name}", "must be an object")
+            document[name] = {**current, **overrides}
     try:
         recipe = RuntimeRecipe(**document)
     except StrictMappingError as error:
         raise _error(label, f"{error.field}: {error.message}") from error
+    recipe.homing.validate_profile(profile)
     effective = recipe.model_dump(
         mode="json",
         exclude={"logging", "recording", "follower", "control_constraints", "follower_config"},

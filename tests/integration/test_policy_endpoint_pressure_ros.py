@@ -358,3 +358,86 @@ def test_policy_endpoint_pressure(case, tmp_path):
         final = next(row for row in reversed(references) if row["phase"] == "CANCELED")
         assert max(abs(v) for v in final["velocities"]) < 1e-8
         assert max(abs(a - b) for a, b in zip(final["positions"], final["measured"], strict=True)) < 1e-6
+
+
+def test_interactive_runtime_reuses_transport_and_homes_on_the_leased_follower(tmp_path):
+    """Two completed policy sessions and a multi-block return, on a fake SI port only."""
+    endpoint_config, fake = load_fake_config(FAKE)
+    provider = FakeProvider(endpoint_config, fake)
+    servicer = PressureServicer(endpoint_config, provider, "delay_ok")
+    server = grpc.server(ThreadPoolExecutor(max_workers=4))
+    policy_pb2_grpc.add_PolicyServiceServicer_to_server(servicer, server)
+    endpoint = f"127.0.0.1:{server.add_insecure_port('127.0.0.1:0')}"
+    server.start()
+    namespace = f"/return_{uuid.uuid4().hex[:8]}"
+    context = multiprocessing.get_context("spawn")
+    stop, ready = context.Event(), context.Event()
+    backend = context.Process(
+        target=_backend, args=(namespace, endpoint, "delay_ok", stop, ready, tmp_path / "port.json")
+    )
+    backend.start()
+    runtime = executor = None
+    trace = RuntimeTrace()
+    try:
+        assert ready.wait(10), "fake port never ready"
+        rclpy.init()
+        configuration = _configuration(namespace, endpoint, "delay_ok")
+        goal = list(configuration.profile.initial_positions)
+        goal[0] += 0.2
+        homing = configuration.recipe.homing.model_copy(update={
+            "on_start": True, "on_finish": True, "target": tuple(goal), "velocity_scale": 0.12,
+        })
+        recipe = configuration.recipe.model_copy(update={
+            "homing": homing,
+            "recording": type(configuration.recipe.recording)(mode="off"),
+        })
+        configuration = configuration.model_copy(update={"recipe": recipe})
+        runtime = RuntimeNode(configuration, tmp_path / "episodes", False, log=trace,
+                              retain_policy_connection=True)
+        executor = MultiThreadedExecutor(num_threads=4)
+        executor.add_node(runtime)
+
+        first = runtime.start_episode()
+        assert _wait(executor, lambda: runtime.done.is_set() and not runtime.worker_alive(), 25)
+        if runtime.failure_reason:
+            pytest.fail(runtime.failure_reason + "\n" + "\n".join(
+                str((event["event"], event["reason"], event["fields"])) for event in trace.events
+            ), pytrace=False)
+        connection = runtime._episode.policy_connection
+        assert connection is not None and not connection.session_id
+        second = runtime.start_episode()
+        assert _wait(executor, lambda: runtime.done.is_set() and not runtime.worker_alive(), 25)
+        if runtime.failure_reason:
+            pytest.fail(runtime.failure_reason + "\n" + "\n".join(
+                str((event["event"], event["reason"], event["fields"])) for event in trace.events
+            ), pytrace=False)
+        assert runtime._episode.policy_connection is connection
+
+        assert first != second
+        assert len(set(provider.closed)) == 2
+        states = [event for event in trace.events if event["event"] == "homing.stage_completed"]
+        assert len(states) >= 3  # At least first startup and both post-policy returns.
+        assert any(event["fields"]["blocks"] > 1 for event in states)
+        for episode_id in (first, second):
+            files = sorted(path.name for path in (tmp_path / "episodes" / episode_id).iterdir())
+            assert files == ["summary.json", "task_result.json"]
+    finally:
+        if runtime is not None and runtime.worker_alive():
+            runtime.request_shutdown("SIGTERM")
+            if executor is not None:
+                _wait(executor, lambda: not runtime.worker_alive(), 12)
+        if executor is not None:
+            executor.shutdown(timeout_sec=5)
+        if runtime is not None:
+            runtime.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+        stop.set()
+        backend.join(12)
+        if backend.is_alive():
+            backend.terminate()
+            backend.join(4)
+        server.stop(0).wait(5)
+    port = json.loads((tmp_path / "port.json").read_text())
+    assert port["test_only"] and not port["fault"] and not port["error"]
+    assert port["applied"][-1][1][0] == pytest.approx(goal[0], abs=1e-8)

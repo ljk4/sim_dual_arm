@@ -10,6 +10,7 @@ from robot_contracts.trajectory.spline import ReferenceSample
 from robot_trajectory.transition_retiming import (
     reachable_bounds,
     retime_action_window,
+    retime_rest_to_rest,
 )
 
 JOINT_NAMES = (
@@ -252,3 +253,12 @@ def test_reachable_bounds_match_the_documented_envelope(position, velocity, time
     lower, upper = reachable_bounds(position, velocity, joint, 0.5, time_s)
     assert lower == pytest.approx(expected[0], abs=1e-9)
     assert upper == pytest.approx(expected[1], abs=1e-9)
+
+
+def test_rest_to_rest_enforces_block_budget_after_float_rounding():
+    # 134 ms is nominally 67 blocks, but its nanosecond conversion lands
+    # one floating-point ulp above that budget and rounds up to 68 blocks.
+    args = ((0.0,), (0.134,), (1.5,), (100.0,), 2_000_000)
+    assert retime_rest_to_rest(*args, max_blocks=68).block_count == 68
+    with pytest.raises(ValueError, match="block budget"):
+        retime_rest_to_rest(*args, max_blocks=67)

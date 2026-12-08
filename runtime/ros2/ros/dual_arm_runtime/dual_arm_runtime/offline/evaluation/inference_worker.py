@@ -10,12 +10,18 @@ import sys
 import threading
 import time
 import traceback
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-import yaml
+from robot_contracts.io import write_json_atomic
 
+from dual_arm_runtime.offline.evaluation.report import (
+    GENERIC_CLASSIFICATION,
+    ClassificationConfig,
+    classify_episode,
+    load_classification,
+    summarize_episodes,
+)
 from dual_arm_runtime.offline.progress import (
     ascii_bar,
     finish_progress_line,
@@ -26,148 +32,6 @@ from dual_arm_runtime.offline.progress import (
 )
 
 ROOT = Path(os.environ.get("PROJECT_ROOT") or Path(__file__).resolve().parents[7])
-
-
-@dataclass(frozen=True)
-class ClassificationStage:
-    """One ordered failure stage: label plus the condition names it requires."""
-
-    name: str
-    label: str
-    conditions: tuple[str, ...] = ()
-    succeeded: bool = False
-
-
-@dataclass(frozen=True)
-class ClassificationConfig:
-    """Per-scenario failure taxonomy, loaded from a recipe-owned YAML."""
-
-    stages: tuple[ClassificationStage, ...]
-    dropped_prefix: str
-    dropped_label: str
-
-    @property
-    def stage_names(self) -> tuple[str, ...]:
-        return tuple(stage.name for stage in self.stages)
-
-    def label(self, name: str) -> str:
-        for stage in self.stages:
-            if stage.name == name:
-                return stage.label
-        return name
-
-
-GENERIC_CLASSIFICATION = ClassificationConfig(
-    stages=(ClassificationStage(name="result", label="结果", succeeded=True),),
-    dropped_prefix="DROPPED",
-    dropped_label="搬运/放置（掉落）",
-)
-
-
-def load_classification(path: Path) -> ClassificationConfig:
-    """Load a scenario-owned evaluation taxonomy (plain dataclasses, no Pydantic)."""
-    document = yaml.safe_load(path.read_text(encoding="utf-8"))
-    if not isinstance(document, dict):
-        raise ValueError(f"classification config is not a mapping: {path}")
-    raw_stages = document.get("stages")
-    if not isinstance(raw_stages, list) or not raw_stages:
-        raise ValueError(f"classification config has no stages: {path}")
-    stages = tuple(
-        ClassificationStage(
-            name=str(stage.get("name")),
-            label=str(stage.get("label", stage.get("name"))),
-            conditions=tuple(str(c) for c in stage.get("conditions", []) or []),
-            succeeded=bool(stage.get("succeeded", False)),
-        )
-        for stage in raw_stages
-        if isinstance(stage, dict)
-    )
-    if not any(stage.succeeded for stage in stages):
-        raise ValueError(f"classification config has no succeeded stage: {path}")
-    return ClassificationConfig(
-        stages=stages,
-        dropped_prefix=str(document.get("dropped_prefix", "DROPPED")),
-        dropped_label=str(document.get("dropped_label", "搬运/放置（掉落）")),
-    )
-
-
-def _conditions(task: dict[str, Any]) -> dict[str, bool]:
-    metrics = task.get("metrics")
-    result: dict[str, bool] = {}
-    if isinstance(metrics, dict):
-        for item in metrics.get("conditions", []):
-            if isinstance(item, dict) and isinstance(item.get("name"), str):
-                result[item["name"]] = bool(item.get("passed"))
-    return result
-
-
-def _stage_state(
-    task: dict[str, Any], config: ClassificationConfig
-) -> tuple[str, str, dict[str, bool]]:
-    """Return (failure_stage, failure_reason, reached_milestones)."""
-    reason = str(task.get("failure_reason") or task.get("reason") or "")
-    condition_stages = [stage for stage in config.stages if stage.conditions]
-    if not task.get("state") and not reason:
-        return (
-            "执行异常",
-            "未产出有效的 task_result.json",
-            {stage.name: False for stage in condition_stages},
-        )
-    conditions = _conditions(task)
-    reached = {
-        stage.name: not any(
-            conditions.get(name) is False
-            for name in stage.conditions
-            if name in conditions
-        )
-        for stage in condition_stages
-    }
-    if task.get("state") == "SUCCEEDED":
-        return "", reason, {stage.name: True for stage in config.stages}
-    if config.dropped_prefix and reason.startswith(config.dropped_prefix):
-        return config.dropped_label, reason, reached
-    for stage in condition_stages:
-        if not reached[stage.name]:
-            return stage.label, reason, reached
-    terminal = next((stage for stage in config.stages if stage.succeeded), None)
-    return terminal.label if terminal else "", reason, reached
-
-
-def _classification(
-    recordings: Path, run_id: str, exit_code: int, config: ClassificationConfig
-) -> dict[str, Any]:
-    episode_dir = recordings / run_id
-    task: dict[str, Any] = {}
-    manifest: dict[str, Any] = {}
-    try:
-        task = json.loads((episode_dir / "task_result.json").read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        task = {}
-    try:
-        manifest = json.loads((episode_dir / "manifest.json").read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        manifest = {}
-    task_section = task.get("task") if isinstance(task.get("task"), dict) else {}
-    recording = manifest.get("recording") if isinstance(manifest.get("recording"), dict) else {}
-    runtime = manifest.get("runtime") if isinstance(manifest.get("runtime"), dict) else {}
-    succeeded = bool(
-        exit_code == 0
-        and task_section.get("state") == "SUCCEEDED"
-        and isinstance(runtime, dict)
-        and runtime.get("outcome") in {"stopped", "completed"}
-        and recording.get("complete") is True
-    )
-    failure_stage, failure_reason, reached = _stage_state(task_section, config)
-    return {
-        "succeeded": succeeded,
-        "failure_stage": "" if succeeded else failure_stage,
-        "failure_reason": "" if succeeded else failure_reason,
-        "milestones": reached,
-        "task_outcome": task_section.get("state") or "",
-        "runtime_outcome": str(runtime.get("outcome") or ""),
-        "recording_complete": bool(recording.get("complete")),
-        "record_directory": str(episode_dir),
-    }
 
 
 def _format_duration(seconds: float | None) -> str:
@@ -304,9 +168,7 @@ class InferencePool:
                 check=False,
             )
         wall_s = time.monotonic() - started
-        classified = _classification(
-            self.recordings, run_id, result.returncode, self.classification
-        )
+        classified = classify_episode(self.recordings / run_id, result.returncode, self.classification)
         record = {
             "index": index,
             "worker": worker["id"],
@@ -414,43 +276,14 @@ class InferencePool:
         return 0 if self.failed == 0 else 1
 
     def summary(self) -> dict[str, Any]:
-        elapsed = round(time.monotonic() - self.started, 3)
-        attempted = len(self.episodes)
-        succeeded = self.succeeded
-        stages: dict[str, dict[str, int]] = {}
-        for name in self.classification.stage_names:
-            reached = sum(
-                1 for item in self.episodes if item.get("milestones", {}).get(name)
-            )
-            stages[name] = {"reached": reached, "total": attempted}
-        failures: dict[str, dict[str, Any]] = {}
-        for item in self.episodes:
-            if item["succeeded"]:
-                continue
-            key = item.get("failure_stage") or "未分类"
-            bucket = failures.setdefault(
-                key, {"count": 0, "reasons": {}, "seeds": []}
-            )
-            bucket["count"] += 1
-            reason = item.get("failure_reason") or "无原因"
-            bucket["reasons"][reason] = bucket["reasons"].get(reason, 0) + 1
-            bucket["seeds"].append(item["seed"])
         return {
             "batch_id": self.args.batch_id,
             "requested": self.args.episodes,
-            "attempted": attempted,
-            "succeeded": succeeded,
-            "failed": self.failed,
-            "success_rate_percent": round(succeeded / attempted * 100.0, 2)
-            if attempted
-            else 0.0,
             "workers": len(self.workers),
             "seed_start": self.args.seed_start,
-            "elapsed_s": elapsed,
+            "elapsed_s": round(time.monotonic() - self.started, 3),
             "stopped_early": self.stopped.is_set(),
-            "stages": stages,
-            "failure_groups": failures,
-            "episodes": self.episodes,
+            **summarize_episodes(self.episodes, self.classification),
         }
 
 
@@ -491,10 +324,7 @@ def main(argv: list[str] | None = None) -> int:
         )
     code = pool.run()
     summary = pool.summary()
-    args.report.parent.mkdir(parents=True, exist_ok=True)
-    args.report.write_text(
-        json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
-    )
+    write_json_atomic(args.report, summary, ensure_ascii=False)
     print("=== 并行推理结果 ===", flush=True)
     early_stop = "（已达连续失败上限提前停止）" if summary["stopped_early"] else ""
     print(

@@ -11,7 +11,7 @@ from __future__ import annotations
 import threading
 import time
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from rclpy.callback_groups import ReentrantCallbackGroup
@@ -81,6 +81,8 @@ class RuntimeNode(Node):
         run_id: str = "",
         initial_episode_id: str | None = None,
         episode_output: Path | None = None,
+        retain_policy_connection: bool = False,
+        shutdown_pending: Callable[[], bool] | None = None,
     ) -> None:
         super().__init__("episode_runtime")
         self.config = configuration
@@ -93,7 +95,8 @@ class RuntimeNode(Node):
         self._condition = threading.Condition()
         self._init_stream_state(configuration)
         self._init_episode(
-            configuration, output, log, run_id, initial_episode_id, episode_output
+            configuration, output, log, run_id, initial_episode_id, episode_output,
+            retain_policy_connection, shutdown_pending,
         )
         self._callbacks = RuntimeCallbacks(self)
         self._setup_ros(auto_start)
@@ -140,6 +143,8 @@ class RuntimeNode(Node):
         run_id: str,
         initial_episode_id: str | None,
         episode_output: Path | None = None,
+        retain_policy_connection: bool = False,
+        shutdown_pending: Callable[[], bool] | None = None,
     ) -> None:
         self._episode = EpisodeRunner(
             configuration,
@@ -159,6 +164,8 @@ class RuntimeNode(Node):
             run_id=run_id,
             initial_episode_id=initial_episode_id,
             episode_output=episode_output,
+            retain_policy_connection=retain_policy_connection,
+            shutdown_pending=shutdown_pending,
         )
         self._control = self._episode.control
         self._task_client = None
@@ -544,14 +551,16 @@ class RuntimeNode(Node):
             from dual_arm_runtime.simulation.task_client import TASK_STATE_MESSAGE_TYPE
 
             topics[f"{self._root}/task_state"] = TASK_STATE_MESSAGE_TYPE
-        for topic in self._camera_topics.values():
-            topics[topic] = "robot_api_msgs/msg/CameraFrame"
+        if self._recipe.recording.mode == "full":
+            for topic in self._camera_topics.values():
+                topics[topic] = "robot_api_msgs/msg/CameraFrame"
         if self.teleop is not None:
             topics[self.teleop.joy_topic] = "sensor_msgs/msg/Joy"
             topics["/runtime/teleop_state"] = "std_msgs/msg/String"
         return topics
 
     def destroy_node(self) -> None:
+        self._episode.close_policy_connection()
         if self.teleop is not None:
             self.teleop.close()
         super().destroy_node()
@@ -622,19 +631,25 @@ class RuntimeNode(Node):
         self._episode.record("/runtime/observation_index", message, observation.stamp_ns)
         self._indices.publish(message)
 
+    def start_episode(self) -> str:
+        task_id = (
+            self._recipe.policy.task_id
+            if self._recipe.policy is not None
+            else self._recipe.teacher.task_id
+            if self._recipe.teacher is not None
+            else "runtime-diagnostic"
+        )
+        return self._episode.start(task_id)
+
+    def start_homing(self) -> str:
+        return self._episode.start("", homing_only=True)
+
     def _auto_start(self) -> None:
         self._auto_timer.cancel()
         if self.shutdown_requested:
             return
         try:
-            task_id = (
-                self._recipe.policy.task_id
-                if self._recipe.policy is not None
-                else self._recipe.teacher.task_id
-                if self._recipe.teacher is not None
-                else "runtime-diagnostic"
-            )
-            self._episode.start(task_id)
+            self.start_episode()
         except ContractError as error:
             self.get_logger().error(f"Cannot auto-start episode: {error}")
 

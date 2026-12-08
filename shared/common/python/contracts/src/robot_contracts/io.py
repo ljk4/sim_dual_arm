@@ -34,12 +34,16 @@ def canonical_sha256(document: object) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-def write_json_atomic(path: Path, document: object, *, indent: int | None = 2) -> None:
+def write_json_atomic(
+    path: Path, document: object, *, indent: int | None = 2, ensure_ascii: bool = True
+) -> None:
     """Atomically write a finite JSON document via same-directory temporary replace."""
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     temporary = target.with_name(f".{target.name}.{os.getpid()}.tmp")
-    text = json.dumps(document, indent=indent, sort_keys=True, allow_nan=False) + "\n"
+    text = json.dumps(
+        document, indent=indent, sort_keys=True, allow_nan=False, ensure_ascii=ensure_ascii
+    ) + "\n"
     try:
         temporary.write_text(text, encoding="utf-8")
         os.replace(temporary, target)

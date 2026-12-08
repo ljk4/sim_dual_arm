@@ -6,6 +6,8 @@ import json
 from pathlib import Path
 
 from robot_contracts.episodes import RuntimeOutcome, RuntimeResult, TaskOutcome
+from robot_contracts.io import write_json_atomic
+from robot_contracts.models import ContractError
 from robot_run_logging import EventContext, Scalar
 
 from dual_arm_runtime.episode_runner_io import EpisodeLifecycle
@@ -32,7 +34,10 @@ def stat_fields(stats: RecordingStats | None) -> dict[str, Scalar]:
 
 
 def _cleanup(runner: EpisodeLifecycle, episode_id: str, clock_epoch: int | None) -> None:
-    if runner.managed_runtime is not None:
+    if runner.failure_reason or runner.shutdown_pending:
+        raw_reason = runner.current_runtime_result().reason or "RUNTIME_SHUTDOWN"
+        cleanup_reason = " ".join(raw_reason.split())[:128] or "RUNTIME_SHUTDOWN"
+    elif runner.managed_runtime is not None:
         cleanup_reason = runner.managed_runtime.reason
     else:
         cleanup_reason = "EPISODE_END" if runner.end_requested else "RUNTIME_SHUTDOWN"
@@ -66,6 +71,7 @@ def _write_task_fact(
     manifest: dict,
     episode_id: str,
     clock_epoch: int | None,
+    summary: dict | None = None,
 ) -> None:
     try:
         document = task_fact_document(
@@ -79,10 +85,12 @@ def _write_task_fact(
             document["evaluation_source"] = "human"
             document["evaluated"] = runner.task_result.outcome is TaskOutcome.SUCCEEDED
             document["human_accepted"] = document["evaluated"]
-        temporary = path / "task_result.json.tmp"
-        temporary.write_text(json.dumps(document, indent=2, allow_nan=False) + "\n")
-        temporary.replace(path / "task_result.json")
+        if summary is not None:
+            document.update(summary)
+        write_json_atomic(path / "task_result.json", document)
     except Exception as error:  # noqa: BLE001 - sidecar must not fake manifest truth
+        if summary is not None:
+            runner.append_fault(f"TASK_RESULT_WRITE_FAILED: {error}")
         runner.emit(
             "task.result.write_failed",
             level="ERROR",
@@ -191,6 +199,7 @@ def _emit_finished(
         fields={
             "task_id": runner.task_id,
             "record_directory": runner.current_path or None,
+            "recording_mode": runner.configuration.recipe.recording.mode,
             "recording_complete": recording_complete,
             "recording_failure_reason": recording_failure or None,
             "runtime_outcome": runtime.outcome.value,
@@ -211,7 +220,11 @@ def _print_summary(
 ) -> None:
     runtime = runner.current_runtime_result()
     task = runner.task_result
-    recording = "完整" if recording_complete else f"不完整（{recording_failure}）"
+    recording = (
+        "关闭" if runner.configuration.recipe.recording.mode == "off"
+        else "完整" if recording_complete
+        else f"不完整（{recording_failure}）"
+    )
     print(
         f"本局结束：任务 {task.outcome.value}"
         f"{'' if not task.reason else f'（{task.reason}）'} | "
@@ -222,21 +235,96 @@ def _print_summary(
     )
 
 
+def _can_home_after(runner: EpisodeLifecycle) -> bool:
+    return (
+        runner.configuration.recipe.homing.on_finish
+        and runner.context is not None
+        and bool(runner.control.lease_id)
+        and not runner.failure_reason
+        and not runner.stop_requested.is_set()
+        and not runner.shutdown_pending
+        and runner.current_runtime_result().outcome
+        in {RuntimeOutcome.STOPPED, RuntimeOutcome.COMPLETED}
+    )
+
+
+def _stop_before_home(runner: EpisodeLifecycle) -> None:
+    if runner.managed_runtime is None:
+        runner.control.stop_episode("EPISODE_BEFORE_HOMING")
+    runner.io.wait_stop_settled(
+        runner.sent_command_ids, runner.configuration.recipe.control.stop_timeout_s
+    )
+
+
+def _run_post_home(runner: EpisodeLifecycle) -> None:
+    from dual_arm_runtime.homing import run_homing
+
+    try:
+        run_homing(runner, runner.context, first_command_seq=2)
+    except ContractError as error:
+        if error.reason != "EPISODE_STOPPED" or not (
+            runner.stop_requested.is_set() or runner.shutdown_pending
+        ):
+            runner.append_fault(f"HOMING_FINISH_FAILED: {error}")
+    except Exception as error:
+        runner.append_fault(f"HOMING_FINISH_FAILED: {error}")
+
+
 def finish(runner: EpisodeLifecycle, episode_id: str) -> None:
     runner.begin_finishing()
     clock_epoch = runner.current_clock_epoch
-    primary = runner.failure_reason
-    _cleanup(runner, episode_id, clock_epoch)
+    post_home = _can_home_after(runner)
+    if post_home:
+        try:
+            _stop_before_home(runner)
+        except Exception as error:
+            runner.append_fault(f"HOMING_PRESTOP_FAILED: {error}")
+            post_home = False
+    if not post_home:
+        _cleanup(runner, episode_id, clock_epoch)
     freeze_task_fact_after_failure(runner, episode_id, clock_epoch)
     recording_complete, recording_failure, recording_stats = _finish_recorder(
         runner, episode_id, clock_epoch
     )
+    if post_home:
+        try:
+            if _can_home_after(runner):
+                _run_post_home(runner)
+        finally:
+            _cleanup(runner, episode_id, clock_epoch)
+    mode = runner.configuration.recipe.recording.mode
+    if mode == "off" or runner.record_directory:
+        try:
+            path = (
+                runner.prepare_sidecar_dir(episode_id)
+                if mode == "off"
+                else Path(runner.record_directory)
+            )
+            runtime = runner.current_runtime_result()
+            summary = {
+                "episode_id": episode_id,
+                "wall_s": runner.elapsed_s,
+                "runtime_outcome": runtime.outcome.value,
+                "runtime_reason": runtime.reason,
+                "recording_mode": mode,
+                "recording_complete": recording_complete,
+                "recording_failure_reason": recording_failure,
+            }
+            if mode == "off":
+                _write_task_fact(
+                    runner, path, {"test_only": runner.test_only}, episode_id, clock_epoch, summary
+                )
+                runtime = runner.current_runtime_result()
+                summary.update(runtime_outcome=runtime.outcome.value, runtime_reason=runtime.reason)
+            write_json_atomic(path / "summary.json", summary)
+        except Exception as error:
+            runner.append_fault(f"EPISODE_SUMMARY_WRITE_FAILED: {error}")
     runner.clear_run_context()
     _emit_finished(
         runner,
         episode_id,
         clock_epoch,
-        primary,
+        runner.failure_reason,
         recording_complete,
         recording_failure,
         recording_stats,

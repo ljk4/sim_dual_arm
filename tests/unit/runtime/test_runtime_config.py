@@ -215,3 +215,50 @@ def test_policy_startup_settle_rejects_invalid_values(tmp_path, value):
     with pytest.raises(ContractError) as caught:
         load_runtime_configuration(write_policy(tmp_path, document), ROOT)
     assert "startup_settle_sim_ns" in str(caught.value)
+
+
+@pytest.mark.parametrize("homing,match", [
+    ({"velocity_scale": 0}, "velocity_scale"),
+    ({"accel_scale": 1.01}, "accel_scale"),
+    ({"target": [float("inf")]}, "target"),
+    ({"target": [0]}, "one SI position per Profile joint"),
+    ({"target": "not_defined"}, "unknown named pose"),
+    ({"gripper_policy": "open_before"}, "explicit axis names"),
+    ({"gripper_joint_names": ["duplicate", "duplicate"]}, "must be unique"),
+    ({"gripper_policy": "open_after", "gripper_openings": {"unknown": 0.01}}, "configured gripper"),
+])
+def test_homing_rejects_unsafe_recipe_values(tmp_path, homing, match):
+    value = document()
+    value["homing"] = homing
+    with pytest.raises(ContractError, match=match):
+        load_runtime_configuration(write(tmp_path, value), ROOT)
+
+
+def test_homing_auto_override_and_named_pose(tmp_path):
+    value = document()
+    with pytest.raises(ContractError, match="use a variant"):
+        load_runtime_configuration(write(tmp_path, value), ROOT, auto_home=True)
+    default = load_runtime_configuration(CONFIG, ROOT)
+    profile = default.profile
+    gripper = next(joint for joint in profile.joints if joint.unit == "m")
+    value = document()
+    value["reset"]["enabled"] = False
+    value["homing"] = {
+        "target": "park", "poses": {"park": list(profile.initial_positions)},
+        "gripper_policy": "open_after", "gripper_openings": {gripper.name: gripper.maximum},
+    }
+    path = write(tmp_path, value)
+    recipe = load_runtime_configuration(path, ROOT, auto_home=True).recipe
+    assert recipe.homing.on_start and recipe.homing.on_finish
+    assert recipe.homing.target_positions(profile) == profile.initial_positions
+    assert not load_runtime_configuration(path, ROOT, auto_home=False).recipe.homing.enabled
+
+    value = document()
+    value["homing"] = {"gripper_policy": "open_before",
+                       "gripper_openings": {gripper.name: gripper.maximum + 1}}
+    with pytest.raises(ContractError, match="outside its limits"):
+        load_runtime_configuration(write(tmp_path, value), ROOT)
+    value = document()
+    value["homing"] = {"target": [100] + list(profile.initial_positions[1:])}
+    with pytest.raises(ContractError, match="outside its Profile position limits"):
+        load_runtime_configuration(write(tmp_path, value), ROOT)

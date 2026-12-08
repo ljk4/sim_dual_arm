@@ -13,7 +13,10 @@ import time
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Literal, Protocol
+
+
+RecordingMode = Literal["full", "telemetry_only", "off"]
 
 
 @dataclass(frozen=True)
@@ -24,8 +27,11 @@ class RecordingSettings:
     max_pending_bytes: int = 64 * 1024 * 1024
     startup_timeout_s: float = 5.0
     close_timeout_s: float = 5.0
+    mode: RecordingMode = "full"
 
     def __post_init__(self) -> None:
+        if self.mode not in ("full", "telemetry_only", "off"):
+            raise ValueError("recording.mode must be full, telemetry_only, or off")
         for name in ("queue_capacity", "max_pending_bytes"):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or value <= 0:

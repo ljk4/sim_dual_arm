@@ -55,7 +55,14 @@ def test_manifest_schema_separates_dimensions_and_rejects_unknown_fields():
         "task": {"outcome": "not_evaluated", "reason": ""},
         "configuration": {},
     }
-    validate_document(manifest, schema)
+    validate_document(manifest, schema)  # Older recordings omit mode.
+    for mode in ("full", "telemetry_only"):
+        manifest["recording"]["mode"] = mode
+        validate_document(manifest, schema)
+    manifest["recording"]["mode"] = "off"
+    with pytest.raises(ContractError, match="mode"):
+        validate_document(manifest, schema)
+    manifest["recording"].pop("mode")
 
     manifest["runtime"] = {"outcome": "completed", "reason": "stale"}
     with pytest.raises(ContractError, match="reason"):

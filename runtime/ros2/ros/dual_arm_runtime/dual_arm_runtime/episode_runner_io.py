@@ -13,6 +13,7 @@ from robot_contracts.execution_feedback import ExecutionFeedback
 from robot_contracts.models import RunContext
 from robot_contracts.stream_request import StreamRequest
 from robot_contracts.trajectory.follower_reference import FollowerReference, FollowerValidationLimits
+from robot_contracts.trajectory.spline import ReferencePlan
 from robot_run_logging import EventContext, Scalar
 
 from dual_arm_runtime.observation import ExactObservation
@@ -21,6 +22,7 @@ from dual_arm_runtime.recording_queue import RecordingStats
 if TYPE_CHECKING:
     from robot_api_msgs.msg import BackendInfo
 
+    from dual_arm_runtime.policy_client import PolicyClient
     from dual_arm_runtime.runtime_config import RuntimeConfiguration
 
 
@@ -108,6 +110,9 @@ class ControlPort(Protocol):
     @property
     def lease_id(self) -> str: ...
 
+    @property
+    def lease_context(self) -> RunContext | None: ...
+
     def bind_control_grid(self, grid_ns: int) -> FollowerValidationLimits | None: ...
 
     def wait_ready(self) -> None: ...
@@ -124,7 +129,16 @@ class ControlPort(Protocol):
         self, context: RunContext, start_sim_time_ns: int | None = None
     ) -> ChunkAnchor: ...
 
-    def submit_follower(self, request: StreamRequest) -> object: ...
+    @property
+    def follower_validation_limits(self) -> FollowerValidationLimits | None: ...
+
+    def submit_follower(
+        self,
+        request: StreamRequest,
+        *,
+        plan: ReferencePlan | None = None,
+        before_send: Callable[[], None] | None = None,
+    ) -> object: ...
 
     def stop_episode(self, reason: str) -> None: ...
 
@@ -187,6 +201,7 @@ class EpisodeLifecycle(Protocol):
     control: ControlPort
     log: object | None
     stop_requested: threading.Event
+    shutdown_pending: bool
     task_id: str
     task_result: TaskResult
     frozen_task_fact: object | None
@@ -199,6 +214,14 @@ class EpisodeLifecycle(Protocol):
     failure_reason: str
     record_directory: str
     sent_command_ids: tuple[str, ...]
+    elapsed_s: float
+    test_only: bool
+    retain_policy_connection: bool
+    policy_connection: PolicyClient | None
+
+    def close_policy_connection(self) -> None: ...
+
+    def prepare_sidecar_dir(self, episode_id: str) -> Path: ...
 
     def emit(
         self,

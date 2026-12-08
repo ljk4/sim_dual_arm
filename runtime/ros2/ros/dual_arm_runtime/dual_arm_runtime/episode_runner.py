@@ -10,9 +10,11 @@ execution lives in :mod:`episode_streams`; recording finalization lives in
 from __future__ import annotations
 
 import threading
+import time
 import uuid
 from collections.abc import Callable
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from robot_contracts.episodes import (
     RuntimeOutcome,
@@ -33,6 +35,10 @@ from dual_arm_runtime.runtime_config import RuntimeConfiguration
 from dual_arm_runtime.simulation.options import require_simulation_backend
 
 
+if TYPE_CHECKING:
+    from dual_arm_runtime.policy_client import PolicyClient
+
+
 class EpisodeRunner:
     """Own one worker, recorder, failure latch and control session."""
 
@@ -48,10 +54,17 @@ class EpisodeRunner:
         run_id: str = "",
         initial_episode_id: str | None = None,
         episode_output: Path | None = None,
+        retain_policy_connection: bool = False,
+        shutdown_pending: Callable[[], bool] | None = None,
     ) -> None:
         self._configuration = configuration
         self._output = output
         self._episode_output = episode_output
+        self.retain_policy_connection = retain_policy_connection
+        self._shutdown_pending = shutdown_pending
+        self.policy_connection: PolicyClient | None = None
+        self.elapsed_s = 0.0
+        self.test_only = configuration.recipe.test_only
         self._io = io
         self._log = log
         self._run_id = run_id
@@ -231,6 +244,12 @@ class EpisodeRunner:
         return self._shutdown_requested.is_set()
 
     @property
+    def shutdown_pending(self) -> bool:
+        return self.shutdown_requested or (
+            self._shutdown_pending is not None and self._shutdown_pending()
+        )
+
+    @property
     def shutdown_reason(self) -> str:
         return self._shutdown_reason
 
@@ -285,16 +304,36 @@ class EpisodeRunner:
             return RuntimeResult(RuntimeOutcome.STOPPED, end_reason or "EPISODE_ENDED_EARLY")
         return RuntimeResult.completed()
 
-    def start(self, task_id: str) -> str:
+    def close_policy_connection(self) -> None:
+        client, self.policy_connection = self.policy_connection, None
+        if client is not None:
+            client.shutdown()
+
+    def prepare_sidecar_dir(self, episode_id: str) -> Path:
+        path = self._episode_output or (self._output / episode_id)
+        path.mkdir(parents=True)
+        self.set_record_directory(path)
+        return path
+
+    def start(self, task_id: str, *, homing_only: bool = False) -> str:
         with self._start_lock:
-            if self._shutdown_requested.is_set():
+            if self.shutdown_pending:
                 raise ContractError("SHUTTING_DOWN")
             if self._worker is not None and self._worker.is_alive():
                 raise ContractError("CONTROL_BUSY")
             if self.logging_failed:
                 raise ContractError("LOGGING_FAILED", self.logging_failure)
-            episode_id = self._initial_episode_id or f"episode-{uuid.uuid4()}"
-            self._initial_episode_id = None
+            if homing_only:
+                recipe = self._configuration.recipe
+                if recipe.action_source != "policy":
+                    raise ContractError("HOMING_DISABLED", "manual homing requires the policy role")
+                if self.failure_reason and recipe.homing.on_fault == "hold":
+                    raise ContractError("CONTROL_HOLD", "a fault requires external intervention")
+            if homing_only:
+                episode_id = f"homing-{uuid.uuid4()}"
+            else:
+                episode_id = self._initial_episode_id or f"episode-{uuid.uuid4()}"
+                self._initial_episode_id = None
             with self._recorder_lock:
                 self._recorder = None
                 self._run_context = None
@@ -314,13 +353,15 @@ class EpisodeRunner:
             self._managed_runtime = None
             self._frozen_task_fact = None
             self._done.clear()
+            self.elapsed_s = 0.0
+            self.test_only = self._configuration.recipe.test_only
             try:
                 check_health(self._log)
             except Exception as error:
                 self.report_logging_failure(error)
                 raise ContractError("LOGGING_FAILED", self.failure_reason) from error
             self._worker = threading.Thread(
-                target=self._run_episode, args=(episode_id, task_id), daemon=True
+                target=self._run_episode, args=(episode_id, task_id, homing_only), daemon=True
             )
             self._worker.start()
             return episode_id
@@ -423,9 +464,12 @@ class EpisodeRunner:
         self._io.log_error(reason)
         self._faults.fail(reason)
 
-    def _run_episode(self, episode_id: str, task_id: str) -> None:
+    def _run_episode(self, episode_id: str, task_id: str, homing_only: bool = False) -> None:
         try:
-            self._run_episode_body(episode_id, task_id)
+            if homing_only:
+                self._manual_home(episode_id)
+            else:
+                self._run_episode_body(episode_id, task_id)
         except LogFailure as error:
             self.report_logging_failure(error)
             self._io.log_error(self.failure_reason)
@@ -461,10 +505,41 @@ class EpisodeRunner:
         if error is not None:
             self.report_logging_failure(LogFailure(error))
 
+    def _home_before_policy(self, context: RunContext) -> None:
+        """Use a dedicated lease so homing samples never enter the policy episode."""
+        from dual_arm_runtime.homing import run_homing
+
+        with self._recorder_lock:
+            self._run_context = context
+        try:
+            self._io.bind_context(context)
+            self._control.acquire(context)
+            run_homing(self, context)
+        finally:
+            try:
+                self._control.cleanup("HOMING_END")
+                if self.sent_command_ids:
+                    self._io.wait_stop_settled(
+                        self.sent_command_ids, self._configuration.recipe.control.stop_timeout_s
+                    )
+                    self._sent_command_ids.clear()
+            finally:
+                self.clear_run_context()
+
+    def _manual_home(self, episode_id: str) -> None:
+        try:
+            self._home_before_policy(self._build_context(episode_id, self._prepare(episode_id)))
+        except Exception as error:
+            self._handle_episode_error(episode_id, error)
+
     def _run_episode_body(self, episode_id: str, task_id: str) -> None:
         try:
             actual_context = self._start_episode(episode_id, task_id)
-            self._dispatch_stream(episode_id, actual_context, task_id)
+            start = time.monotonic()
+            try:
+                self._dispatch_stream(episode_id, actual_context, task_id)
+            finally:
+                self.elapsed_s = time.monotonic() - start
         except Exception as error:
             self._handle_episode_error(episode_id, error)
         finally:
@@ -476,6 +551,12 @@ class EpisodeRunner:
         actual_context = self._build_context(episode_id, info)
         if self._configuration.recipe.reset.enabled:
             actual_context = self._reset_episode(episode_id, actual_context)
+        if self._configuration.recipe.homing.on_start:
+            self._home_before_policy(
+                actual_context.model_copy(update={"episode_id": f"{episode_id}-homing"})
+            )
+        if self._stop_requested.is_set() or self.shutdown_pending:
+            raise ContractError("EPISODE_STOPPED", "stopped before policy execution")
         with self._recorder_lock:
             self._run_context = actual_context
         policy_test_only = bool(
@@ -492,11 +573,13 @@ class EpisodeRunner:
             "reset_used": bool(self._configuration.recipe.reset.enabled),
             "reset_seed": self._configuration.recipe.reset.seed,
         }
-        recorder = self._recorder_factory(episode_id, snapshot, self._io.record_topics())
-        with self._recorder_lock:
-            self._recorder = recorder
-            self._partial_directory = str(recorder.directory)
-        self._io.record_backend_info(actual_context)
+        self.test_only = bool(snapshot["test_only"])
+        if self._configuration.recipe.recording.mode != "off":
+            recorder = self._recorder_factory(episode_id, snapshot, self._io.record_topics())
+            with self._recorder_lock:
+                self._recorder = recorder
+                self._partial_directory = str(recorder.directory)
+            self._io.record_backend_info(actual_context)
         self._io.bind_context(actual_context)
         self._control.acquire(actual_context)
         self._emit_best_effort(
@@ -557,7 +640,7 @@ class EpisodeRunner:
         if (
             isinstance(error, ContractError)
             and error.reason == "EPISODE_STOPPED"
-            and self._stop_requested.is_set()
+            and (self._stop_requested.is_set() or self.shutdown_pending)
         ):
             return
         self._faults.fail(str(error))

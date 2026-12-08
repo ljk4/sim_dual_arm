@@ -171,7 +171,8 @@ class RuntimeCallbacks:
             node._episode.report_control_fault(str(error))
             return
         stamp_ns = time_ns(message.image.header.stamp)
-        node._episode.record(node._camera_topics[camera_name], message, stamp_ns)
+        if node._recipe.recording.mode == "full":
+            node._episode.record(node._camera_topics[camera_name], message, stamp_ns)
         digest = hashlib.sha256(message.image.data).digest()
         accepted = node._buffer.add(
             camera_name,

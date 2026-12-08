@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run one policy episode inside the runtime container (add -i/--interactive to confirm and hold).
+# Run a policy episode or an operator-controlled interactive session.
 set -euo pipefail
 
 APP_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -18,7 +18,17 @@ if [[ " $* " != *" -h "* && " $* " != *" --help "* ]]; then
     --sdk-root "$POLICY_SDK" >/dev/null
 fi
 
+run_mode=(--once)
+for argument in "$@"; do
+  if [[ "$argument" == "--loop" || "$argument" == "--once" ]]; then
+    run_mode=()
+    break
+  elif [[ "$argument" == "--ros-args" ]]; then
+    break
+  fi
+done
+
 exec python3 -m dual_arm_runtime.runtime_node \
   --project-root "$ROOT" \
-  --once \
+  "${run_mode[@]}" \
   "$@"

@@ -8,6 +8,7 @@ from unittest.mock import Mock
 
 import pytest
 from robot_contracts.models import ContractError
+from robot_contracts.stream_request import REQUEST_STREAM_NEXT
 from robot_contracts.trajectory.spline import CubicSegment, ReferencePlan
 
 pytest.importorskip("rclpy")
@@ -34,6 +35,7 @@ def control():
     raw = request()
     recipe = SimpleNamespace(
         robot_namespace="/robot",
+        call_timeout_s=1.0,
         policy=None,
         control=SimpleNamespace(submit_query_retries=1, poll_interval_s=0.0),
     )
@@ -107,3 +109,32 @@ def test_local_first_plan_failure_does_not_create_a_backend_command(control, mon
     with pytest.raises(FirstFollowerRejected, match="FOLLOWER_INFEASIBLE: local planning failure"):
         control.submit_follower(request())
     call.assert_not_called()
+
+
+def test_recheck_homing_gate_after_service_wait_before_rpc(control):
+    raw = request()
+    service = Mock()
+    control._clients["submit_follower"] = service
+    gate = Mock(side_effect=ContractError("EPISODE_STOPPED", "signal pending"))
+    with pytest.raises(FirstFollowerRejected, match="signal pending"):
+        control.submit_follower(raw, plan=smoothstep_plan(), before_send=gate)
+    service.wait_for_service.assert_called_once()
+    gate.assert_called_once_with()
+    service.call_async.assert_not_called()
+
+
+def test_successor_gate_refusal_does_not_disown_active_stream(control):
+    raw = request()
+    control._stream_origins[raw.trajectory.command_id] = raw
+    successor = raw.model_copy(update={
+        "kind": REQUEST_STREAM_NEXT,
+        "anchor": raw.anchor.model_copy(update={"predecessor_seq": 1}),
+    })
+    service = Mock()
+    control._clients["submit_follower"] = service
+    gate = Mock(side_effect=ContractError("EPISODE_STOPPED", "signal pending"))
+    with pytest.raises(ContractError, match="signal pending") as failure:
+        control.submit_follower(successor, plan=smoothstep_plan(), before_send=gate)
+    assert not isinstance(failure.value, FirstFollowerRejected)
+    assert control._stream_origins[raw.trajectory.command_id] is raw
+    service.call_async.assert_not_called()

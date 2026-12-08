@@ -338,6 +338,7 @@ def test_configuration_fills_recording_defaults_into_snapshot(tmp_path):
     expected = RecordingSettings()
     assert configuration.recipe.recording == expected
     assert configuration.snapshot["recipe"]["recording"] == {
+        "mode": "full",
         "queue_capacity": 1024,
         "max_pending_bytes": 67108864,
         "startup_timeout_s": 5.0,
@@ -353,6 +354,7 @@ def test_configuration_fills_recording_defaults_into_snapshot(tmp_path):
         ("max_pending_bytes", -1),
         ("startup_timeout_s", True),
         ("close_timeout_s", 0),
+        ("mode", "limited"),
     ],
 )
 def test_configuration_rejects_invalid_recording_limits(tmp_path, field, value):

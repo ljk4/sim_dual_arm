@@ -25,17 +25,22 @@ def run_policy(
     if policy is None:
         raise ContractError("POLICY_CONFIGURATION", "policy settings are absent")
     snapshot = runner.configuration.snapshot
-    client = None
+    close_attempted = False
+    client = runner.policy_connection
     try:
-        client = PolicyClient(
-            policy,
-            runner.configuration.profile,
-            snapshot["profile"],
-            snapshot["observation"],
-            snapshot["action"],
-            log=runner.log,
-        )
-        client.connect()
+        if client is None:
+            client = PolicyClient(
+                policy,
+                runner.configuration.profile,
+                snapshot["profile"],
+                snapshot["observation"],
+                snapshot["action"],
+                log=runner.log,
+            )
+            client.connect()
+            if runner.retain_policy_connection:
+                runner.policy_connection = client
+        client.requests = 0
         session_id = client.open(actual_context, f"{episode_id}-open")
         runner.emit(
             "policy.session.ready",
@@ -82,15 +87,21 @@ def run_policy(
                 runner.unregister_command(stream.command_id)
             raise
         finally:
+            close_attempted = True
             _close_policy_client(runner, client, episode_id, actual_context)
         if policy.termination_mode == "task":
             finish_managed_task(runner, stream, actual_context, policy.task_sim_budget_ns)
     finally:
         if client is not None:
-            try:
-                client.shutdown()
-            except Exception:
-                pass
+            if not close_attempted and client.session_id:
+                _close_policy_client(runner, client, episode_id, actual_context)
+            if client is not runner.policy_connection or client.session_id:
+                if client is runner.policy_connection:
+                    runner.policy_connection = None
+                try:
+                    client.shutdown()
+                except Exception:
+                    pass
 
 
 def _close_policy_client(

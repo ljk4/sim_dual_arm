@@ -28,10 +28,13 @@ from dataclasses import dataclass
 
 from robot_contracts.action_chunks import ActionWindow, ChunkAnchor
 from robot_contracts.models import JointSpec, Target, coordinated_axis_groups
+from robot_contracts.trajectory.spline import CubicSegment
 
 __all__ = [
     "AxisRetiming",
     "RetimedWindow",
+    "RestToRestTransition",
+    "retime_rest_to_rest",
     "reachable_bounds",
     "retime_action_window",
 ]
@@ -60,6 +63,61 @@ class RetimedWindow:
     def retimed(self) -> bool:
         return bool(self.axes)
 
+
+
+@dataclass(frozen=True, slots=True)
+class RestToRestTransition:
+    """A time-dilated, synchronized cubic, sliced into fixed-duration windows."""
+
+    start: tuple[float, ...]
+    goal: tuple[float, ...]
+    block_ns: int
+    block_count: int
+
+    def segment(self, index: int) -> CubicSegment:
+        if not 0 <= index < self.block_count:
+            raise IndexError(index)
+        duration_s = self.block_count * self.block_ns / 1_000_000_000
+        fraction = index / self.block_count
+        progress = fraction * fraction * (3.0 - 2.0 * fraction)
+        deltas = tuple(b - a for a, b in zip(self.start, self.goal, strict=True))
+        return CubicSegment(
+            self.block_ns,
+            tuple(a + progress * delta for a, delta in zip(self.start, deltas, strict=True)),
+            tuple(6.0 * fraction * (1.0 - fraction) * delta / duration_s for delta in deltas),
+            tuple((3.0 - 6.0 * fraction) * delta / duration_s**2 for delta in deltas),
+            tuple(-2.0 * delta / duration_s**3 for delta in deltas),
+        )
+
+
+def retime_rest_to_rest(
+    start: tuple[float, ...],
+    goal: tuple[float, ...],
+    max_velocities: tuple[float, ...],
+    max_accelerations: tuple[float, ...],
+    block_ns: int,
+    *,
+    max_blocks: int,
+) -> RestToRestTransition:
+    """Slow a cubic until every axis satisfies its speed and acceleration budgets."""
+    if block_ns <= 0 or max_blocks <= 0:
+        raise ValueError("transition needs a positive block duration and budget")
+    duration_s = 0.0
+    for a, b, v, limit in zip(start, goal, max_velocities, max_accelerations, strict=True):
+        if any(not math.isfinite(value) for value in (a, b, v, limit)) or min(v, limit) <= 0:
+            raise ValueError("transition positions must be finite and limits finite and positive")
+        distance = abs(b - a)
+        # Cubic s(t)=3t²−2t³ has maxima 1.5 and 6 on the normalized interval.
+        duration_s = max(duration_s, 1.5 * distance / v, math.sqrt(6.0 * distance / limit))
+    if not math.isfinite(duration_s):
+        raise ValueError("transition duration is not finite")
+    try:
+        count = max(1, math.ceil(duration_s * 1_000_000_000 / block_ns))
+    except OverflowError as error:
+        raise ValueError("transition block count is not finite") from error
+    if count > max_blocks:
+        raise ValueError("bounded transition exceeds its block budget")
+    return RestToRestTransition(start, goal, block_ns, count)
 
 def reachable_bounds(
     initial_position: float,

@@ -473,6 +473,8 @@ def _load_episode(
     manifest = json.loads((episode / "manifest.json").read_text(encoding="utf-8"))
     schema_root = project_path("shared/common/interfaces/schemas", _PROJECT)
     validate_document(manifest, manifest_schema_path(schema_root))
+    if manifest["recording"].get("mode") == "telemetry_only":
+        raise ValueError("telemetry_only recording has no camera frames and cannot be exported")
     if not manifest["recording"]["complete"]:
         raise ValueError(manifest["recording"]["failure_reason"])
     configuration = manifest.get("configuration", {})
@@ -690,7 +692,11 @@ def main(argv: list[str] | None = None) -> int:
     phases = [str(value) for value in phases] if isinstance(phases, list) else None
     episode = args.episode_dir.resolve()
     out = args.out.resolve()
-    manifest, configuration, profile, recipe, root, context = _load_episode(episode)
+    try:
+        manifest, configuration, profile, recipe, root, context = _load_episode(episode)
+    except ValueError as error:
+        print(json.dumps({"error": str(error)}), file=sys.stderr)
+        return 2
     metadata = _read_metadata(episode / "recording", root)
     camera_names = metadata["camera_names"]
     action_source = str(recipe.get("action_source", ""))

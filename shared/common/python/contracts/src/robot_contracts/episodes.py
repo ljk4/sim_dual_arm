@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from enum import StrEnum
 from pathlib import Path
+from typing import Literal
 
 from pydantic import model_validator
 
@@ -33,6 +34,7 @@ class RecordingResult(StrictContractModel):
 
     complete: bool
     failure_reason: str = ""
+    mode: Literal["full", "telemetry_only"] = "full"
 
     @model_validator(mode="after")
     def _consistent(self) -> RecordingResult:

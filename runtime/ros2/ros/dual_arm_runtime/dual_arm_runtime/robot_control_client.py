@@ -50,6 +50,7 @@ from robot_ros_support.stream_conversions import (
     stream_command_message,
 )
 from robot_run_logging import EventContext, Scalar
+from robot_trajectory.follower import prepare_submitted_follower
 from robot_trajectory.follower_reference import validate as validate_follower_reference
 from robot_trajectory.trajectory_generation import generate_follower_plan
 
@@ -59,6 +60,10 @@ from dual_arm_runtime.runtime_config import RuntimeRecipe
 
 class FirstFollowerRejected(ContractError):
     """An explicit first negative ACK with no accepted execution to await."""
+
+
+class _BeforeDispatchBlocked(ContractError):
+    """Definite local rejection before this attempt reached the transport."""
 
 
 def validate_follower_request(client: object, request: StreamRequest) -> tuple[object, str]:
@@ -189,6 +194,11 @@ class RobotControlClient:
                 if self._lease_context is not None:
                     raise ContractError("SCHEMA_MISMATCH", "control grid changed during the lease")
                 self._follower_limits = limits.model_copy(update={"duration_grid_ns": grid_ns})
+            return self._follower_limits
+
+    @property
+    def follower_validation_limits(self) -> FollowerValidationLimits | None:
+        with self._lock:
             return self._follower_limits
 
     @property
@@ -431,7 +441,7 @@ class RobotControlClient:
         )
 
     def _submit_once(
-        self, message: SubmitFollower.Request
+        self, message: SubmitFollower.Request, before_send: Callable[[], None] | None = None
     ) -> tuple[SubmitFollower.Response | None, str]:
         try:
             response = cast(
@@ -440,17 +450,24 @@ class RobotControlClient:
                     "submit_follower",
                     message,
                     require_success=False,
+                    before_send=before_send,
                 ),
             )
         except ContractError as error:
-            if error.reason == "EPISODE_STOPPED":
+            if isinstance(error, _BeforeDispatchBlocked) or error.reason == "EPISODE_STOPPED":
                 raise
             return None, f"OUTCOME_UNKNOWN: {error}"
         except Exception as error:
             return None, f"OUTCOME_UNKNOWN: {error}"
         return response, ""
 
-    def submit_follower(self, request: StreamRequest) -> FollowerSubmitResult:
+    def submit_follower(
+        self,
+        request: StreamRequest,
+        *,
+        plan: ReferencePlan | None = None,
+        before_send: Callable[[], None] | None = None,
+    ) -> FollowerSubmitResult:
         """Submit one block; an unknown ACK is queried and retried with the same ID.
 
         The command ID *and* the derived chunk sequence stay unchanged.  A legal
@@ -460,7 +477,12 @@ class RobotControlClient:
         context, command_id = validate_follower_request(self, request)
         assert self._follower_limits is not None
         try:
-            plan = generate_follower_plan(request, self._profile, self._follower_limits)
+            if plan is None:
+                plan = generate_follower_plan(request, self._profile, self._follower_limits)
+            else:
+                # A locally retimed return trajectory still goes through the
+                # same admission checks (and the backend independently checks it).
+                prepare_submitted_follower(request, plan, self._profile, self._follower_limits)
         except ContractError as error:
             if request.kind == REQUEST_STREAM_FIRST:
                 raise FirstFollowerRejected(error.reason, str(error).partition(": ")[2]) from error
@@ -474,7 +496,12 @@ class RobotControlClient:
         unknown_reason = ""
         queried = False
         for attempt in range(1, attempts + 1):
-            response, failure = self._submit_once(message)
+            try:
+                response, failure = self._submit_once(message, before_send)
+            except _BeforeDispatchBlocked as error:
+                if attempt == 1 and request.kind == REQUEST_STREAM_FIRST:
+                    raise FirstFollowerRejected(error.reason, str(error).partition(": ")[2]) from error
+                raise
             unknown_reason = failure or unknown_reason
             if response is not None:
                 if response.accepted:
@@ -482,7 +509,10 @@ class RobotControlClient:
                         request, response, plan, queried=queried, attempts=attempt
                     )
                 if not _unknown_reason(response.reason):
-                    rejection = rejection_type(response, attempt)
+                    rejection = (
+                        rejection_type(response, attempt)
+                        if request.kind == REQUEST_STREAM_FIRST else ContractError
+                    )
                     raise rejection(
                         response.reason or "FOLLOWER_REJECTED", "follower submit rejected"
                     )
@@ -751,10 +781,18 @@ class RobotControlClient:
         *,
         cleanup: bool = False,
         require_success: bool = True,
+        before_send: Callable[[], None] | None = None,
     ) -> _ServiceResponse:
         client = self._clients[name]
         if not client.wait_for_service(timeout_sec=self._recipe.call_timeout_s):
             raise ContractError("NOT_READY", name)
+        if before_send is not None:
+            try:
+                before_send()
+            except ContractError as error:
+                raise _BeforeDispatchBlocked(error.reason, str(error).partition(": ")[2]) from error
+        if not cleanup and self._stop_requested.is_set():
+            raise _BeforeDispatchBlocked("EPISODE_STOPPED")
         response = cast(
             _ServiceResponse,
             self._wait_future(

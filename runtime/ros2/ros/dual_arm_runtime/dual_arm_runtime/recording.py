@@ -136,18 +136,6 @@ class EpisodeRecorder:
             raise ContractError("EPISODE_ERROR", "manifest source must be a non-empty string")
         if not isinstance(test_only, bool):
             raise ContractError("EPISODE_ERROR", "manifest test_only must be a boolean")
-        # An explicit episode directory lets a caller record straight into its
-        # final location (for example ``<attempt>/raw``) without an extra
-        # ``<episode_id>`` nesting level.
-        self._final = (
-            Path(episode_directory) if episode_directory is not None else output_root / episode_id
-        )
-        self._final.parent.mkdir(parents=True, exist_ok=True)
-        self.directory = self._final.parent / f".partial-{self._final.name}"
-        self.directory.mkdir()
-        self._episode_id, self._configuration, self._schemas = episode_id, configuration, schemas
-        self._run_id, self._source, self._test_only = run_id, source, test_only
-        self._topics = dict(topics)
         if settings is None:
             recipe = configuration.get("recipe")
             raw_settings = recipe.get("recording") if isinstance(recipe, dict) else None
@@ -161,6 +149,20 @@ class EpisodeRecorder:
                 raise ContractError(
                     "RECORDING_ERROR", f"invalid recording settings: {error}"
                 ) from error
+        if settings.mode == "off":
+            raise ContractError("RECORDING_ERROR", "off mode does not create an episode recorder")
+        # An explicit episode directory lets a caller record straight into its
+        # final location (for example ``<attempt>/raw``) without an extra
+        # ``<episode_id>`` nesting level.
+        self._final = (
+            Path(episode_directory) if episode_directory is not None else output_root / episode_id
+        )
+        self._final.parent.mkdir(parents=True, exist_ok=True)
+        self.directory = self._final.parent / f".partial-{self._final.name}"
+        self.directory.mkdir()
+        self._episode_id, self._configuration, self._schemas = episode_id, configuration, schemas
+        self._run_id, self._source, self._test_only = run_id, source, test_only
+        self._topics = dict(topics)
         self._settings = settings
         self._started_at = time.time_ns()
         self._finish_lock = threading.Lock()
@@ -266,10 +268,7 @@ class EpisodeRecorder:
             "ended_at_ns": time.time_ns(),
             "message_counts": dict(stats.written_counts),
             "files": files,
-            "recording": {
-                "complete": recording_result.complete,
-                "failure_reason": recording_result.failure_reason,
-            },
+            "recording": recording_result.model_dump(mode="json"),
             "runtime": {
                 "outcome": runtime_result.outcome.value,
                 "reason": runtime_result.reason,
@@ -339,7 +338,9 @@ class EpisodeRecorder:
         if not recording_failure:
             recording_failure = self._audit(stats)
         files = self._revision_files()
-        recording_result = RecordingResult(not recording_failure, recording_failure)
+        recording_result = RecordingResult(
+            not recording_failure, recording_failure, mode=self._settings.mode
+        )
         runtime_result = self._effective_runtime(latest_runtime(), recording_failure)
         manifest = self._manifest_document(
             stats, files, recording_result, runtime_result, task_result
