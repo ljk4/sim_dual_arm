@@ -93,12 +93,16 @@ class ApexRobotActuator(Actuator):
         tracking_settle_timeout_s: float = 3.0,
         poll_hz: float = 120.0,
         command_dump_dir: str | None = None,
+        *,
+        read_only: bool = False,
     ) -> None:
         super().__init__(name)
         self._host = host
         self._left_arm = left_arm
         self._right_arm = right_arm
+        self._read_only = bool(read_only)
         self._enable_on_start = enable_on_start
+        self.supports_pose_motion = not self._read_only
         self._command_vel = command_vel
         self._connect_timeout_s = connect_timeout_s
         self._auto_clear_fault = auto_clear_fault
@@ -240,7 +244,7 @@ class ApexRobotActuator(Actuator):
                         self.name, e)
             return
 
-        if self._enable_on_start:
+        if self._enable_on_start and not self._read_only:
             for arm in self._configured_arms:
                 self._client.enable(arm)
                 log.info("Apex arm enabled: %s", arm)
@@ -253,7 +257,8 @@ class ApexRobotActuator(Actuator):
         self._mode_switching = True
         try:
             with self._io_lock:
-                self._stop_tracking(wait=True)
+                if not self._read_only:
+                    self._stop_tracking(wait=True)
                 self._motion_state = MotionModeState(
                     MotionMode.TRAJECTORY, CommandSpace.CART
                 )
@@ -290,7 +295,8 @@ class ApexRobotActuator(Actuator):
 
         realtime = getattr(self._client, "realtime", None)
         if realtime is None:
-            self._recover_stale_realtime(set(self._configured_arms))
+            if not self._read_only:
+                self._recover_stale_realtime(set(self._configured_arms))
             return {}
 
         state: dict[str, np.ndarray] = {}
@@ -316,6 +322,9 @@ class ApexRobotActuator(Actuator):
                 else arm_name
             )
             last_t = timestamps.get(arm_id)
+            if self._read_only and last_t is None:
+                stale_arms.add(effective_arm)
+                continue
             if last_t is not None and now - last_t > self._rt_stale_timeout_s:
                 log.debug("Stale UDP data for arm %d (%.2fs old), skipping",
                           arm_id, now - last_t)
@@ -333,6 +342,16 @@ class ApexRobotActuator(Actuator):
 
             js = msg.get("jointState", {})
             positions = js.get("positions", [])
+            if self._read_only:
+                try:
+                    values = np.asarray(positions, dtype=np.float64)
+                except (TypeError, ValueError, OverflowError):
+                    return {}
+                if values.shape != (7,) or not np.all(np.isfinite(values)):
+                    return {}
+                state[f"{prefix}_state_joint_pos"] = values
+                fresh_arms.add(effective_arm)
+                continue
             if positions:
                 state[f"{prefix}_state_joint_pos"] = np.array(positions, dtype=np.float64)
                 fresh_arms.add(effective_arm)
@@ -358,6 +377,11 @@ class ApexRobotActuator(Actuator):
                 )
 
 
+        if self._read_only:
+            # Do not restart streams or publish incomplete/faulted joint feedback.
+            if stale_arms or not set(self._configured_arms) <= fresh_arms or self.faulted_arms():
+                return {}
+            return state
         if stale_arms:
             self._recover_stale_realtime(stale_arms)
         elif self._rt_recovery_active and set(self._configured_arms) <= fresh_arms:
@@ -414,7 +438,12 @@ class ApexRobotActuator(Actuator):
 
     # ── Commands ──────────────────────────────────────────────────────────────
 
+    def _require_writable(self) -> None:
+        if self._read_only:
+            raise RuntimeError("APEX actuator is read-only")
+
     def send_cmd(self, cmd: dict[str, np.ndarray]) -> None:
+        self._require_writable()
         # 模式切换/软停进行中: 丢弃在途命令。若继续下发, TRACKING 会被重新喂活,
         # TRAJECTORY 则会用过期目标触发一次 move_j 大幅运动。
         if self._client is None or self._mode_switching:
@@ -620,6 +649,7 @@ class ApexRobotActuator(Actuator):
         的命令路径里阻塞, 期间上游积压的目标被流水线丢到只剩最后一条, 恢复下发时
         就是一次大跳变 —— 2026-07-23 锁存 J6 跟随误差故障正是这么来的。
         """
+        self._require_writable()
         target = MotionModeState(MotionMode(mode), CommandSpace(command_space))
         if target.command_space == CommandSpace.UNSPECIFIED:
             target = MotionModeState(target.mode, CommandSpace.CART)
@@ -1043,6 +1073,7 @@ class ApexRobotActuator(Actuator):
 
         急停锁存 (estopLatched) 属于硬件级, 软件清不掉, 必须物理复位急停按钮。
         """
+        self._require_writable()
         client = self._require_client()
         faulted = self.faulted_arms()
         if not faulted:
@@ -1206,6 +1237,7 @@ class ApexRobotActuator(Actuator):
             vel: velocity ratio 0.0-1.0.
             block: if True, wait until motion completes.
         """
+        self._require_writable()
         joint_positions = joint_positions or {}
         cart_positions = cart_positions or {}
         conflict = set(joint_positions) & set(cart_positions)
@@ -1332,7 +1364,7 @@ class ApexRobotActuator(Actuator):
             with self._rt_lock:
                 self._rt_last_update.clear()
                 self._fault_arms.clear()
-            if self._enable_on_start:
+            if self._enable_on_start and not self._read_only:
                 for arm in self._configured_arms:
                     self._client.enable(arm)
             self._attach_rt_listener()

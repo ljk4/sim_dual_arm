@@ -178,6 +178,61 @@ def teleop_quality(rows: list, summary: dict) -> dict:
     }
 
 
+def attach_operator_finish(rows: list[dict], activities: list, task: dict) -> int | None:
+    """Map a recorded, accepted operator finish onto the original capture intervals."""
+    if task.get("outcome") != "succeeded" or task.get("reason") != "TASK_SUCCEEDED":
+        return None
+    activities = sorted(activities, key=lambda item: item[0])
+    finish = next(
+        (stamp for stamp, item in activities
+         if item.get("recording") is True and item.get("finish_requested") is True),
+        None,
+    )
+    if finish is None or not any(
+        row["observation_backend_time_ns"] < finish <= row["label_backend_time_ns"]
+        for row in rows
+    ):
+        return None
+
+    times = [stamp for stamp, item in activities if item.get("recording") is True]
+    for row in rows:
+        label_time = row["label_backend_time_ns"]
+        index = bisect_right(times, label_time) - 1
+        if index < 0:
+            continue
+        row["task_state_sample_backend_time_ns"] = min(times[index], finish)
+        row["done"] = label_time >= finish
+        row["reward"] = float(row["observation_backend_time_ns"] < finish <= label_time)
+    return finish
+
+
+def finalize_teleop_labels(rows: list[dict], summary: dict, metadata: dict, manifest: dict) -> dict:
+    """Use the same terminal evidence and quality rule for recording and offline re-export."""
+    from dual_arm_runtime.offline.export.export_episode import _attach_task_outcomes
+
+    finish = attach_operator_finish(rows, metadata["activities"], manifest.get("task") or {})
+    if finish is not None:
+        summary["task_outcome_source"] = "recorded_operator_finish"
+        summary["operator_finish_backend_time_ns"] = finish
+    else:
+        _attach_task_outcomes(rows, metadata["task_states"], manifest["episode_id"])
+        if any("done" in row for row in rows):
+            summary["task_outcome_source"] = "recorded_task_state"
+
+    quality = teleop_quality(rows, summary)
+    if rows and (not all("done" in row for row in rows) or not any(row.get("done") for row in rows)):
+        quality["qualified"] = False
+        quality["failure_reasons"].append(
+            "no recorded terminal fact aligned with a complete teleop label segment"
+        )
+    elif (manifest.get("task") or {}).get("outcome") == "succeeded" and not any(
+        row.get("reward") == 1.0 for row in rows
+    ):
+        quality["qualified"] = False
+        quality["failure_reasons"].append("recorded success did not cross a teleop label boundary")
+    return quality
+
+
 def export_teleop_episode(episode: object, out: object, max_labels: int = 4096) -> dict:
     """Write the established labels/RGB/quality artifacts without Teacher phases."""
     from dual_arm_runtime.offline.export.export_episode import (
@@ -211,7 +266,7 @@ def export_teleop_episode(episode: object, out: object, max_labels: int = 4096) 
     )
     for index, row in enumerate(rows):
         row["rgb"] = rgb.get(index, {})
-    quality = teleop_quality(rows, summary)
+    quality = finalize_teleop_labels(rows, summary, metadata, manifest)
     _trajectory_flags(rows, cameras, quality)
     _write_documents(
         out, manifest, profile, configuration, recipe, rows, raw, cameras, summary, quality

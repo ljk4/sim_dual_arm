@@ -27,7 +27,7 @@ class TianJiDevices:
         self.arms.stop()
 
 
-def build_devices(config: TianJiSettings) -> TianJiDevices:
+def build_devices(config: TianJiSettings, *, read_only: bool = False) -> TianJiDevices:
     grippers = {}
     for side in ("left", "right"):
         settings = getattr(config.grippers, side)
@@ -38,10 +38,11 @@ def build_devices(config: TianJiSettings) -> TianJiDevices:
         grippers[side] = Changingtek90C(
             name=f"gripper_{side}",
             state_key_prefix=f"{side}arm",
+            read_only=read_only,
             **options,
         )
     return TianJiDevices(
-        arms=ApexRobotActuator(**config.arms.model_dump()),
+        arms=ApexRobotActuator(**config.arms.model_dump(), read_only=read_only),
         grippers=grippers,
         cameras=MultiCameraCapture(config.cameras),
     )

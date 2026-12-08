@@ -34,7 +34,7 @@ class TianJiRobotIO:
         if len(rates) != 1:
             raise ValueError("synchronized profile cameras must have the same frame rate")
         self.capture_hz = rates.pop()
-        self.devices = build_devices(settings)
+        self.devices = build_devices(settings, read_only=self.read_only)
         self._closing = threading.Event()
         self._gripper_lock = threading.Lock()
         self._grippers = {}
@@ -91,9 +91,11 @@ class TianJiRobotIO:
             while not self._closing.is_set():
                 state = gripper.service_step()
                 value = state.get(f"{side}arm_gripper_state_pos")
-                if value is not None:
-                    with self._gripper_lock:
+                with self._gripper_lock:
+                    if value is not None:
                         self._grippers[side] = (float(value[0]), time.monotonic())
+                    elif self.read_only:
+                        self._grippers.pop(side, None)
                 self._closing.wait(0.01)
         except Exception as error:
             self._fault = f"{side} gripper: {error}"

@@ -11,8 +11,12 @@ from typing import Any
 import numpy as np
 from policy_serving.types import PolicyError
 
-from dual_arm_learning.pi05_package import load_pi05_policy, pi05_config, pi05_processors
-from dual_arm_learning.training.bundle import read_model_metadata
+from dual_arm_learning.pi05_package import (
+    load_pi05_weights,
+    pi05_config,
+    pi05_processors,
+    verify_pi05_package,
+)
 
 
 class Pi05Adapter:
@@ -22,14 +26,14 @@ class Pi05Adapter:
 
     def __init__(self, config: Any, *, tokenizer_dir: Path, **overrides: Any) -> None:
         started = time.monotonic()
-        _, metadata = read_model_metadata(config.model_path)
+        weights, metadata = verify_pi05_package(config.model_path, tokenizer_dir)
         self.model_config = pi05_config(metadata, device=config.device, **overrides)
-        self.policy = load_pi05_policy(config.model_path, self.model_config)
         self.preprocessor, self.postprocessor = pi05_processors(
             metadata,
             self.model_config,
             tokenizer_dir,
         )
+        self.policy = load_pi05_weights(weights, self.model_config)
         self.chunk_size = self.model_config.chunk_size
         self.action_dim = len(config.action_joint_names)
         self.camera_names = config.camera_names

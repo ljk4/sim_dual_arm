@@ -62,6 +62,12 @@ scripts/serve_policy.sh --policy-family pi05 \
 
 Stack 的 [pi05_training.yaml](../../shared/scenarios/marvin/mujoco/stack/configs/learning/pi05_training.yaml) 通过 `sources` 字典选择数据来源。每个来源声明 `dataset`（数据集配方路径）、`root`（已转换数据集根目录）、`domain`（`sim` 或 `real`）、`weight`（正采样权重）和 `task_texts`（同义指令池）。混合训练可分别设置仿真与真机来源，例如 `sim.weight: 0.75`、`real.weight: 0.25`。源权重归一化后按各源有效 50 步 anchor 数量校正，再通过有放回采样实现少量真机数据过采样。模型共享的归一化统计来自所有来源 `train` 划分的未加权并集。
 
+先用 `scripts/train.sh --policy-family pi05 --config <训练配方> --preflight-only` 做无训练验收。它报告逐来源的 profile 摘要、`interface_digest`、轴序与 SI 单位、相机顺序、分辨率、频率及划分结果。语义 profile 可以分别验证；混采仍要求设备无关接口摘要、帧率与动作时钟相同。
+
+`domain: real` 只是声明。真实来源还须在该源配置中设置 `provenance_attestation` 和操作者独立核定的 `provenance_attestation_sha256`。使用 v2 JSON 凭据：`dataset_manifest_sha256` 固定转换清单，`dataset_data_sha256` 固定训练/留出 Parquet 与两组 `meta/info.json`、`meta/stats.json`；`episodes` 按 attempt ID 固定原始 Runtime/标签摘要及经复核的 `runtime-capture-v1` 来源事实和 MCAP 摘要。合成、试测或不具备已审核来源证据的数据不能作为 Real。凭据验证的是经人工审核的数据链，不替代设备认证。
+
+默认预检和训练只读已转换数据与固定的凭据，Colab 可不挂载原始 MCAP。原始录包及标签仍保留在本地，需要重审时在无训练命令上追加 `--audit-raw-recordings`；从保留在清单路径的原件逐一复核，而不会进入训练。旧版仅含文件摘要、未携带已审核事实的凭据不能用于无原件准入。
+
 Pi05 默认采用 `bfloat16`、`gradient_checkpointing: true`、`freeze_vision_encoder: true` 与 `train_expert_only: true`，冻结视觉塔和 VLM，训练动作专家及其投影层。每个 `pi05_<时间戳>/` 模型目录保留最小两文件：`model.safetensors` 包含权重、归一化统计、处理器与观测/动作契约，`training_args.yaml` 记录训练设置；tokenizer 由独立的本地离线资产目录提供。
 
 局域网直连时，在策略配方中将 `service.bind_address` 设为 `0.0.0.0`，在 Runtime 配方中将 `policy.endpoint` 指向 `<工作站IP>:50051`。`policy.image_encoding` 可选 `RAW_RGB8`、`PNG_RGB8` 或 `JPEG_RGB8`，JPEG 质量由 `policy.jpeg_quality` 设置。`prefetch_lead_ns` 与 `action_execution_latency_ns` 应按实际图像传输、模型推理和执行延迟测量结果配置。

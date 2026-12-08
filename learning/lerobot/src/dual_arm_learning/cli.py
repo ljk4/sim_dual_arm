@@ -94,6 +94,16 @@ def build_parser() -> argparse.ArgumentParser:
     train_parser.add_argument("--data-root", type=Path, default=None)
     train_parser.add_argument("--allow-synthetic", action="store_true")
     train_parser.add_argument(
+        "--preflight-only",
+        action="store_true",
+        help="Pi05 only: verify local sources and disjoint splits without training",
+    )
+    train_parser.add_argument(
+        "--audit-raw-recordings",
+        action="store_true",
+        help="Pi05 preflight only: recheck original local recordings against the pinned receipt",
+    )
+    train_parser.add_argument(
         "--visual-augment",
         action=argparse.BooleanOptionalAction,
         default=None,
@@ -325,8 +335,12 @@ def _command_convert(args: argparse.Namespace, root: Path) -> int:
 
 
 def _command_train(args: argparse.Namespace, root: Path) -> int:
+    if args.audit_raw_recordings and (args.policy_family != "pi05" or not args.preflight_only):
+        raise ValueError("--audit-raw-recordings requires Pi05 --preflight-only")
     if args.policy_family == "pi05":
         return _command_train_pi05(args, root)
+    if args.preflight_only:
+        raise ValueError("--preflight-only requires --policy-family pi05")
     from .training.engine import train
 
     config_path, selection = _learning_selection(args, root, recipe_field="training")
@@ -396,7 +410,7 @@ def _command_train(args: argparse.Namespace, root: Path) -> int:
 
 
 def _command_train_pi05(args: argparse.Namespace, root: Path) -> int:
-    from .pi05_training import load_pi05_training_config, train_pi05
+    from .pi05_training import load_pi05_training_config, preflight_pi05_sources, train_pi05
 
     config_path, selection = _learning_selection(args, root, recipe_field="training")
     config = load_pi05_training_config(config_path, root)
@@ -423,6 +437,11 @@ def _command_train_pi05(args: argparse.Namespace, root: Path) -> int:
     _check_selection(
         selection, profile_path=dataset.profile_path, dataset_config_path=primary.dataset
     )
+    if args.preflight_only:
+        _print(preflight_pi05_sources(
+            config, allow_synthetic=args.allow_synthetic, audit_raw=args.audit_raw_recordings
+        ))
+        return 0
     settings = [
         f"模式：{config.mode}；设备：{config.device}；batch：{config.training.batch_size}",
         f"基础权重：{config.base_dir}；tokenizer：{config.tokenizer_dir}",

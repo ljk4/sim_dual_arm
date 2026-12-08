@@ -19,6 +19,7 @@ profiles:
   robot: ../../mujoco/stack/profiles/robot/profile.json
   observation: ../../../../robots/marvin/profiles/observations/marvin_rgb_joint.json
   action: ../../../../robots/marvin/profiles/actions/marvin_joint_position.json
+# Offline Pi05 pairing: see configs/policy_inference_draft.yaml. No runtime_policy is registered.
 recipes:
   hardware_backend: ../../../../robots/marvin/configs/hardware_backend.yaml
   runtime_teleop: ../../../../robots/marvin/configs/runtime_teleop.yaml

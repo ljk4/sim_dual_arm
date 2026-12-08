@@ -12,7 +12,9 @@ import pytest
 from dual_arm_runtime.offline.export.label_export import ObservationFact
 from dual_arm_runtime.teleop.export import (
     PERIOD_NS,
+    attach_operator_finish,
     build_teleop_labels,
+    finalize_teleop_labels,
     teleop_quality,
 )
 from robot_contracts.execution_feedback import ExecutionFeedback
@@ -275,3 +277,52 @@ def test_terminal_query_does_not_drop_delayed_braking_feedback(profile):
     changed_terminal = terminal.model_copy(update={"stop_reason": "OTHER_STOP"})
     with pytest.raises(ContractError, match="terminal execution changed after freeze"):
         RuntimeNode.record_execution(node, changed_terminal)
+
+
+
+@pytest.mark.parametrize(
+    ("stamp", "recording", "outcome", "expected"),
+    (
+        (3 * PERIOD_NS, True, "succeeded", 3 * PERIOD_NS),
+        (2 * PERIOD_NS + 1, True, "succeeded", 2 * PERIOD_NS + 1),
+        (3 * PERIOD_NS, False, "succeeded", None),
+        (3 * PERIOD_NS, True, "failed", None),
+        (9 * PERIOD_NS, True, "succeeded", None),
+        (0, True, "succeeded", None),
+    ),
+)
+def test_only_recorded_accepted_finish_maps_to_capture_interval(
+    profile, stamp, recording, outcome, expected
+):
+    rows, _, _ = _build(profile)
+    activities = [
+        (0, {"recording": True, "finish_requested": False}),
+        (stamp, {"recording": recording, "finish_requested": True}),
+        (stamp + 1, {"recording": False, "finish_requested": True}),
+    ]
+    assert attach_operator_finish(
+        rows, activities, {"outcome": outcome, "reason": "TASK_SUCCEEDED"}
+    ) == expected
+    if expected is None:
+        assert all("done" not in row and "reward" not in row for row in rows)
+    else:
+        assert [row["done"] for row in rows] == [False] * 2 + [True] * 6
+        assert [row["reward"] for row in rows] == [0.0, 0.0, 1.0] + [0.0] * 5
+        assert rows[2]["task_state_sample_backend_time_ns"] == expected
+    assert all("phase" not in row and "contact_force" not in row for row in rows)
+
+
+
+def test_recording_success_without_timestamp_does_not_qualify_teleop_export(profile):
+    rows, _, summary = _build(profile)
+    manifest = {
+        "episode_id": "teleop-test",
+        "task": {"outcome": "succeeded", "reason": "TASK_SUCCEEDED"},
+    }
+    quality = finalize_teleop_labels(
+        rows, summary, {"activities": _activities(), "task_states": []}, manifest
+    )
+    assert quality["qualified"] is False
+    assert any("no recorded terminal fact" in reason for reason in quality["failure_reasons"])
+    assert "task_outcome_source" not in summary
+    assert all("done" not in row and "reward" not in row for row in rows)

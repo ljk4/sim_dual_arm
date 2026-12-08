@@ -23,7 +23,7 @@
 | **阶段一** | 机器人级通用底座：光照/阴影修复 + 木纹/背景墙/分割实景背景合成 + 全仓 `30 Hz / 640×480` 升级 + 三层 DR + 通用双指接触力提取 | `dev/sim-visual-30hz-640x480` | `[x] 开发与规范验收已确认，已合入 `main` |
 | **阶段二** | 公共 `policy_serving` 上提 + 多槽位 `binding` + 扩展无损 Parquet + 内置 LeRobot `pi05` 适配、跨机 gRPC 推理与 Sim-Real Co-training 管线 | `dev/lerobot-pi05-serving-cotrain` | `[x]` 工程开发与规范验收已确认；§6 延期项独立验收 |
 | **阶段三** | 零 ROS `rl_env` + `learning/rl/` + 特权 RL 更新、部署与通用并行 EGL 采数/无损导出短 smoke | `dev/rl-teacher-contact-task` | `[x]` 工程开发与规范验收已确认，已合入 main；合格 RL pilot 与完整训练归 §6.2 |
-| **阶段四** | 真机通用硬件/标定 + 遥操录制与导出入口 + Co-training 部署和四步漏斗工具链 | `dev/tianji-pi05-sim2real` | `[ ] 未开始` |
+| **阶段四** | 真机通用硬件/标定 + 遥操录制与导出入口 + Co-training 部署和四步漏斗工具链 | `dev/tianji-pi05-sim2real` | `[ ]` M1～M4 离线工程与规范验收已确认，已合入 `main`；现场硬件项（左爪复装、在线 FK、90C 禁用态 `0x060D` 只读核验、RealSense 锁定、Compare HUD / 右腕 3.204 px）待上电验收，正式采数/训练/闭环归 §6 |
 | **阶段五（后续扩展）** | 独立视觉 RL 策略、宏步残差后训练器、真机 4 路视触觉转通用接触力融合、工作站“边拖边录 + 脚踏板”采集导入 | 按子主题独立立项 | `[ ] 规划预留` |
 
 **阶段一验收记录（2026-12-04）**
@@ -334,10 +334,29 @@ PPO、正式留出评估和 GPU 采数入口继续绑定同一物理/几何 DR �
 
 - **开发分支**：`dev/tianji-pi05-sim2real`（收敛分支 `norm/tianji-pi05-sim2real`）
 
+- **M1 离线验收**：两任务保留现役 profile、2 点遥操 follower 及 1.0° 单周期保护；Pi05 草案未注册上线入口。按 30 Hz 的 15 点窗口为 500 ms，对齐 100 Hz 的 50 个控制 tick，未批准的低速参数保持未填。假 RealSense 覆盖曝光、白平衡的设置、读回和拒绝；无现场校准值。获批的只读零写修复通过天机与草案联合离线回归 **143 项**：夹爪不写启停寄存器，APEX 不在启停/重连使能或清故障，直接写入口拒绝；无有效或新鲜反馈时不发布，不写入兜底。
+- **M2 离线验收**：两条明确标记为 `test_only` 的合成 MCAP 各有 5 组采集、4 条对齐执行标签，共 8 行。三摄以 `640×480 @ 30 Hz` 进入现有 `robot_dataset_io` Parquet 导出，保留 100 Hz 网格上的原始观测/执行时间戳，名义数据集时间保持 30 Hz。24 张嵌入 PNG 逐像素一致，16 轴实际参考与实测状态分开；终止只来自已录制且与成功结果一致的操作者完成标记，没有可校验的终止时间则不补造标签。未填任务阶段、接触力或 Real 来源；非合成模式拒收，完整训练入口也拒绝该合成数据。Runtime 34 项、LeRobot 46 项通过；同一局的直接导出与离线 CLI 产出逐字节一致。[录包预期与输入](../../output/marvin/tianji/stack/debug/m2-mcap-pilot/runtime-source-v5/expected.json) · [Parquet 数据清单](../../output/marvin/tianji/stack/debug/m2-mcap-pilot/lerobot-verified/verified/test_runtime_mcap_fixture_requ0/dataset/manifest.json)
+- **M2 后续：完成键晚于最后可导出标签（仅代码核对，非现场结论）**。录制中按 Start，`TeleopAdapter.tick()` 先锁存完成请求；有活动段时请求停机，随后尝试把完成状态写入录包。会话在活动段停止、二次 Stop 围栏及稳定等待完成后收尾；若此前已松开使能键并停稳，则没有活动段需要等待，会话可很快结束。两条路径都没有明确等待一条**完成时刻之后的完整采集对**再关闭录制。因此按键可能晚于最后可用标签，忙/空闲收尾也不能保证完成标记先于录制关闭入包。导出只在录包中的成功完成时间落于 `观测时间 < 完成时间 ≤ 标签时间` 的有效区间时附加人工完成；若无其他录制终止证据，则保持拒收，不回填上一行。合成 MCAP 只验证了已对齐路径，真机上的触发概率和尾部采样尚未验证。
+  - **操作者规则**：任务确实完成且在安全静止状态下，保持摇杆中立、松开使能键，不要拖到准备结束录制才按一次 Start；录制收尾后检查本局质检结果。若没有对齐的完成证据，保留原包排查或重录；不要为了补标签继续移动、重新使能、重按完成键或人工挪时间戳。该操作规则不能保证当前版本对齐。
+  - **候选边界设计（未实施）**：锁存并提交一次带后端时钟的完成事件后再通知会话收尾；停机、刹停与急停路径照旧，在停止已确认且仅被动录制的前提下，用有上限的尾部采集等待一条真实的完整区间覆盖该事件（相邻观测、有效执行参考或录制可证的静止终态）。超时、反馈缺失、丢弃、急停或录制异常均不补造终止时间；待离线复现“完成已超出末标签、已停稳快路径、停机/录制异常优先”边界后，再评估是否实施。
+- **M3 离线验收**：Pi05 新增 `--preflight-only` 并与后续训练复用同一来源门禁。逐来源核对 profile、`interface_digest`、轴序/SI 单位、相机名与顺序、分辨率/帧率及动作时钟；跨来源以 attempt、原始 episode 身份和可核验的 MCAP 摘要检查 train/validation 重叠。两份既有 Stack Sim 各 1 train + 1 validation，预检通过、重叠 0；将 Sim 或 M2 合成试测改称 Real 均拒收。真实源须有独立人工核定并固定摘要的录包、导出和 Parquet 数据链凭据，不能以配置字符串替代。本次无真机 Real 来源验收。LeRobot 定向回归 **77 通过**，刻意排除带优化器更新的单测。[预检](../../output/marvin/mujoco/stack/debug/pi05-stage4-m3/source-preflight.json) · [Sim 改标拒收](../../output/marvin/mujoco/stack/debug/pi05-stage4-m3/source-rejection.log) · [试测改标拒收](../../output/marvin/mujoco/stack/debug/pi05-stage4-m3/test-only-rejection.log)
+- **M3 既有 Pi05 重载**：RTX 5090 D 上用被禁用 IPv4/IPv6 的独立探针，核对阶段二 Sim-only 两步包的权重与 `training_args.yaml` 摘要、统计形状和有限性，并以 `local_files_only=True` 加载固定版本 tokenizer。813 个张量严格重载；三摄合成输入一次推理得到有限 `[50,16]` 绝对 SI 输出。不是训练或真机闭环证据。[离线重载](../../output/marvin/mujoco/stack/debug/pi05_stage4_m3/offline-reload/report.json)
+- **M4 四步漏斗短验收（仅仿真/隔离）**：固定 OOD seed 3000/3001 各渲染三路 `640×480`，跨种子三路均变化、seed 3000 逐像素可复现；已有 ACT 各输出有限 `[60,16]`，未执行动作。此处是独立 MuJoCo 软件渲染探针，没有跳过生产 NVIDIA EGL 门禁。 [OOD](../../output/marvin/mujoco/stack/debug/pi05_stage4_m4/ood-smoke/render-report.json) · [ACT 输出](../../output/marvin/mujoco/stack/debug/pi05_stage4_m4/ood-smoke/act-report.json)
+  - **录包开环**：从既有 `test_only` MCAP 重导出并与原导出逐字节一致，使用既有 Pi05 在断网 GPU 进程逐帧预测首个目标，与 4 条执行参考按观测 ID/后端时间匹配。14 个旋转轴共 56 个轴样本：预测的 30 Hz 目标差中 17 个超过 1.0°，按实际每段 100 Hz tick 均摊仍有 8 个（峰值 6.252°/tick），实发参考均为 0。参考有 4 个显著动作，预测在这些轴均近零；方向一致率无有效分母。报告另含逐轴 SI 误差和幅值分布。均摊不等于真机步长，也不构成低速验收。 [开环报告](../../output/marvin/tianji/stack/debug/m4-open-loop/report.json)
+  - **隔离端点**：350 ms 客户端期限内的有效延迟包完成；首包越界零提交、零位移；先接受一包再超时或越界，均 STOPPING → CANCELED，虚拟执行端 220 ms 后归零且与终态参考一致。并发租约均被拒绝，结束后可重新获取。真实 gRPC/ROS 走容器内回环，不是跨物理机器网络或真机制动数据。 [首包越界](../../output/marvin/tianji/stack/debug/m4-pressure/v4/oob_first/summary.json) · [超时](../../output/marvin/tianji/stack/debug/m4-pressure/v4/timeout_after_first/summary.json) · [后续越界](../../output/marvin/tianji/stack/debug/m4-pressure/v4/oob_after_first/summary.json)
+  - **切片**：已归档超时窗 17 条执行反馈及开环超步窗 3 条记录，两份各 4 个原件摘要复核一致。Runtime 联合回归 **50 项通过**，含 4 项隔离端点压测。 [超时切片](../../output/marvin/tianji/stack/debug/m4-failure-timeout-v4/failure_slice.json) · [超步切片](../../output/marvin/tianji/stack/debug/m4-failure-open-loop-guard/failure_slice.json)
+- **阶段四 norm（基于 dev 提交 `caf8a1c`）**：
+  - [x] 两份 `policy_inference_draft.yaml` 已归入各自 `configs/`；绑定注释和单测同步更新，跨出 `shared/` 的 `devices.yaml` 路径验证通过。草案仍不可启动，不改 binding schema、现役 profile 或两点遥操 follower。
+  - [x] Real 来源按通用契约核对硬件/人类示教、非合成且非试测、解析后的机器人/后端/任务及时间域、执行反馈与数据链；不再用具体实现或任务名判资格。新增未知来源、错配和非人类示教负例；可用通用契约承载后续拖动示教导入，不代表导入器已实现。
+  - [x] 便携 v2 凭据固定原录包、标签及逐局已审核来源事实，以及转换清单、Parquet 和分割元数据。默认预检/训练不再读取 raw 路径或重算 MCAP；本地需要重审时用 `--preflight-only --audit-raw-recordings`。旧版凭据不自动升级为已审核凭据；无真机 Real 验收。 [无 raw 的两路 Sim 预检](../../output/marvin/mujoco/stack/debug/pi05_stage4_norm/lerobot/parquet-only-preflight.json) · [冒充 Real 拒收](../../output/marvin/mujoco/stack/debug/pi05_stage4_norm/lerobot/parquet-only-rejection.log)
+  - [x] M3 跳过的 tiny Pi05 训练/保存/严格重载单测已补跑通过；仅合成小模型，无长训。 [短测日志](../../output/marvin/mujoco/stack/debug/pi05_stage4_norm/lerobot/tiny-train.log)
+  - **norm 增量回归**：离线 LeRobot **235 项通过**（含 portable Real 凭据/原件审计、Pi05、既有 M2 数据、tiny 短训），共享草案/绑定/动作窗口/follower **63 项通过**。[LeRobot 联合回归](../../output/marvin/mujoco/stack/debug/pi05_stage4_norm/lerobot/combined.log) 本分支未改 `hardware/tianji/src` 或 `runtime/ros2`，按 `AGENTS.md §1.2` 复用 dev 天机 **143 项**、M4 Runtime **50 项**及 M2 Runtime **34 项**通过证据，不重复启动服务或连接真机。规范验收已确认，离线工程已合入 `main`；现场未执行，待上电验收。
+
 #### 4.1 真机通用硬件收口与采数接口
 1. **硬件修复与复核**（收口 [real2sim-tianji-calibration.md §4](../experiments/real2sim-tianji-calibration.md#L117-L123) 留存待办）：
    - 复装左侧夹爪反向安装的固定手指，验证左右 90C 夹爪空载与负载开合对称；
    - 在 `tianji` 容器重跑在线 `scripts/reconcile_fk.sh`，归档 `422 mm` 肩宽实时对账档案。
+   - 首次现场只读核验（另行获批）确认禁用的 90C 能否从 `0x060D` 返回有效、新鲜的开度；无效则停止，不以使能兜底。离线假寄存器不作为真机证据。
 2. **锁定真机相机成像并复检 Compare HUD**：
    - 在 `devices.yaml` 中锁定实验室照明下的三路 RealSense 曝光与白平衡；
    - 在 Compare HUD（`640×480 @ 30 Hz`）下核验双臂重投影重合度。

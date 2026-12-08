@@ -21,8 +21,9 @@ from __future__ import annotations
 
 import logging
 import threading
-
 from typing import TYPE_CHECKING
+
+import numpy as np
 
 if TYPE_CHECKING:
     import minimalmodbus
@@ -78,6 +79,8 @@ class ChangingtekClosedLoop(TwoFingerGripper):
         default_decel_pct: float = 100.0,   # 0~100, % of max deceleration
         state_key_prefix: str = "",
         invert_stroke: bool = False,
+        *,
+        read_only: bool = False,
     ) -> None:
         super().__init__(
             name=name,
@@ -96,6 +99,7 @@ class ChangingtekClosedLoop(TwoFingerGripper):
         # closed, raw max = open. The command position (mm) is mirrored about
         # max_stroke_mm before writing, and feedback is mirrored back on read.
         self._invert_stroke = bool(invert_stroke)
+        self._read_only = read_only
 
         self._instrument: minimalmodbus.Instrument | None = None
         # Serial transaction lock. Under serviced I/O both get() and set() run
@@ -111,8 +115,13 @@ class ChangingtekClosedLoop(TwoFingerGripper):
         import minimalmodbus
         import serial
 
+        if self._read_only and self._instrument is not None:
+            return
         try:
             inst = minimalmodbus.Instrument(self._port, self._slave_id)
+            if self._read_only:
+                # Own the transport before configuring it so a partial startup closes it.
+                self._instrument = inst
             inst.serial.baudrate = self._baudrate
             inst.serial.bytesize = 8
             inst.serial.parity = serial.PARITY_NONE
@@ -130,18 +139,25 @@ class ChangingtekClosedLoop(TwoFingerGripper):
 
             self._instrument = inst
             self._connected = True
-            self.enable()
+            if self._read_only:
+                if not self.get().valid:
+                    raise OSError("no valid read-only gripper feedback")
+            else:
+                self.enable()
             log.info("%s [%s] connected on %s", type(self).__name__, self.name, self._port)
         except Exception as e:
             self._connected = False
+            if self._read_only:
+                self.stop()
             log.warning("%s [%s] connection failed: %s", type(self).__name__, self.name, e)
 
     def stop(self) -> None:
         if self._instrument is not None:
-            try:
-                self.disable()
-            except Exception:
-                pass
+            if not self._read_only:
+                try:
+                    self.disable()
+                except Exception:
+                    pass
             try:
                 self._instrument.serial.close()
             except Exception:
@@ -155,35 +171,53 @@ class ChangingtekClosedLoop(TwoFingerGripper):
 
     # ─── Low-level Modbus helpers ────────────────────────────────────────
 
+    def _require_writable(self) -> None:
+        if self._read_only:
+            raise PermissionError(f"{self.name}: gripper is read-only")
+
     def _w1(self, addr: int, value: int) -> None:
+        self._require_writable()
         with self._lock:
             self._instrument.write_register(addr, value, functioncode=6)
 
     def _wn(self, addr: int, values: list[int]) -> None:
+        self._require_writable()
         with self._lock:
             self._instrument.write_registers(addr, values)
 
     def _r(self, addr: int, count: int = 1) -> list[int]:
         with self._lock:
-            return self._instrument.read_registers(addr, count, functioncode=3)
+            registers = self._instrument.read_registers(addr, count, functioncode=3)
+        if self._read_only and (
+            len(registers) != count
+            or any(type(value) is not int or not 0 <= value <= 0xFFFF for value in registers)
+        ):
+            raise ValueError(f"invalid Modbus feedback at {addr:#06x}")
+        return registers
 
     # ─── Enable / Disable ────────────────────────────────────────────────
 
     def enable(self) -> None:
+        self._require_writable()
         if self._instrument:
             self._w1(_REG_ENABLE, 1)
 
     def disable(self) -> None:
+        self._require_writable()
         if self._instrument:
             self._w1(_REG_ENABLE, 0)
 
     def read_alarm(self) -> int:
-        """Read the alarm bitmask (0x0612). Returns 0 when disconnected."""
+        """Read the alarm bitmask (0x0612); read-only never reports missing as clear."""
         if not self._connected:
+            if self._read_only:
+                raise OSError("gripper is disconnected")
             return 0
         try:
             return int(self._r(_REG_ALARM, 1)[0])
         except Exception as e:
+            if self._read_only:
+                raise
             log.debug("%s alarm read error: %s", type(self).__name__, e)
             return 0
 
@@ -197,6 +231,8 @@ class ChangingtekClosedLoop(TwoFingerGripper):
             pos_regs = self._r(_REG_POS_FB_H, 2)
             raw_pos = ((pos_regs[0] & 0xFFFF) << 16) | (pos_regs[1] & 0xFFFF)
             position_mm = raw_pos / _POS_UNITS_PER_MM
+            if self._read_only and not 0.0 <= position_mm <= self.max_stroke_mm:
+                raise ValueError(f"position feedback outside gripper travel: {position_mm} mm")
             if self._invert_stroke:
                 position_mm = self.max_stroke_mm - position_mm
 
@@ -204,6 +240,8 @@ class ChangingtekClosedLoop(TwoFingerGripper):
             current = float(self._r(_REG_CURRENT_FB, 1)[0])
 
             status_regs = self._r(_REG_TORQUE_REACHED, 2)
+            if self._read_only and any(flag not in (0, 1) for flag in status_regs):
+                raise ValueError("invalid motion status feedback")
             torque_reached = bool(status_regs[0])
             pos_reached = bool(status_regs[1])
 
@@ -223,7 +261,17 @@ class ChangingtekClosedLoop(TwoFingerGripper):
 
     # ─── set() ───────────────────────────────────────────────────────────
 
+    def send_cmd(self, cmd: dict[str, np.ndarray]) -> None:
+        self._require_writable()
+        super().send_cmd(cmd)
+
+    def service_step(self) -> dict[str, np.ndarray]:
+        if self._read_only:
+            return self.poll_state()
+        return super().service_step()
+
     def set(self, cmd: GripperCommand) -> None:
+        self._require_writable()
         if not self._connected:
             return
 

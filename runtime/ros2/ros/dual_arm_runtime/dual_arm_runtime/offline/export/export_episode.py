@@ -727,7 +727,8 @@ def main(argv: list[str] | None = None) -> int:
                 )
             ),
         )
-    _attach_task_outcomes(rows, metadata.get("task_states", []), manifest["episode_id"])
+    if not teleop:
+        _attach_task_outcomes(rows, metadata.get("task_states", []), manifest["episode_id"])
     backend_events = _backend_events(args, episode, context)
     _attach_contact_forces(rows, backend_events)
     rgb_index = write_images(
@@ -741,9 +742,9 @@ def main(argv: list[str] | None = None) -> int:
     for index, row in enumerate(rows):
         row["rgb"] = rgb_index.get(index, {})
     if teleop:
-        from dual_arm_runtime.teleop.export import teleop_quality
+        from dual_arm_runtime.teleop.export import finalize_teleop_labels
 
-        quality = teleop_quality(rows, summary)
+        quality = finalize_teleop_labels(rows, summary, metadata, manifest)
     elif action_source == "policy":
         quality = policy_quality(rows, summary)
     else:

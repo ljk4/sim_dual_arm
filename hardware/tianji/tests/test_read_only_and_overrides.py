@@ -60,9 +60,11 @@ def test_read_only_robot_io_never_enables_or_sends_commands(monkeypatch: pytest.
     )
     settings = load_config(Path(__file__).resolve().parents[1] / "configs/devices.yaml")
     fake = _make_fake_devices(profile)
-    monkeypatch.setattr(
-        "robot_backend_hardware.tianji.robot_io.build_devices", lambda _cfg: fake
-    )
+    def build_fake(_cfg, *, read_only):
+        assert read_only is True
+        return fake
+
+    monkeypatch.setattr("robot_backend_hardware.tianji.robot_io.build_devices", build_fake)
 
     port = TianJiRobotIO(settings, profile, read_only=True)
     port.start()

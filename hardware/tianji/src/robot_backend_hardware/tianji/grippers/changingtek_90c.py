@@ -31,6 +31,8 @@ class Changingtek90C(ChangingtekClosedLoop):
         default_decel_pct: float = 100.0,
         state_key_prefix: str = "",
         invert_stroke: bool = False,
+        *,
+        read_only: bool = False,
     ) -> None:
         super().__init__(
             name=name,
@@ -45,4 +47,5 @@ class Changingtek90C(ChangingtekClosedLoop):
             default_decel_pct=default_decel_pct,
             state_key_prefix=state_key_prefix,
             invert_stroke=invert_stroke,
+            read_only=read_only,
         )

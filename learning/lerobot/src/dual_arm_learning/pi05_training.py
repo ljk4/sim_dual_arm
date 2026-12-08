@@ -11,7 +11,8 @@ from typing import Annotated, Any, Literal
 
 import numpy as np
 from pydantic import BeforeValidator, Field, model_validator
-from robot_contracts.project_paths import project_path
+from robot_contracts.profiles import load_profile
+from robot_contracts.project_paths import project_path, resolve_shared_root
 from robot_contracts.validation import StrictMappingModel, as_tuple
 
 from .config import load_dataset_config, load_yaml_mapping
@@ -37,6 +38,8 @@ class Pi05Source(StrictMappingModel):
     weight: float = Field(gt=0.0, strict=True)
     domain: Literal["sim", "real"]
     task_texts: Annotated[tuple[str, ...], BeforeValidator(as_tuple)] = ()
+    provenance_attestation: Path | None = None
+    provenance_attestation_sha256: str | None = None
 
 
 class Pi05Training(StrictMappingModel):
@@ -92,55 +95,131 @@ def load_pi05_training_config(path: Path, root: Path) -> Pi05TrainingConfig:
     for key in ("base_dir", "tokenizer_dir", "cache_root", "output_root", "logging_root"):
         document[key] = project_path(document[key], root)
     for source in document["sources"].values():
-        for key in ("root", "dataset"):
-            source[key] = project_path(source[key], root)
+        for key in ("root", "dataset", "provenance_attestation"):
+            if source.get(key) is not None:
+                source[key] = project_path(source[key], root)
     return Pi05TrainingConfig.model_validate({**document, "source": path, "project_root": root})
+
+
+def _audit_sources(
+    config: Pi05TrainingConfig, *, allow_synthetic: bool, audit_raw: bool = False
+) -> tuple[dict, list]:
+    """Audit all sources before allocating a model or loading dataset images."""
+    from .dataset.source_provenance import SourceProvenanceError, verify_source_provenance
+
+    schemas = resolve_shared_root(project_root=config.project_root) / "common/interfaces/schemas"
+    admitted = []
+    descriptions = []
+    baseline = None
+    identities: dict[str, set[tuple[str, str]]] = {"training": set(), "validation": set()}
+    for name, source in config.sources.items():
+        recipe = load_dataset_config(source.dataset, config.project_root)
+        manifest = verify_source_identity(recipe, source.root)
+        is_synthetic = manifest.get("synthetic")
+        if type(is_synthetic) is not bool:
+            raise TrainingError(f"source {name}: synthetic declaration must be boolean")
+        if is_synthetic and (not allow_synthetic or config.mode == "full" or source.domain == "real"):
+            raise TrainingError(f"source {name}: synthetic data is not allowed in this mode or Real")
+        profile = load_profile(recipe.profile_path, schemas)
+        recorded = manifest["profile"]
+        if (
+            recorded.get("semantic_sha256") != profile.digest
+            or recorded.get("profile_id") != profile.profile_id
+            or recorded.get("interface_digest", profile.interface_digest) != profile.interface_digest
+            or tuple(recorded.get("joint_names", ())) != profile.joint_names
+            or tuple(recorded.get("camera_names", ())) != profile.camera_names
+            or recipe.camera_names != profile.camera_names
+            or len(profile.joints) != recipe.state_dim
+            or any(
+                (camera.width, camera.height) != (recipe.camera_width, recipe.camera_height)
+                for camera in profile.cameras
+            )
+        ):
+            raise TrainingError(f"source {name}: recorded profile, axes or ordered cameras do not match")
+        if source.domain == "real" and profile.test_only:
+            raise TrainingError(f"source {name}: test-only profile cannot be used as Real")
+
+        signature = (profile.interface_digest, recipe.fps, recipe.action_lead_ns)
+        if baseline is not None and signature != baseline:
+            raise TrainingError(
+                f"source {name}: mixed sources must share interface_digest, SI axes, cameras and frequency"
+            )
+        baseline = signature
+        try:
+            provenance = verify_source_provenance(
+                source.root,
+                manifest,
+                domain=source.domain,
+                attestation=source.provenance_attestation,
+                attestation_sha256=source.provenance_attestation_sha256,
+                audit_raw=audit_raw,
+            )
+        except SourceProvenanceError as error:
+            raise TrainingError(f"source {name}: {error}") from error
+        content_ids = provenance["episode_content_ids"]
+        for split, split_ids in identities.items():
+            for episode in manifest["splits"][split]["episodes"]:
+                attempt = episode.get("attempt_id")
+                origin = episode.get("source_facts", {}).get("episode_id")
+                if not all(isinstance(value, str) and value for value in (attempt, origin)):
+                    raise TrainingError(f"source {name}: episode is missing attempt or recording identity")
+                keys = {
+                    ("attempt", attempt),
+                    ("recorded_episode", origin),
+                    *(("mcap_sha256", digest) for digest in content_ids.get(attempt, ())),
+                }
+                split_ids.update(keys)
+        if identities["training"] & identities["validation"]:
+            raise TrainingError("source episodes overlap across mixed training and validation")
+        admitted.append((name, source, recipe, manifest))
+        descriptions.append({
+            "name": name,
+            "domain": source.domain,
+            "root": str(source.root),
+            "weight": source.weight,
+            "synthetic": is_synthetic,
+            "profile_sha256": profile.digest,
+            "interface_digest": profile.interface_digest,
+            "joint_axes": [[joint.name, joint.unit] for joint in profile.joints],
+            "camera_order": list(profile.camera_names),
+            "camera_size": [recipe.camera_width, recipe.camera_height],
+            "fps": recipe.fps,
+            "action_lead_ns": recipe.action_lead_ns,
+            "split_episodes": {
+                split: len(manifest["splits"][split]["episodes"]) for split in identities
+            },
+            "provenance": {
+                key: value for key, value in provenance.items() if key != "episode_content_ids"
+            },
+        })
+    return {
+        "training_started": False,
+        "audit_raw_recordings": audit_raw,
+        "split_overlap": 0,
+        "sources": descriptions,
+    }, admitted
+
+
+def preflight_pi05_sources(
+    config: Pi05TrainingConfig, *, allow_synthetic: bool = False, audit_raw: bool = False
+) -> dict:
+    """Read-only dataset admission, without running PyTorch, optimizer or training."""
+    return _audit_sources(config, allow_synthetic=allow_synthetic, audit_raw=audit_raw)[0]
 
 
 def _prepare_sources(
     config: Pi05TrainingConfig, *, allow_synthetic: bool
 ) -> tuple[Any, Any, dict, list]:
+    audit, admitted = _audit_sources(config, allow_synthetic=allow_synthetic)
     from datasets import Dataset, concatenate_datasets
     from lerobot.datasets.compute_stats import RunningQuantileStats, compute_relative_action_stats
 
-    training, validation, vector_sets, descriptions = [], [], [], []
-    signature = None
+    training, validation, vector_sets = [], [], []
+    descriptions = audit["sources"]
     next_episode = 0
-    synthetic = False
     first_recipe = None
-    train_identities: set[tuple[str, str]] = set()
-    validation_identities: set[tuple[str, str]] = set()
-    for name, source in config.sources.items():
-        recipe = load_dataset_config(source.dataset, config.project_root)
-        manifest = verify_source_identity(recipe, source.root)
-        profile_id = manifest["profile"]["semantic_sha256"]
-        for split, identities in (
-            ("training", train_identities),
-            ("validation", validation_identities),
-        ):
-            identities.update(
-                (profile_id, episode["attempt_id"])
-                for episode in manifest["splits"][split]["episodes"]
-            )
-        if train_identities & validation_identities:
-            raise TrainingError("source episodes overlap across mixed training and validation")
-        if manifest["synthetic"] and (not allow_synthetic or config.mode == "full"):
-            raise TrainingError(f"source {name}: synthetic data is not allowed in this mode")
-        synthetic |= manifest["synthetic"]
-        profile = json.loads(recipe.profile_path.read_text())
-        identity = (
-            [tuple((joint["name"], joint["unit"])) for joint in profile["joints"]],
-            recipe.fps,
-            recipe.action_lead_ns,
-            recipe.camera_names,
-            recipe.camera_width,
-            recipe.camera_height,
-        )
-        if signature is not None and identity != signature:
-            raise TrainingError(
-                f"source {name}: mixed sources must share physical axes and cameras"
-            )
-        signature = identity
+    synthetic = any(entry["synthetic"] for entry in descriptions)
+    for (name, source, recipe, _manifest), description in zip(admitted, descriptions, strict=True):
         first_recipe = first_recipe or recipe
         for split, destination in (("train", training), ("validation", validation)):
             dataset = load_local_dataset(
@@ -174,16 +253,7 @@ def _prepare_sources(
                     )
                 )
                 next_episode += int(episodes.max()) + 1
-                descriptions.append(
-                    {
-                        "name": name,
-                        "domain": source.domain,
-                        "root": str(source.root),
-                        "weight": source.weight,
-                        "valid_anchors": len(anchors),
-                        "synthetic": manifest["synthetic"],
-                    }
-                )
+                description["valid_anchors"] = len(anchors)
     primary = next(iter(config.sources.values()))
     stats = None
     if len(vector_sets) > 1:

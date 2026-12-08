@@ -122,6 +122,7 @@ class TeleopAdapter:
                         "deadman": state.enabled,
                         "input_fresh": state.fresh,
                         "recording": episode.worker_alive(),
+                        "finish_requested": self.finish_requested,
                         "paused": self.pause.is_set(),
                         "qualified_episodes": self.qualified,
                         "backend_time_ns": self.node.robot_time_ns(),

@@ -1,0 +1,32 @@
+# Offline design record only. Not a Runtime or hardware backend recipe.
+# Refer to ../binding.yaml for canonical profile/schema/teleop identities.
+status: offline_draft
+binding: ../binding.yaml
+policy_pairing:
+  family: pi05
+  task_id: marvin-handover
+  # Pairing only: neither a model path nor a service endpoint is registered.
+  service_recipe: ../../../mujoco/handover/configs/learning/policy.yaml
+  action_period_ns: 33333333
+  model_chunk_size: 50
+inference_window:
+  target_count: 15
+  duration_ns: 500000000
+  control_grid_ns: 10000000
+  # Source of the upper-bound fidelity and terminal-tail budgets only.
+  # Do not use the two-point teleop file as a policy follower.
+  follower_budget_source: ../../../../../robots/marvin/profiles/control/marvin_follower_teleop.yaml
+safety:
+  hardware_dispatch: false
+  reset_enabled: false
+  termination_mode: finite_chunks
+  # Inherited hard limits are ceilings, not low-speed qualification.
+  backend_joint_step_guard_source: ../../../../../../hardware/tianji/configs/devices.yaml
+  control_constraints: ../../../../../robots/marvin/profiles/control/marvin_control.yaml
+  # No measured/approved low-speed operating bounds; null is a launch blocker.
+  approved_arm_velocity_rad_s: null
+  approved_gripper_velocity_m_s: null
+  activation_requires:
+    - approved_low_speed_velocity_timing_and_braking_limits
+    - separately_validated_backend_and_runtime_policy_follower
+    - verified_hardware_calibration_and_operator_approval

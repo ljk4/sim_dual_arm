@@ -135,42 +135,44 @@ def test_mixed_sources_reject_cross_source_train_validation_episode_leak(tmp_pat
             }
         }
     )
-    profile = tmp_path / "profile.json"
-    profile.write_text(
-        json.dumps({"joints": [{"name": f"axis{i}", "unit": "rad"} for i in range(16)]})
-    )
+    from robot_contracts.profiles import load_profile
+
+    project = Path(__file__).resolve().parents[3]
+    profile_path = project / "shared/scenarios/marvin/mujoco/stack/profiles/robot/profile.json"
+    profile = load_profile(profile_path, project / "shared/common/interfaces/schemas")
     recipe = SimpleNamespace(
-        profile_path=profile,
+        profile_path=profile_path,
         fps=30,
         action_lead_ns=33333333,
-        camera_names=("camera",),
+        camera_names=profile.camera_names,
         camera_width=640,
         camera_height=480,
+        state_dim=16,
     )
     monkeypatch.setattr(training, "load_dataset_config", lambda *a: recipe)
 
     def manifest(_recipe, root):
+        def episode(attempt, origin=None):
+            return {"attempt_id": attempt, "source_facts": {"episode_id": origin or attempt}}
+
         return {
-            "profile": {"semantic_sha256": "same-profile"},
+            "profile": {
+                "semantic_sha256": profile.digest,
+                "profile_id": profile.profile_id,
+                "joint_names": profile.joint_names,
+                "camera_names": profile.camera_names,
+            },
             "synthetic": False,
             "splits": {
                 "training": {
-                    "episodes": [{"attempt_id": "shared" if root == first.root else "new"}]
+                    "episodes": [episode("train-a", "shared") if root == first.root else episode("new")]
                 },
                 "validation": {
-                    "episodes": [{"attempt_id": "other" if root == first.root else "shared"}]
+                    "episodes": [episode("other") if root == first.root else episode("renamed", "shared")]
                 },
             },
         }
 
     monkeypatch.setattr(training, "verify_source_identity", manifest)
-    vectors = {
-        "action": np.zeros((51, 16), dtype=np.float32),
-        "observation.state": np.zeros((51, 16), dtype=np.float32),
-        "episode_index": np.zeros(51, dtype=np.int64),
-    }
-    monkeypatch.setattr(
-        training, "load_local_dataset", lambda *a, **k: SimpleNamespace(hf_dataset=vectors)
-    )
     with pytest.raises(TrainingError, match="overlap across mixed"):
         training._prepare_sources(config, allow_synthetic=False)

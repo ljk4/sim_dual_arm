@@ -10,9 +10,84 @@ from typing import Any
 
 import numpy as np
 
-from .training.bundle import ModelError, read_model_metadata, write_training_args
+from .training.bundle import (
+    TRAINING_ARGS_FILENAME,
+    ModelError,
+    read_model_metadata,
+    write_training_args,
+)
 
 PI05_CHUNK_SIZE = 50
+
+
+def _metadata_object(metadata: dict[str, str], key: str) -> dict[str, Any]:
+    try:
+        value = json.loads(metadata[key])
+    except (KeyError, TypeError, ValueError) as error:
+        raise ModelError(f"invalid or missing Pi05 metadata: {key}") from error
+    if not isinstance(value, dict):
+        raise ModelError(f"Pi05 metadata {key} must be an object")
+    return value
+
+
+def _normalization_stats(
+    metadata: dict[str, str], *, state_dim: int, action_dim: int
+) -> dict[str, dict[str, Any]]:
+    stats = _metadata_object(metadata, "stats_json")
+    for feature, dim in (("observation.state", state_dim), ("action", action_dim)):
+        if type(dim) is not int or not 0 < dim <= 32:
+            raise ModelError(f"Pi05 {feature}: invalid feature dimension")
+        values = stats.get(feature)
+        if not isinstance(values, dict) or not {"q01", "q99"} <= values.keys():
+            raise ModelError(f"Pi05 {feature}: missing q01/q99 normalization statistics")
+        arrays = {}
+        for name, value in values.items():
+            try:
+                array = np.asarray(value)
+                valid = (
+                    array.dtype.kind in "fiu"
+                    and array.shape == ((1,) if name == "count" else (dim,))
+                    and np.isfinite(array).all()
+                    and (np.abs(array) <= np.finfo(np.float32).max).all()
+                )
+            except (OverflowError, TypeError, ValueError):
+                valid = False
+            if not valid:
+                raise ModelError(f"Pi05 {feature}.{name}: invalid shape or non-finite statistics")
+            arrays[name] = array
+        if (arrays["q01"] > arrays["q99"]).any():
+            raise ModelError(f"Pi05 {feature}: inverted normalization quantiles")
+        if "std" in arrays and (arrays["std"] < 0).any():
+            raise ModelError(f"Pi05 {feature}: negative normalization standard deviation")
+    return stats
+
+
+def verify_pi05_package(
+    model_path: Path, tokenizer_dir: Path
+) -> tuple[Path, dict[str, str]]:
+    """Validate the two-file deployment bundle before expensive model allocation."""
+    import yaml
+
+    model_file, metadata = read_model_metadata(model_path)
+    if metadata["policy"] != "pi05":
+        raise ModelError("Pi05 loader requires a Pi05 model package")
+    memo_path = model_file.with_name(TRAINING_ARGS_FILENAME)
+    try:
+        memo = yaml.safe_load(memo_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, yaml.YAMLError) as error:
+        raise ModelError(f"{memo_path}: unreadable Pi05 training arguments") from error
+    if not isinstance(memo, dict) or not memo:
+        raise ModelError(f"{memo_path}: expected non-empty Pi05 training arguments")
+    if not tokenizer_dir.is_dir():
+        raise ModelError(f"local tokenizer directory is missing: {tokenizer_dir}")
+    observation = _metadata_object(metadata, "observation_schema_json")
+    action = _metadata_object(metadata, "action_schema_json")
+    for key in ("pi05_config_json", "preprocessor_config_json", "postprocessor_config_json"):
+        _metadata_object(metadata, key)
+    _normalization_stats(
+        metadata, state_dim=observation.get("state_dim"), action_dim=action.get("dim")
+    )
+    return model_file, metadata
 
 
 def pi05_config(metadata: dict[str, str], *, device: str, **overrides: Any) -> Any:
@@ -85,14 +160,19 @@ def pi05_processors(metadata: dict[str, str], config: Any, tokenizer_dir: Path) 
 
     if not tokenizer_dir.is_dir():
         raise ModelError(f"local tokenizer directory is missing: {tokenizer_dir}")
-    tokenizer = AutoTokenizer.from_pretrained(
-        str(tokenizer_dir),
-        local_files_only=True,
-        use_fast=True,
-    )
+    try:
+        tokenizer = AutoTokenizer.from_pretrained(
+            str(tokenizer_dir), local_files_only=True, use_fast=True
+        )
+    except (OSError, ValueError) as error:
+        raise ModelError(f"cannot load local Pi05 tokenizer: {tokenizer_dir}") from error
     stats = {
         feature: {name: torch.tensor(value) for name, value in values.items()}
-        for feature, values in json.loads(metadata["stats_json"]).items()
+        for feature, values in _normalization_stats(
+            metadata,
+            state_dim=config.input_features["observation.state"].shape[0],
+            action_dim=config.output_features["action"].shape[0],
+        ).items()
     }
     normalization = {"norm_map": config.normalization_mapping, "stats": stats}
     pre = PolicyProcessorPipeline.from_config(
