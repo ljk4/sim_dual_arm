@@ -268,7 +268,7 @@ def _sim_provenance(manifest: dict, *, audit_raw: bool) -> dict:
     content_ids = {}
     for attempt, episode in _episodes(manifest).items():
         facts = _object(episode.get("source_facts"), "dataset source facts")
-        if facts.get("backend_kind") == "hardware":
+        if facts.get("backend_kind") == "hardware" or episode.get("source_domain") == "real":
             raise SourceProvenanceError("hardware source cannot be declared sim")
         if not audit_raw:
             continue
@@ -325,6 +325,8 @@ def verify_source_provenance(
         raise SourceProvenanceError(f"unknown source domain {domain}")
     if manifest.get("synthetic") is not False or manifest.get("status") != "complete":
         raise SourceProvenanceError("Real source must be complete and explicitly non-synthetic")
+    if manifest.get("derived") or manifest.get("transforms"):
+        raise SourceProvenanceError("derived dataset cannot reuse original Real v2 provenance")
     if attestation is None or attestation_sha256 is None:
         raise SourceProvenanceError("Real source requires an independently pinned provenance receipt")
     receipt_sha = _sha(attestation_sha256, "provenance receipt pin")

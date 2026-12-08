@@ -28,19 +28,85 @@ _MODEL_KEYS = (
 )
 
 
-def load_policy_config(path: str | Path, **overrides: object) -> PolicyServiceConfig:
+_MODEL_PATH_KEYS = (
+    "model_path",
+    "robot_profile_path",
+    "observation_schema_path",
+    "action_schema_path",
+)
+_SERVICE_KEYS = frozenset(
+    {
+        "bind_address",
+        "port",
+        "max_workers",
+        "max_message_bytes",
+        "max_sessions",
+        "max_open_requests",
+        "max_request_cache",
+        "predict_deadline_s",
+        "open_deadline_s",
+        "close_deadline_s",
+        "test_only",
+        "task_id",
+        "task_text",
+    }
+)
+
+
+def normalize_policy_recipe(document: dict, directory: Path) -> dict:
+    """Resolve recognised model paths in the file that actually declared them."""
+    model = document.get("model")
+    if not isinstance(model, dict):
+        return document
+    model = dict(model)
+    for key in _MODEL_PATH_KEYS:
+        value = model.get(key)
+        if isinstance(value, str) and value:
+            model[key] = str((directory / value).resolve())
+    return {**document, "model": model}
+
+
+def read_policy_recipe(path: str | Path) -> dict:
     try:
-        document = load_yaml_mapping(path)
+        return load_yaml_mapping(path)
     except ConfigError as error:
         raise PolicyConfigError(error.source, error.field, error.message) from error
+
+
+def load_policy_config(path: str | Path, **overrides: object) -> PolicyServiceConfig:
+    return parse_policy_recipe(read_policy_recipe(path), path, **overrides)
+
+
+def parse_policy_recipe(
+    document: dict, path: str | Path, *, strict: bool = False, **overrides: object
+) -> PolicyServiceConfig:
     service, model = document.get("service"), document.get("model", {})
     if not isinstance(service, dict) or not isinstance(model, dict):
         raise PolicyConfigError(str(path), "service/model", "must be mappings")
+    if strict:
+        for section, unknown in (
+            ("recipe", document.keys() - {"model", "service", "logging"}),
+            ("model", model.keys() - set(_MODEL_KEYS)),
+            ("service", service.keys() - _SERVICE_KEYS),
+        ):
+            if unknown:
+                raise PolicyConfigError(
+                    str(path), section, f"unknown fields: {sorted(map(str, unknown))}"
+                )
+        for key in _MODEL_PATH_KEYS:
+            if (
+                key in model
+                and model[key] is not None
+                and (not isinstance(model[key], str) or not model[key])
+            ):
+                raise PolicyConfigError(
+                    str(path), f"model.{key}", "must be a nonempty path or null"
+                )
     values = {key: model[key] for key in _MODEL_KEYS if key in model} | dict(service)
     values |= {"logging": document.get("logging", {}), "command_space": "joint_position"}
     values.update({key: value for key, value in overrides.items() if value is not None})
     base = Path(path).resolve().parent
-    for key in (name for name in _MODEL_KEYS if name == "model_path" or name.endswith("path")):
+    for key in _MODEL_PATH_KEYS:
         if values.get(key) is not None:
             values[key] = Path(base, values[key]).resolve()
     if values.get("model_path") is not None:

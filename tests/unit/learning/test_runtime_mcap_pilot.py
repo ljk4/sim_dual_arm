@@ -76,6 +76,7 @@ def test_runtime_mcap_fixture_requires_synthetic_and_preserves_parquet(tmp_path)
         cache_root=tmp_path / "cache",
     )
     episodes = fixture["episodes"]
+    config = replace(config, pinned_validation_ids=(episodes[1]["episode_id"],))
     cameras = fixture["camera_order"]
     assert len(episodes) == 2 and tuple(cameras) == config.camera_names
     selected = []

@@ -88,6 +88,7 @@ def _parse_arguments(argv: list[str] | None = None) -> tuple[argparse.Namespace,
     parser.add_argument("--task", help="task id for --robot")
     parser.add_argument("--role", choices=("policy", "teacher", "teleop"), default="policy")
     parser.add_argument("--shared-root", type=Path)
+    parser.add_argument("--variant", help="policy recipe variant short name or scoped YAML path")
     parser.add_argument("--robot-namespace", help=argparse.SUPPRESS)
     parser.add_argument(
         "--policy-endpoint", metavar="HOST:PORT", help="Policy Service gRPC address"
@@ -133,6 +134,10 @@ def _parse_arguments(argv: list[str] | None = None) -> tuple[argparse.Namespace,
         parser.error("--robot requires --backend and --task")
     if (args.backend is not None or args.task is not None) and args.robot is None:
         parser.error("--backend and --task require --robot")
+    if args.variant is not None and (
+        not all((args.robot, args.backend, args.task)) or args.role != "policy"
+    ):
+        parser.error("--variant requires --robot/--backend/--task and --role policy")
     if args.robot_namespace is not None and args.robot is None:
         parser.error("--robot-namespace requires --robot/--backend/--task")
     if args.interactive and not args.once:
@@ -157,7 +162,11 @@ def _random_seed() -> int:
 
 def _load_configuration(args: argparse.Namespace):
     try:
-        fallback_seed = _random_seed() if args.seed is None else None
+        variant = getattr(args, "variant", None)
+        if variant is not None and (
+            args.config is not None or not all((args.robot, args.backend, args.task))
+        ):
+            raise ValueError("--variant requires --robot/--backend/--task and no --config")
         if args.robot is not None:
             if args.config is not None:
                 raise ValueError("--robot/--backend/--task and --config are mutually exclusive")
@@ -169,9 +178,9 @@ def _load_configuration(args: argparse.Namespace):
                 shared_root=args.shared_root,
                 project_root=args.project_root,
                 seed=args.seed,
+                variant=variant,
+                default_seed=_random_seed,
             )
-            if fallback_seed is not None and isinstance(resolved.document.get("reset"), dict):
-                resolved.document["reset"]["seed"] = fallback_seed
             if args.robot_namespace is not None:
                 resolved.document["robot_namespace"] = args.robot_namespace
             return load_runtime_configuration_document(
@@ -188,7 +197,7 @@ def _load_configuration(args: argparse.Namespace):
             args.config,
             args.project_root,
             seed=args.seed,
-            default_seed=fallback_seed,
+            default_seed=_random_seed() if args.seed is None else None,
             policy_endpoint=args.policy_endpoint,
         )
     except Exception as error:
@@ -605,6 +614,8 @@ def _print_configuration_summary(
         binding = selection.get("binding") or {}
         if binding.get("path"):
             print(f"Binding: {binding['path']}", flush=True)
+        if getattr(args, "variant", None) is not None:
+            print(f"变体: {args.variant}", flush=True)
     recipe = configuration.recipe
     stream = recipe.policy or recipe.teacher or recipe.teleop
     print(f"配置: {configuration.configuration_source}", flush=True)

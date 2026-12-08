@@ -1,5 +1,4 @@
 import json
-import random
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -8,6 +7,7 @@ from dual_arm_learning.config import load_dataset_config
 from dual_arm_learning.dataset import _validate_export, configure_local_caches
 from robot_dataset_io.errors import ExportError
 from dual_arm_learning.dataset import dataset as dataset_mod
+from dual_arm_learning.dataset.split import recording_split
 from learning_fixtures import make_export, profile_hash
 from model_helpers import replace
 
@@ -21,46 +21,69 @@ def config(tmp_path):
     return replace(value, output_root=tmp_path / "output", cache_root=tmp_path / "cache")
 
 
-@pytest.mark.parametrize(
-    ("count", "percent", "validation_positions"),
-    [
-        (50, 10, [2, 16, 24, 26, 48]),
-        (60, 10, [14, 16, 24, 30, 32, 38]),
-        (50, 6, [24, 26, 48]),
-        (2, 10, [1]),
-    ],
-)
-def test_ordered_selection_is_partitioned_by_recipe(
-    config, tmp_path, monkeypatch, count, percent, validation_positions
-):
-    config = replace(config, validation_percent=percent)
+def test_split_uses_original_ids_across_reordering_aliases_and_subsets(config, monkeypatch, tmp_path):
     entries = [
-        {"attempt_id": f"episode-{seed}", "seed": seed, "attempt_dir": str(tmp_path / str(seed))}
-        for seed in range(count, 0, -1)
+        {"attempt_id": f"attempt-{i}", "seed": i, "attempt_dir": str(tmp_path / str(i))}
+        for i in range(50)
     ]
-    visited = []
 
     def predict(entry, _config, _profile_hash):
-        visited.append(entry["attempt_id"])
-        return SimpleNamespace(**entry)
+        return SimpleNamespace(**entry, source_domain="sim", source_facts={"episode_id": f"original-{entry['seed']}"})
+
+    def run(rows, recipe=config):
+        select = {"status": "SELECTED", "qualified": len(rows), "selected": rows}
+        all_episodes = dataset_mod._read_source_episodes(select, recipe, "profile")
+        train, validation = dataset_mod._partition_episodes(all_episodes, recipe)
+        return tuple({ep.source_facts["episode_id"] for ep in side} for side in (train, validation))
 
     monkeypatch.setattr(dataset_mod, "_predict_episode", predict)
-    selection = {"status": "SELECTED", "qualified": count, "selected": entries}
-    global_rng_state = random.getstate()
-    train, validation = dataset_mod._resolve_episodes(selection, config, "profile")
-    assert visited == [entry["attempt_id"] for entry in entries]
-    assert dataset_mod._resolve_episodes(selection, config, "profile") == (train, validation)
-    assert random.getstate() == global_rng_state
-    expected_train, expected_val = config.split_counts(count)
-    assert len(train) == expected_train
-    assert len(validation) == expected_val
-    if count != 60:
-        assert [episode.global_index for episode in validation] == validation_positions
-    assert len(validation) == len({episode.global_index for episode in validation})
-    validation_indices = {episode.global_index for episode in validation}
-    assert [episode.global_index for episode in train] == [
-        index for index in range(count) if index not in validation_indices
-    ]
+    train, val = run(entries)
+    assert train.isdisjoint(val)
+    assert len(train | val) == 50
+    assert val == {"original-1", "original-21", "original-23", "original-38", "original-43", "original-49"}  # independent fixed hash vector
+    alias = {**entries[0], "attempt_id": "other-attempt"}
+    assert run([alias, *reversed(entries), entries[0]]) == (train, val)
+    subset = [entries[0], entries[6], *entries[20:25]]
+    left, right = run(subset, replace(config, dataset_name="subset"))
+    assert left <= train and right <= val
+
+
+@pytest.mark.parametrize(
+    ("identities", "pins", "error"),
+    [
+        (["a", "b"], [], "empty train or validation"),
+        (["a", "b"], ["a", "b"], "empty train or validation"),
+        (["a", "b"], ["a", "a"], "duplicates"),
+        (["a", "b"], ["absent"], "not present"),
+    ],
+)
+def test_invalid_split_pins_are_rejected(identities, pins, error):
+    with pytest.raises(ExportError, match=error):
+        recording_split(identities, split_seed=0, validation_percent=10, pinned_validation_ids=pins)
+
+
+def test_pinned_two_episode_pilot():
+    assert recording_split(
+        ["a", "b"], split_seed=0, validation_percent=10, pinned_validation_ids=["b"]
+    ) == {"b"}
+
+
+def test_named_dataset_rejects_conflicting_existing_assignment(tmp_path):
+    existing = tmp_path / "lerobot/base/manifest.json"
+    existing.parent.mkdir(parents=True)
+    existing.write_text(json.dumps({
+        "status": "complete", "synthetic": False,
+        "splits": {
+            "training": {"episodes": [{"source_facts": {"episode_id": "a"}}]},
+            "validation": {"episodes": [{"source_facts": {"episode_id": "b"}}]},
+        },
+    }))
+    a = SimpleNamespace(source_facts={"episode_id": "a"})
+    b = SimpleNamespace(source_facts={"episode_id": "b"})
+    output = existing.parent.parent / "variant"
+    dataset_mod._check_sibling_splits(output, [a], [b])
+    with pytest.raises(ExportError, match="split conflicts"):
+        dataset_mod._check_sibling_splits(output, [b], [a])
 
 
 @pytest.mark.parametrize("count", [2, 50])
@@ -78,10 +101,6 @@ def test_selection_requires_complete_unpartitioned_unique_entries(config, count)
         {"attempt_id": f"episode-{index}", "seed": index, "attempt_dir": str(index)}
         for index in range(count)
     ]
-    entries[1]["seed"] = entries[0]["seed"]
-    with pytest.raises(ExportError, match="duplicate seed"):
-        dataset_mod._select_entries({**selection, "selected": entries}, config)
-    entries[1]["seed"] = 1
     entries[1]["attempt_id"] = entries[0]["attempt_id"]
     with pytest.raises(ExportError, match="duplicate attempt_id"):
         dataset_mod._select_entries({**selection, "selected": entries}, config)
@@ -269,9 +288,9 @@ def test_convert_fails_fast_when_output_root_already_exists(config, tmp_path, mo
     config.output_root.mkdir(parents=True)
 
     def _unexpected_resolve(*_args, **_kwargs):
-        raise AssertionError("_resolve_episodes should not run before output_root validation")
+        raise AssertionError("_read_source_episodes should not run before output_root validation")
 
-    monkeypatch.setattr(dataset_mod, "_resolve_episodes", _unexpected_resolve)
+    monkeypatch.setattr(dataset_mod, "_read_source_episodes", _unexpected_resolve)
     with pytest.raises(ExportError, match="output root already exists"):
         dataset_mod.convert(select_path=tmp_path / "missing-select.json", config=config)
 

@@ -10,11 +10,11 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
-from random import Random
 from typing import Any
 
 import numpy as np
 from dual_arm_learning.config import DatasetConfig
+from dual_arm_learning.dataset.split import recording_split
 from PIL import Image
 
 CONTROL_GRID_NS = 2_000_000
@@ -163,13 +163,16 @@ def make_export(
 def make_select(
     root: Path, config: DatasetConfig, *, first_frames: int = 61, episodes: int = 50
 ) -> Path:
-    _, validation_count = config.split_counts(episodes)
-    validation_positions = set(Random(0).sample(range(episodes), validation_count))
+    ids = [f"synthetic-{index:03d}" for index in range(episodes)]
+    held = recording_split(
+        ids, split_seed=config.split_seed, validation_percent=config.validation_percent,
+        pinned_validation_ids=config.pinned_validation_ids,
+    )
     selected: list[dict[str, Any]] = []
     for index in range(episodes):
-        episode_id = f"synthetic-{index:03d}"
+        episode_id = ids[index]
         frames = first_frames if index == 0 else 2
-        value = 1.01 if index in validation_positions else 0.01
+        value = 1.01 if episode_id in held else 0.01
         entry = make_export(
             attempt_dir=root / "attempts" / episode_id,
             config=config,

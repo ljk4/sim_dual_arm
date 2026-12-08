@@ -328,6 +328,34 @@ def test_validation_split_is_never_filtered(tmp_path):
     assert mask.source == RULE.resolve()
 
 
+@pytest.mark.parametrize(
+    ("transform_type", "mode"),
+    [("camera_subset", None), ("trim_static_physical", None), ("action_align", None),
+     ("temporal_resample", "adaptive_slow"), ("temporal_resample", "uniform_downsample")],
+)
+def test_filter_relaxes_only_clock_changing_transforms(tmp_path, transform_type, mode):
+    root = _make_source(tmp_path / "data")
+    manifest_path = root / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    config = {"type": transform_type}
+    if mode is not None:
+        config["mode"] = mode
+    manifest["transforms"] = [{"config": config}]
+    _write_json(manifest_path, manifest)
+    parquet_path = root / "train/data/chunk-000/file-000.parquet"
+    rows = pq.read_table(parquet_path).to_pydict()
+    for column in ("observation.backend_time_ns", "action.backend_time_ns"):
+        for index in range(1, len(rows[column])):
+            rows[column][index] += 100_000_000
+    pq.write_table(pa.table(rows), parquet_path)
+    if transform_type == "camera_subset":
+        with pytest.raises(FilterError, match="does not follow the capture cadence"):
+            build_filter_manifest(rule_path=RULE, dataset_root=root)
+    else:
+        report = build_filter_manifest(rule_path=RULE, dataset_root=root)
+        assert report["training"]["source_frames"] == 80
+
+
 def test_duplicate_and_out_of_range_indices_are_rejected(tmp_path):
     duplicate = tmp_path / "duplicate-index"
     root = _make_source(duplicate)

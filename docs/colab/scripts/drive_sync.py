@@ -3,12 +3,21 @@
 from __future__ import annotations
 
 import json
-import re
 import shutil
 import subprocess
+import tarfile
+import tempfile
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+
+from shared.common.python.contracts.src.robot_contracts.model_names import model_sort_key
+from shared.common.python.contracts.src.robot_contracts.project_paths import (
+    DEFAULT_DATASET_NAME,
+    SEGMENT_PATTERN,
+    dataset_name as validate_dataset_name,
+    named_dataset_root,
+)
 
 
 @dataclass(frozen=True)
@@ -24,6 +33,27 @@ class SyncContext:
     local_task_dir: Path
     remote_task_dir: str
     raw_archive: str = "raw_exports.tar"
+    dataset_name: str = DEFAULT_DATASET_NAME
+
+    def __post_init__(self) -> None:
+        validate_dataset_name(self.dataset_name)
+        if not SEGMENT_PATTERN.fullmatch(self.dataset_archive) or ".." in self.dataset_archive:
+            raise ValueError(f"数据集归档文件名无效: {self.dataset_archive!r}")
+
+    @property
+    def local_dataset_dir(self) -> Path:
+        return named_dataset_root(self.local_task_dir / "datasets" / "lerobot", self.dataset_name)
+
+    @property
+    def remote_dataset_dir(self) -> str:
+        return f"{self.remote_task_dir}/datasets/lerobot/{self.dataset_name}"
+
+    @property
+    def remote_dataset_archive_dir(self) -> str:
+        # Keep the established base archive visible to Colab's base/raw freshness comparison.
+        if self.dataset_name == DEFAULT_DATASET_NAME:
+            return f"{self.remote_task_dir}/datasets"
+        return self.remote_dataset_dir
 
 
 def find_repo_root(start: Path | None = None) -> Path:
@@ -44,6 +74,7 @@ def create_context(
     dataset_archive: str = "lerobot.tar",
     raw_archive: str = "raw_exports.tar",
     repo_root: Path | str | None = None,
+    dataset_name: str = DEFAULT_DATASET_NAME,
 ) -> SyncContext:
     """Validate scenario binding, check local rclone connectivity, and build a SyncContext."""
     root = Path(repo_root).resolve() if repo_root is not None else find_repo_root()
@@ -51,16 +82,7 @@ def create_context(
     if not binding_file.is_file():
         raise FileNotFoundError(f"方案不存在: {binding_file}")
 
-    if shutil.which("rclone") is None:
-        raise RuntimeError("未找到 rclone，请先安装并配置好 Google Drive remote。")
-
     remote_root = rclone_remote.rstrip("/")
-    probe = subprocess.run(
-        ["rclone", "lsd", remote_root], check=False, capture_output=True, text=True
-    )
-    if probe.returncode != 0:
-        raise RuntimeError(f"rclone 无法访问 {remote_root}:\n{probe.stderr}")
-
     ctx = SyncContext(
         repo_root=root,
         robot=robot,
@@ -71,7 +93,17 @@ def create_context(
         local_task_dir=root / "output" / robot / backend / task,
         remote_task_dir=f"{remote_root}/{robot}/{backend}/{task}",
         raw_archive=raw_archive,
+        dataset_name=dataset_name,
     )
+    if shutil.which("rclone") is None:
+        raise RuntimeError("未找到 rclone，请先安装并配置好 Google Drive remote。")
+
+    probe = subprocess.run(
+        ["rclone", "lsd", remote_root], check=False, capture_output=True, text=True
+    )
+    if probe.returncode != 0:
+        raise RuntimeError(f"rclone 无法访问 {remote_root}:\n{probe.stderr}")
+
     print(f"仓库根目录: {ctx.repo_root}")
     print(f"本地任务目录: {ctx.local_task_dir}")
     print(f"云端任务目录: {ctx.remote_task_dir}")
@@ -141,8 +173,11 @@ def list_remote_dirs(remote_dir: str) -> list[str]:
 
 
 def _model_names(candidates: list[str], *, policy_family: str) -> list[str]:
-    pattern = re.compile(re.escape(policy_family) + r"_\d{8}_\d{6}")
-    return sorted((name for name in candidates if pattern.fullmatch(name)), reverse=True)
+    ranked = [
+        (key, name) for name in candidates
+        if (key := model_sort_key(name, policy_family)) is not None
+    ]
+    return [name for _, name in sorted(ranked, reverse=True)]
 
 
 def resolve_model_name(requested: str, candidates: list[str], *, policy_family: str = "act") -> str:
@@ -150,7 +185,7 @@ def resolve_model_name(requested: str, candidates: list[str], *, policy_family: 
     model_dirs = _model_names(candidates, policy_family=policy_family)
     if requested == "latest":
         if not model_dirs:
-            raise FileNotFoundError(f"未找到任何 {policy_family}_<YYYYMMDD_HHMMSS> 模型目录。")
+            raise FileNotFoundError(f"未找到任何 {policy_family}_<YYYYMMDD_HHMMSS>[_<tag>][_<ckpt>] 模型目录。")
         return model_dirs[0]
     if requested not in model_dirs:
         raise FileNotFoundError(f"未找到指定模型目录 {requested!r}，可选: {model_dirs}")
@@ -161,7 +196,7 @@ def show_status(ctx: SyncContext, *, policy_family: str = "act") -> None:
     """Print dataset and selected policy-family model inventories."""
     local_raw = ctx.local_task_dir / "datasets" / "raw"
     local_select = local_raw / "formal-select.json"
-    local_ds = ctx.local_task_dir / "datasets" / "lerobot"
+    local_ds = ctx.local_dataset_dir
     local_manifest = local_ds / "manifest.json"
     print("=== 本地数据集 ===")
     if local_select.is_file():
@@ -174,7 +209,7 @@ def show_status(ctx: SyncContext, *, policy_family: str = "act") -> None:
         print(f"  [raw]     (无) {local_select}")
 
     if local_manifest.is_file():
-        m = json.loads(local_manifest.read_text(encoding="utf-8"))
+        m = _validate_dataset_manifest(local_ds, ctx.dataset_name)
         splits = m.get("splits", {})
         tr, va = splits.get("training", {}), splits.get("validation", {})
         print(
@@ -187,7 +222,7 @@ def show_status(ctx: SyncContext, *, policy_family: str = "act") -> None:
 
     print("\n=== 云端数据集 ===")
     res = subprocess.run(
-        ["rclone", "lsl", f"{ctx.remote_task_dir}/datasets"],
+        ["rclone", "lsl", ctx.remote_dataset_archive_dir],
         check=False,
         capture_output=True,
         text=True,
@@ -348,97 +383,94 @@ def download_raw_dataset(
     return dest
 
 
+def _validate_dataset_manifest(path: Path, name: str) -> dict:
+    manifest_path = path / "manifest.json"
+    if not manifest_path.is_file():
+        raise FileNotFoundError(f"数据集缺少清单: {manifest_path}")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if not isinstance(manifest, dict) or manifest.get("dataset_name") != name:
+        raise ValueError(f"数据集清单 dataset_name 与请求的 {name!r} 不一致: {manifest_path}")
+    return manifest
+
+
 def upload_dataset(ctx: SyncContext) -> None:
-    """Pack local `datasets/lerobot` into a tar archive and upload it to Google Drive."""
-    local_datasets = ctx.local_task_dir / "datasets"
-    local_lerobot = local_datasets / "lerobot"
-    if not (local_lerobot / "manifest.json").is_file():
-        raise FileNotFoundError(f"未找到转换后的数据集: {local_lerobot / 'manifest.json'}")
+    """Pack and upload just the selected named LeRobot dataset."""
+    local_dataset = ctx.local_dataset_dir
+    _validate_dataset_manifest(local_dataset, ctx.dataset_name)
+    remote_dir = ctx.remote_dataset_archive_dir
+    remote_archive = f"{remote_dir}/{ctx.dataset_archive}"
 
-    tmp_tar = Path("/tmp") / f"{ctx.robot}_{ctx.backend}_{ctx.task}_{ctx.dataset_archive}"
-    remote_archive = f"{ctx.remote_task_dir}/datasets/{ctx.dataset_archive}"
-
-    try:
-        print(f"正在打包数据集: {local_lerobot} -> {tmp_tar}")
+    with tempfile.TemporaryDirectory(prefix="lerobot-upload-") as cache:
+        tmp_tar = Path(cache) / ctx.dataset_archive
+        print(f"正在打包数据集: {local_dataset} -> {tmp_tar}")
         subprocess.run(
-            ["tar", "-C", str(local_datasets), "-cf", str(tmp_tar), "lerobot"], check=True
+            ["tar", "-C", str(local_dataset.parent), "-cf", str(tmp_tar), local_dataset.name],
+            check=True,
         )
         size_mb = tmp_tar.stat().st_size / (1024 * 1024)
         print(f"打包完成 ({size_mb:.2f} MiB)，开始上传至 {remote_archive}...")
-        _run_rclone(["mkdir", f"{ctx.remote_task_dir}/datasets"])
+        _run_rclone(["mkdir", remote_dir])
         _run_rclone(["copyto", str(tmp_tar), remote_archive, "--progress"])
-    finally:
-        if tmp_tar.exists():
-            tmp_tar.unlink()
 
     print("上传完成，云端文件信息:")
     print(_run_rclone(["lsl", remote_archive], capture=True).stdout.strip())
 
 
+def _extract_dataset(archive: Path, destination: Path, name: str) -> None:
+    def filter_member(member: tarfile.TarInfo, path: str) -> tarfile.TarInfo:
+        member_path = Path(member.name)
+        if (
+            not member_path.parts
+            or member_path.parts[0] != name
+            or ".." in member_path.parts
+            or not (member.isdir() or member.isfile())
+        ):
+            raise ValueError(f"归档包含所选数据集之外的路径或非普通文件: {member.name}")
+        return tarfile.data_filter(member, path)
+
+    with tarfile.open(archive) as bundle:
+        bundle.extractall(destination, filter=filter_member)
+
+
 def download_dataset(ctx: SyncContext, *, overwrite_local: bool = False) -> Path:
-    """Download dataset tar (or unpacked directory) from Google Drive to `datasets/lerobot`."""
-    local_datasets = ctx.local_task_dir / "datasets"
-    target_dir = local_datasets / "lerobot"
+    """Download only the selected dataset; validate it before replacing local files."""
+    target_dir = ctx.local_dataset_dir
     if target_dir.exists() and not overwrite_local:
         raise FileExistsError(f"本地数据集已存在: {target_dir}；若需覆盖请设 overwrite_local=True")
 
-    local_datasets.mkdir(parents=True, exist_ok=True)
-    staging_dir = local_datasets / ".unpack_tmp"
-    if staging_dir.exists():
-        shutil.rmtree(staging_dir)
-    staging_dir.mkdir(parents=True, exist_ok=True)
-    tmp_tar = Path("/tmp") / f"{ctx.robot}_{ctx.backend}_{ctx.task}_{ctx.dataset_archive}"
-    remote_datasets = f"{ctx.remote_task_dir}/datasets"
-
-    try:
-        if ctx.dataset_archive in _remote_files(remote_datasets):
-            remote_archive = f"{remote_datasets}/{ctx.dataset_archive}"
+    target_dir.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".unpack-", dir=target_dir.parent) as staging:
+        staging_dir = Path(staging)
+        extracted_root = staging_dir / ctx.dataset_name
+        remote_dir = ctx.remote_dataset_archive_dir
+        if ctx.dataset_archive in _remote_files(remote_dir):
+            remote_archive = f"{remote_dir}/{ctx.dataset_archive}"
+            tmp_tar = staging_dir / "incoming.tar"
             print(f"正在通过 rclone 下载压缩包: {remote_archive} -> {tmp_tar}")
             _run_rclone(["copyto", remote_archive, str(tmp_tar), "--progress"])
             print(f"正在解压到本地盘: {staging_dir}")
-            subprocess.run(["tar", "-xf", str(tmp_tar), "-C", str(staging_dir)], check=True)
-            if (staging_dir / "lerobot" / "manifest.json").is_file():
-                extracted_root = staging_dir / "lerobot"
-            elif (staging_dir / "manifest.json").is_file():
-                extracted_root = staging_dir
-            else:
-                raise FileNotFoundError(
-                    f"{remote_archive} 解压后未找到 manifest.json（应在根级或 lerobot/ 下）"
-                )
-        elif "manifest.json" in _remote_files(f"{remote_datasets}/lerobot"):
-            extracted_root = staging_dir / "lerobot"
-            print(f"未找到 {ctx.dataset_archive}，改用远端已解压目录: {remote_datasets}/lerobot")
+            _extract_dataset(tmp_tar, staging_dir, ctx.dataset_name)
+        elif "manifest.json" in _remote_files(ctx.remote_dataset_dir):
+            print(f"未找到 {ctx.dataset_archive}，改用远端已解压目录: {ctx.remote_dataset_dir}")
             _run_rclone(
-                [
-                    "copy",
-                    f"{remote_datasets}/lerobot",
-                    str(extracted_root),
-                    "--transfers",
-                    "8",
-                    "--progress",
-                ]
+                ["copy", ctx.remote_dataset_dir, str(extracted_root), "--transfers", "8", "--progress"]
             )
         else:
             raise FileNotFoundError(
-                f"在 {remote_datasets} 未找到 {ctx.dataset_archive} 或 lerobot/manifest.json，"
-                "请先在本机运行 docs/colab/sync_drive_rclone.ipynb 上传数据集"
+                f"未找到数据集归档 {remote_dir}/{ctx.dataset_archive} 或 "
+                f"{ctx.remote_dataset_dir}/manifest.json"
             )
 
-        required = ("manifest.json", "train", "validation", "processors")
-        missing = [name for name in required if not (extracted_root / name).exists()]
+        manifest = _validate_dataset_manifest(extracted_root, ctx.dataset_name)
+        required = ("train", "validation", "processors")
+        missing = [name for name in required if not (extracted_root / name).is_dir()]
         if missing:
             raise RuntimeError(f"下载的数据集缺少必要项: {missing} ({extracted_root})")
 
         if target_dir.exists():
             shutil.rmtree(target_dir)
         shutil.move(str(extracted_root), str(target_dir))
-    finally:
-        if tmp_tar.exists():
-            tmp_tar.unlink()
-        if staging_dir.exists():
-            shutil.rmtree(staging_dir, ignore_errors=True)
 
-    manifest = json.loads((target_dir / "manifest.json").read_text(encoding="utf-8"))
     splits = manifest.get("splits", {})
     tr = splits.get("training", {})
     va = splits.get("validation", {})
@@ -449,6 +481,12 @@ def download_dataset(ctx: SyncContext, *, overwrite_local: bool = False) -> Path
         f"validation={va.get('episode_count')} 条/{va.get('frame_count')} 帧"
     )
     return target_dir
+
+
+def _validate_model_package(root: Path) -> None:
+    for name in ("model.safetensors", "training_args.yaml"):
+        if not (root / name).is_file():
+            raise FileNotFoundError(f"模型包缺少 {name}: {root}")
 
 
 def download_model(
@@ -476,8 +514,7 @@ def download_model(
         remote_model = f"{ctx.remote_task_dir}/models/{chosen}"
         print(f"正在下载模型: {remote_model} -> {local_model}")
         _run_rclone(["copy", remote_model, str(staging_model), "--transfers", "4", "--progress"])
-        if not (staging_model / "model.safetensors").is_file():
-            raise FileNotFoundError(f"下载结果缺少 model.safetensors: {staging_model}")
+        _validate_model_package(staging_model)
         if local_model.exists():
             shutil.rmtree(local_model)
         shutil.move(str(staging_model), str(local_model))
@@ -527,8 +564,7 @@ def upload_model(
     )
     chosen = resolve_model_name(model_name, local_dirs, policy_family=policy_family)
     local_model = local_models_dir / chosen
-    if not (local_model / "model.safetensors").is_file():
-        raise FileNotFoundError(f"本地模型目录缺少 model.safetensors: {local_model}")
+    _validate_model_package(local_model)
 
     remote_model = f"{ctx.remote_task_dir}/models/{chosen}"
     _run_rclone(["mkdir", f"{ctx.remote_task_dir}/models"])

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -16,9 +15,12 @@ from robot_contracts.binding import (
     load_binding,
     resolve_binding_path,
 )
+from robot_contracts.model_names import model_sort_key
 from robot_contracts.models import ContractError
 from robot_contracts.project_paths import (
+    SEGMENT_PATTERN,
     project_path,
+    scenario_segment,
 )
 from robot_contracts.project_paths import (
     resolve_shared_root as _resolve_shared_root,
@@ -110,7 +112,7 @@ def resolve_shared_root(explicit: Path | None, project_root: Path) -> Path:
 
 def artifact_paths(robot: str, backend: str, task: str, project_root: Path) -> dict[str, Path]:
     """Canonical runtime artifact roots for one robot/backend/task triple."""
-    base = project_path(Path("output") / robot / backend / task, project_root)
+    base = project_path(Path("output") / scenario_segment(robot, backend, task), project_root)
     return {
         "select": base / "datasets" / "raw" / "formal-select.json",
         "dataset": base / "datasets" / "lerobot",
@@ -121,23 +123,62 @@ def artifact_paths(robot: str, backend: str, task: str, project_root: Path) -> d
     }
 
 
-def latest_model(
-    robot: str, backend: str, task: str, project_root: Path, *, policy_family: str
-) -> Path | None:
-    """Return the newest timestamped model of the selected policy family."""
-    models = artifact_paths(robot, backend, task, project_root)["models"]
-    if not models.is_dir():
-        return None
-    candidates = sorted(
-        (
-            path
-            for path in models.iterdir()
-            if path.is_dir() and re.fullmatch(re.escape(policy_family) + r"_\d{8}_\d{6}", path.name)
-        ),
-        key=lambda path: path.name,
-        reverse=True,
+_MODEL_PAYLOADS = ("model.safetensors", "training_args.yaml")
+
+
+def _contained_model_directory(path: Path, models: Path) -> bool:
+    target = path.resolve()
+    return target.is_relative_to(models.resolve()) and all(
+        (target / name).resolve().is_relative_to(target)
+        for name in _MODEL_PAYLOADS
     )
-    return candidates[0] if candidates else None
+
+
+def select_policy_model(
+    robot: str, backend: str, task: str, project_root: Path, *, policy_family: str,
+    requested: str | None = None, latest: bool = False,
+) -> tuple[Path, str]:
+    """Resolve explicit paths or select only within the chosen scenario's model directory."""
+    if requested is not None and latest:
+        raise ScenarioSelectionError("--model and --latest are mutually exclusive")
+    if requested is not None and ("/" in requested or Path(requested).is_absolute()):
+        if not requested.strip():
+            raise ScenarioSelectionError("--model path must not be blank")
+        return project_path(requested, project_root), "cli"
+    output = project_path("output", project_root)
+    scenario = output / scenario_segment(robot, backend, task)
+    models = scenario / "models"
+    if models.is_symlink() or not models.resolve().is_relative_to(output.resolve()):
+        raise ScenarioSelectionError("scenario models directory redirects outside its named slot")
+    if requested is not None:
+        if (
+            (SEGMENT_PATTERN.fullmatch(requested) is None and model_sort_key(requested, policy_family) is None)
+            or ".." in requested
+        ):
+            raise ScenarioSelectionError("--model short name must be a safe directory segment")
+        candidate = models / requested
+        if not _contained_model_directory(candidate, models):
+            raise ScenarioSelectionError(f"--model short name escapes the scenario model directory: {requested}")
+        if not candidate.is_dir():
+            raise ScenarioSelectionError(f"model directory not found: {candidate}")
+        return candidate.resolve(), "cli"
+
+    candidates = []
+    if models.is_dir():
+        for path in models.iterdir():
+            key = model_sort_key(path.name, policy_family)
+            if (
+                key is not None and path.is_dir() and _contained_model_directory(path, models)
+                and all((path / name).is_file() for name in _MODEL_PAYLOADS)
+            ):
+                candidates.append((key, path))
+    if not candidates:
+        raise ScenarioSelectionError(f"{models}: no {policy_family}_* model found")
+    candidates.sort(reverse=True)
+    if len(candidates) > 1 and not latest:
+        names = ", ".join(path.name for _, path in candidates)
+        raise ScenarioSelectionError(f"multiple {policy_family} models; pass --model or --latest: {names}")
+    return candidates[0][1].resolve(), "latest" if latest else "only_candidate"
 
 
 def select_scenario(

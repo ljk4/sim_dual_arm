@@ -6,9 +6,15 @@ import json
 from pathlib import Path
 from typing import Any
 
-from ..config import DatasetConfig, TrainingConfig
+from pydantic import ValidationError
+from robot_contracts.project_paths import dataset_name
+from robot_dataset_io.errors import ExportError
+
+from ..config import PNG_SHA, DatasetConfig, TrainingConfig
 from ..dataset.common import canonical_hash, file_sha256
 from ..dataset.sample_filter import SampleFilterMask, build_filter_mask
+from ..dataset.split import recording_split
+from ..dataset.transforms import effective_contract, structural, transform_configs
 from .support import DatasetAudit, TrainingError
 
 
@@ -31,8 +37,8 @@ def _episode_indices(split: dict[str, Any]) -> list[int]:
         if not isinstance(entry, dict):
             raise TrainingError("manifest episode must be an object")
         index = entry.get("global_success_index")
-        if isinstance(index, bool) or not isinstance(index, int):
-            raise TrainingError("manifest episode global_success_index must be an integer")
+        if type(index) is not int or index < 0:
+            raise TrainingError("manifest episode global_success_index must be a non-negative integer")
         result.append(index)
     return result
 
@@ -50,60 +56,140 @@ def _load_manifest(
     return manifest_path, manifest, synthetic
 
 
+def _is_digest(value: object) -> bool:
+    return isinstance(value, str) and PNG_SHA.fullmatch(value) is not None
+
+
+def effective_dataset(dataset: DatasetConfig, manifest: dict[str, Any]) -> DatasetConfig:
+    """Replay the declared transform contract, without reopening source files."""
+    reports = manifest.get("transforms")
+    apply_validation = manifest.get("apply_transforms_to_validation")
+    if not isinstance(reports, list) or type(apply_validation) is not bool:
+        raise TrainingError("manifest has unsupported dataset transforms")
+    if reports:
+        contract = manifest.get("input_contract")
+        if contract != {
+            "cameras": list(dataset.camera_names), "fps": dataset.fps,
+            "action_lead_ns": dataset.action_lead_ns,
+        } or manifest.get("derived") is not True:
+            raise TrainingError("manifest transform input contract differs from the recipe")
+        try:
+            steps = transform_configs([item["config"] for item in reports])
+            dataset = effective_contract(dataset, steps)
+            for label in ("training", "validation"):
+                previous = None
+                for item, step in zip(reports, steps, strict=True):
+                    stats = item["splits"][label]
+                    flag = label == "training" or apply_validation or structural(step)
+                    before = stats["frames_before"]
+                    after = stats["frames_after"]
+                    anchors = stats["anchors_reinserted"]
+                    if (
+                        stats.get("applied") is not flag
+                        or any(type(value) is not int for value in (before, after, anchors))
+                        or not 0 < after <= before or not 0 <= anchors <= after
+                        or (previous is not None and before != previous)
+                        or (not flag and (before != after or anchors))
+                    ):
+                        raise ValueError("transform statistics contradict the execution policy")
+                    previous = after
+                if previous != manifest["splits"][label]["frame_count"]:
+                    raise ValueError("final transform frame count differs from split")
+        except (ExportError, ValidationError, KeyError, TypeError, ValueError) as error:
+            raise TrainingError(f"manifest has invalid dataset transforms: {error}") from error
+    if (manifest.get("cameras"), manifest.get("fps"), manifest.get("action_lead_ns")) != (
+        list(dataset.camera_names), dataset.fps, dataset.action_lead_ns
+    ):
+        raise TrainingError("manifest source frequency, action lead or ordered cameras differs from recipe")
+    return dataset
+
+
 def _manifest_splits(
-    config: TrainingConfig, manifest: dict[str, Any]
+    manifest: dict[str, Any], expected_name: str | None
 ) -> tuple[dict[str, Any], dict[str, Any], list[int], list[int]]:
-    splits = manifest.get("splits")
-    if not isinstance(splits, dict):
-        raise TrainingError("manifest.splits must be an object")
-    training = splits.get("training")
-    validation = splits.get("validation")
-    if not isinstance(training, dict) or not isinstance(validation, dict):
-        raise TrainingError("manifest.splits must contain training and validation")
+    name = manifest.get("dataset_name")
+    if not isinstance(name, str):
+        raise TrainingError("manifest.dataset_name must be a named slot")
+    try:
+        dataset_name(name)
+    except ValueError as error:
+        raise TrainingError(str(error)) from error
+    if expected_name is not None and name != expected_name:
+        raise TrainingError(f"manifest.dataset_name {name!r} does not match {expected_name!r}")
+    sources = manifest.get("sources")
+    if not isinstance(sources, list) or not sources or any(
+        not isinstance(source, dict)
+        or not isinstance(source.get("select"), str)
+        or not source["select"].strip()
+        or not _is_digest(source.get("sha256"))
+        for source in sources
+    ):
+        raise TrainingError("manifest.sources is missing source lineage")
+    if not _is_digest(manifest.get("config_sha256")):
+        raise TrainingError("manifest.config_sha256 must be a SHA-256 digest")
     expected = manifest.get("expected")
     if not isinstance(expected, dict):
         raise TrainingError("manifest.expected must be an object")
-    expected_formal = expected.get("formal_episodes")
-    if type(expected_formal) is not int or expected_formal < 2:
-        raise TrainingError("manifest.expected.formal_episodes must be an integer >= 2")
-    if expected.get("validation_percent") != config.dataset.validation_percent:
-        raise TrainingError(
-            "manifest.expected.validation_percent does not match the dataset recipe"
+    percent = expected.get("validation_percent")
+    seed = manifest.get("split_seed")
+    pins = manifest.get("pinned_validation_ids")
+    if type(percent) not in (int, float) or not 0 < percent < 100:
+        raise TrainingError("manifest validation_percent must be between 0 and 100")
+    if type(seed) is not int or seed < 0:
+        raise TrainingError("manifest.split_seed must be a non-negative integer")
+    if not isinstance(pins, list) or any(not isinstance(pin, str) or not pin.strip() for pin in pins):
+        raise TrainingError("manifest.pinned_validation_ids must contain recording IDs")
+
+    splits = manifest.get("splits")
+    if not isinstance(splits, dict):
+        raise TrainingError("manifest.splits must be an object")
+    indices = {}
+    identities = {}
+    for label, directory in (("training", "train"), ("validation", "validation")):
+        split = splits.get(label)
+        if not isinstance(split, dict) or split.get("root") != directory:
+            raise TrainingError("manifest must have independent train and validation splits")
+        indices[label] = _episode_indices(split)
+        count = len(indices[label])
+        recorded_counts = (split.get("episode_count"), expected.get(f"{label}_episodes"))
+        if not count or any(type(value) is not int or value != count for value in recorded_counts):
+            raise TrainingError(f"{label} episode count disagrees with manifest or split is empty")
+        ids = set()
+        for episode in split["episodes"]:
+            if "derived" in manifest:
+                source_index = episode.get("source_index")
+                if (
+                    type(source_index) is not int or not 0 <= source_index < len(sources)
+                    or episode.get("source_domain") not in ("sim", "real")
+                    or episode["source_domain"] != sources[source_index].get("source_domain")
+                ):
+                    raise TrainingError(f"{label}: episode source_domain differs from its source")
+            facts = episode.get("source_facts")
+            identity = facts.get("episode_id") if isinstance(facts, dict) else None
+            if not isinstance(identity, str) or not identity.strip() or identity in ids:
+                raise TrainingError(f"{label}: absent or duplicate original episode_id")
+            ids.add(identity)
+        identities[label] = ids
+    train_indices, validation_indices = indices["training"], indices["validation"]
+    all_indices = train_indices + validation_indices
+    if len(set(all_indices)) != len(all_indices) or identities["training"] & identities["validation"]:
+        raise TrainingError("training and validation splits overlap or contain duplicate indices")
+    total = expected.get("formal_episodes")
+    if type(total) is not int or total != len(all_indices):
+        raise TrainingError("manifest total episode count differs from recorded partitions")
+    cap = manifest.get("max_episodes")
+    if cap is not None and (type(cap) is not int or cap < total or manifest.get("derived") is not True):
+        raise TrainingError("manifest episode count or derivation conflicts with max_episodes")
+    try:
+        assigned = recording_split(
+            identities["training"] | identities["validation"], split_seed=seed,
+            validation_percent=percent, pinned_validation_ids=pins,
         )
-    expected_training, expected_validation = config.dataset.split_counts(expected_formal)
-    recorded_split = (expected.get("training_episodes"), expected.get("validation_episodes"))
-    if any(type(count) is not int for count in recorded_split) or recorded_split != (
-        expected_training,
-        expected_validation,
-    ):
-        raise TrainingError("manifest.expected episode counts do not match the dataset recipe")
-    if training.get("episode_count") != expected_training:
-        raise TrainingError(f"training split does not contain exactly {expected_training} episodes")
-    if validation.get("episode_count") != expected_validation:
-        raise TrainingError(
-            f"validation split does not contain exactly {expected_validation} episodes"
-        )
-    train_indices = _episode_indices(training)
-    validation_indices = _episode_indices(validation)
-    if len(train_indices) != expected_training or len(validation_indices) != expected_validation:
-        raise TrainingError(f"split cardinality is not {expected_training}/{expected_validation}")
-    train_index_set = set(train_indices)
-    validation_index_set = set(validation_indices)
-    if train_index_set & validation_index_set:
-        raise TrainingError("training and validation splits overlap")
-    positions = expected.get("validation_positions")
-    if (
-        not isinstance(positions, list)
-        or len(positions) != expected_validation
-        or any(type(position) is not int for position in positions)
-        or validation_index_set != set(positions)
-    ):
-        raise TrainingError(
-            "validation split disagrees with manifest.expected.validation_positions"
-        )
-    if train_index_set | validation_index_set != set(range(expected_formal)):
-        raise TrainingError("splits do not partition the manifest success range")
-    return training, validation, train_indices, validation_indices
+    except ExportError as error:
+        raise TrainingError(str(error)) from error
+    if identities["validation"] != assigned:
+        raise TrainingError("validation assignments conflict with hashed or pinned original episode IDs")
+    return splits["training"], splits["validation"], train_indices, validation_indices
 
 
 def _verify_profile(dataset: DatasetConfig, manifest: dict[str, Any]) -> None:
@@ -141,10 +227,18 @@ def _verify_split_metadata(
     features = info.get("features")
     if not isinstance(features, dict):
         raise TrainingError(f"{split_name} meta features are missing")
-    for camera in config.dataset.camera_names:
-        key = f"observation.images.{camera}"
-        if key not in features or features[key].get("dtype") != "image":
-            raise TrainingError(f"{split_name} is missing image feature {key}")
+    expected_images = {
+        f"observation.images.{camera}" for camera in config.dataset.camera_names
+    }
+    if {key for key in features if key.startswith("observation.images.")} != expected_images:
+        raise TrainingError(f"{split_name} camera features disagree with manifest")
+    for key in expected_images:
+        if features[key].get("dtype") != "image" or features[key].get("shape") != [
+            config.dataset.camera_height, config.dataset.camera_width, 3
+        ]:
+            raise TrainingError(f"{split_name} is missing the expected lossless image shape for {key}")
+    if ("fps" in info or "source_domain" in features) and info.get("fps") != config.dataset.fps:
+        raise TrainingError(f"{split_name} frequency disagrees with manifest")
     if features.get("action", {}).get("shape") != [config.dataset.state_dim]:
         raise TrainingError(f"{split_name} action shape is not {config.dataset.state_dim}")
     if features.get("observation.state", {}).get("shape") != [config.dataset.state_dim]:
@@ -207,6 +301,8 @@ def _audit(
     validation_indices: list[int],
     manifest_path: Path,
     synthetic: bool,
+    effective_config: DatasetConfig,
+    dataset_name: str,
 ) -> DatasetAudit:
     return DatasetAudit(
         train_root=root / str(training["root"]),
@@ -219,6 +315,8 @@ def _audit(
         validation_frames=int(validation.get("frame_count", 0)),
         manifest_sha256=file_sha256(manifest_path),
         synthetic=synthetic,
+        dataset=effective_config,
+        dataset_name=dataset_name,
     )
 
 
@@ -230,8 +328,17 @@ def verify_dataset_manifest(
 ) -> DatasetAudit:
     """Verify the recorded dataset split and source facts."""
     manifest_path, manifest, synthetic = _load_manifest(config, allow_synthetic, require_full)
-    training, validation, train_indices, validation_indices = _manifest_splits(config, manifest)
-    _verify_profile(config.dataset, manifest)
+    training, validation, train_indices, validation_indices = _manifest_splits(
+        manifest, config.selected_dataset_name
+    )
+    dataset = effective_dataset(config.dataset, manifest)
+    config = config.model_copy(update={"dataset": dataset})
+    _verify_profile(dataset, manifest)
+    recorded = manifest.get("lerobot", {})
+    if "derived" in manifest and (
+        recorded.get("fps"), recorded.get("action_lead_ns"), recorded.get("image_encoding")
+    ) != (dataset.fps, dataset.action_lead_ns, "PNG_RGB8"):
+        raise TrainingError("dataset LeRobot frequency, lead or encoding differs from the effective contract")
     _verify_processors(manifest)
     root = config.data_root
     for split_name, split in (("training", training), ("validation", validation)):
@@ -246,15 +353,20 @@ def verify_dataset_manifest(
         validation_indices=validation_indices,
         manifest_path=manifest_path,
         synthetic=synthetic,
+        effective_config=dataset,
+        dataset_name=manifest["dataset_name"],
     )
 
 
-def verify_source_identity(dataset: DatasetConfig, root: Path) -> dict[str, Any]:
+def verify_source_identity(
+    dataset: DatasetConfig, root: Path, *, expected_name: str | None = None
+) -> dict[str, Any]:
     """Admit a local PNG source before calibrating or training a Pi05 policy."""
     manifest = _load_json(root / "manifest.json")
     if manifest.get("status") != "complete":
         raise TrainingError("source dataset manifest is not complete")
     _verify_profile(dataset, manifest)
+    dataset = effective_dataset(dataset, manifest)
     _verify_processors(manifest)
     profile = _load_json(dataset.profile_path)
     names = [joint["name"] for joint in profile["joints"]]
@@ -265,6 +377,7 @@ def verify_source_identity(dataset: DatasetConfig, root: Path) -> dict[str, Any]
         "PNG_RGB8",
     ):
         raise TrainingError("source frequency, action lead or image encoding differs from recipe")
+    _manifest_splits(manifest, expected_name)
     splits = manifest["splits"]
     for label, directory in (("training", "train"), ("validation", "validation")):
         split = splits[label]
@@ -289,10 +402,6 @@ def verify_source_identity(dataset: DatasetConfig, root: Path) -> dict[str, Any]
                 3,
             ]:
                 raise TrainingError(f"source {key} is not the configured lossless RGB shape")
-    training = _episode_indices(splits["training"])
-    validation = _episode_indices(splits["validation"])
-    if set(training) & set(validation):
-        raise TrainingError("source training and validation episodes overlap")
     return manifest
 
 
@@ -310,4 +419,4 @@ def sample_filter(config: TrainingConfig, audit: DatasetAudit) -> SampleFilterMa
     return mask
 
 
-__all__ = ["sample_filter", "verify_dataset_manifest", "verify_source_identity"]
+__all__ = ["effective_dataset", "sample_filter", "verify_dataset_manifest", "verify_source_identity"]

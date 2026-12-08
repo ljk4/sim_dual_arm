@@ -25,12 +25,20 @@
 
 在 `lerobot` 容器内执行，使用 `--robot <robot> --backend <backend> --task <task>` 或 `--config <recipe>` 选择配方。训练模式、步数上限、模型路径和设备等常用设置有专用参数，其余参数在对应配方中修改：
 
-- `scripts/convert.sh`：将合格采集数据转换为内嵌无损 PNG 的训练/验证 LeRobot Parquet 数据集，单片上限为 256 MiB（输出到 `output/<robot>/<backend>/<task>/datasets/lerobot/`）。
-- `scripts/train.sh`：默认训练 ACT，使用 `--policy-family pi05` 选择 Pi05；模型直接写入 `output/<robot>/<backend>/<task>/models/<family>_<时间戳>/`，训练日志、指标和终态摘要写入对应的 `logs/training/<family>_<时间戳>/`。
-- `scripts/serve_policy.sh`：启动 gRPC Policy 推理服务（默认监听 `127.0.0.1:50051`），按 `--policy-family act|pi05` 读取 `output/<robot>/<backend>/<task>/models/` 下该范式最新的模型（默认 ACT），也可用 `--model` 显式指定模型目录或 `model.safetensors`。
+- `scripts/convert.sh`：将合格采集数据转换为内嵌无损 PNG 的训练/验证 LeRobot Parquet 数据集，单片上限为 256 MiB（输出到 `output/<robot>/<backend>/<task>/datasets/lerobot/<name>/`，默认 `base`）。
+  `--dataset <name>` 与转换的 `--output-root`、训练的 `--data-root` 分别互斥。显式 `--config` 的命名选择位于所配数据目录的同级；多源 Pi05 在 YAML 逐源指定目录，不接受单个 `--dataset`。
+  划分由 `SHA-256("<split_seed>:<原始录制 episode_id>")` 与验证阈值决定；相同策略下，重排或取子集不会换边。两局 pilot 在转换变体中将留出录制 ID 写入 `pinned_validation_ids`，保持其余轨迹在训练侧；任何一侧为空都会报错。
+- `scripts/train.sh`：默认 ACT，`--policy-family pi05` 选择 Pi05。用 `--tag <label>` 标记实验；模型目录为 `models/<family>_<YYYYMMDD_HHMMSS>[_<tag>][_<ckpt>]/`，每包只有 `model.safetensors` 与 `training_args.yaml`。ACT `full` 可用 `--sample-filter <rule.yaml>` 替换锚点规则，或用 `--no-sample-filter` 禁用；两者互斥，Pi05 不使用这套过滤。
+- 配方可设 `checkpoint.export: [best, last]` 与/或 `checkpoint.save_every_steps: 1000`。`best` 需要实际验证，不支持无验证模式；周期快照后缀为 `_s<step>`。不声明选项时仍只产出最小单包。日志、指标与终态摘要单独写入 `logs/training/`。容器没有 `.git` 时可注入 `TRAINING_GIT_COMMIT`，否则血缘记录为 `unknown`。
+- `scripts/serve_policy.sh`：同范式只有一个完整模型时自动选中；多个时须传 `--model <短目录名或路径>` 或 `--latest`（互斥）。短名仅在当前场景的 `models/` 查找；显式路径也可指向 `model.safetensors`。
 - `scripts/test.sh`：运行容器内 `pytest` 测试。
 
 数据集包含三路 RGB、16 维 `observation.state` / `observation.velocity`、16 维绝对 SI `action`、双臂 `observation.ee_pose`、`task` 文本与 `reward` / `done`。EE 为使用同一 URDF 与 TCP 配置、由测得关节位置计算的根坐标系 `xyz + rotvec`，每臂 6 维。`done` 按 `label_time` 对齐录包中的 `TaskState.terminal`；跨过首个成功任务状态的标签 `reward=1`，其余为 `0`。缺少图像、关节、运动学或任务状态来源时拒绝转换。
+
+时间变换配方：
+- `temporal_resample/adaptive_slow` 的 `control_constraints` 可内联或指向 YAML，格式均为 `{max_step_si: {<轴名>: <正数>}}`。必须覆盖 profile 全部轴，旋转轴用 rad、线性轴用 m。这是相邻保留锚点的位移限制，不是 `marvin_control.yaml` 的控制器加速度/容差配置。
+- `action_align` 用观测时间加 `action_lead_ns` 精确查找已有动作标签，不做取整、就近替代或插值。名义 30 Hz 的 33,333,333 ns 在 100 Hz 控制网格上可能实际为 30/40 ms，在 500 Hz 上可能为 32/34 ms，不能直接用名义值做精确重对齐。若原始动作已按采集相邻帧对齐，可省略该变换；要重对齐，先核对录制时钟上存在所需偏移。
+- 仅裁剪相机不改变动作时钟；样本过滤仍严格检查相邻采集节拍。
 
 可选诊断列 `observation.contact_force` 为 `float32 (4,3)`，固定行序为 `left finger1 / left finger2 / right finger1 / right finger2`，列序为 `each_gripper_local` 坐标系的 `XYZ`，单位 N；X 是带符号闭合轴合力，Y/Z 是切向合力。该列独立于 ACT / Pi05 的模型输入，仅用于诊断保存。
 
@@ -39,7 +47,7 @@
 ```bash
 scripts/convert.sh --robot marvin --backend mujoco --task stack
 scripts/train.sh --robot marvin --backend mujoco --task stack --mode full
-scripts/serve_policy.sh --robot marvin --backend mujoco --task stack
+scripts/serve_policy.sh --robot marvin --backend mujoco --task stack --latest
 ```
 
 > `convert.sh` 和 `train.sh` 启动时会打印配置文件与有效参数，终端使用原地刷新的单行进度条，详细日志写入启动时提示的日志文件。完整参数说明见 [脚本入口与使用指南](../../docs/features/脚本入口与使用指南.md)。
@@ -55,7 +63,7 @@ scripts/train.sh --policy-family pi05 \
   --robot marvin --backend mujoco --task stack --mode smoke
 
 scripts/serve_policy.sh --policy-family pi05 \
-  --robot marvin --backend mujoco --task stack \
+  --robot marvin --backend mujoco --task stack --latest \
   --tokenizer-dir /third_party/weights/paligemma-3b-pt-224-tokenizer \
   --num-inference-steps 5
 ```
@@ -110,7 +118,7 @@ bash docs/colab/scripts/setup_colab_learning.sh
 source .env.learning
 bash learning/lerobot/scripts/convert.sh --robot marvin --backend mujoco --task stack
 bash learning/lerobot/scripts/train.sh --robot marvin --backend mujoco --task stack --mode full
-bash learning/lerobot/scripts/serve_policy.sh --robot marvin --backend mujoco --task stack
+bash learning/lerobot/scripts/serve_policy.sh --robot marvin --backend mujoco --task stack --latest
 ```
 
 #### 方式 B：GPU 工作站（有 Docker，使用项目容器）
@@ -135,7 +143,7 @@ bash learning/lerobot/scripts/serve_policy.sh --robot marvin --backend mujoco --
    ```bash
    scripts/convert.sh --robot marvin --backend mujoco --task stack
    scripts/train.sh --robot marvin --backend mujoco --task stack --mode full
-   scripts/serve_policy.sh --robot marvin --backend mujoco --task stack
+   scripts/serve_policy.sh --robot marvin --backend mujoco --task stack --latest
    ```
 
 ### 第二步：本机通过 SSH 隧道联调（通用）

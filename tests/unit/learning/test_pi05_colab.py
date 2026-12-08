@@ -277,3 +277,33 @@ def test_pi05_colab_notebook_code_cells_compile() -> None:
     assert code_cells
     for index, cell in enumerate(code_cells):
         compile("".join(cell.get("source", [])), f"{path}:cell-{index}", "exec")
+
+
+def test_cloud_training_default_keeps_binding_with_one_layer_variant(
+    stack_cloud_checkout, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, recipe, document = stack_cloud_checkout
+    captured = {}
+
+    def fake_stream(command, **kwargs):
+        assert "--config" not in command
+        for flag, value in (
+            ("--robot", "marvin"), ("--backend", "mujoco"), ("--task", "stack"),
+            ("--mode", "smoke"),
+        ):
+            assert command[command.index(flag) + 1] == value
+        variant = Path(command[command.index("--variant") + 1])
+        overlay = yaml.safe_load(variant.read_text())
+        assert (variant.parent / overlay["extends"]).resolve() == recipe.resolve()
+        assert variant.parent == repo / "output/marvin/mujoco/stack/debug/recipes"
+        assert set(overlay) == {"extends", "training"}
+        assert overlay["training"] == {
+            "batch_size": 4, "visual_augmentation": {"enabled": False},
+        }
+        captured["model"] = _write_training_report(repo, document, "pi05_20261205_020000")
+
+    monkeypatch.setattr(pi05_workflow, "_stream_cmd", fake_stream)
+    assert pi05_workflow.run_pi05_cloud_training(
+        repo_root=repo, robot="marvin", backend="mujoco", task="stack",
+        batch_size=4, visual_augment=False,
+    ) == captured["model"]

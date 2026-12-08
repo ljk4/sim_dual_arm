@@ -11,10 +11,18 @@ import time
 from collections.abc import Sequence
 from pathlib import Path
 
-from robot_contracts.project_paths import project_path
+from robot_contracts.project_paths import dataset_name, named_dataset_root, project_path
 from robot_dataset_io.errors import ExportError
 
-from .config import ConfigError, load_dataset_config, load_training_config
+from .config import (
+    ConfigError,
+    load_dataset_config,
+    load_training_config,
+    normalize_act_recipe,
+    normalize_dataset_recipe,
+    parse_dataset_config,
+    parse_training_config,
+)
 from .console_progress import OperatorConsole
 from .dataset import convert
 from .dataset.sample_filter import FilterError
@@ -26,6 +34,7 @@ from .scenario import (
     select_scenario,
 )
 from .training.support import TrainingError
+from .training.versioning import validate_tag
 
 
 def _default_root() -> Path:
@@ -51,6 +60,7 @@ def _timestamped_log(directory: Path, prefix: str) -> Path:
 def _add_selection_arguments(parser: argparse.ArgumentParser) -> None:
     """Every command needs one explicit recipe source; there is no default."""
     parser.add_argument("--config", type=Path, default=None, help="direct recipe path")
+    parser.add_argument("--variant", help="overlay name or path for the bound scenario recipe")
     parser.add_argument(
         "--robot", help="robot id under <shared-root>/scenarios/<robot>/<backend>/<task>/"
     )
@@ -64,6 +74,13 @@ def _add_selection_arguments(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _dataset_argument(value: str) -> str:
+    try:
+        return dataset_name(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(str(error)) from error
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--project-root", type=Path, default=_default_root())
@@ -75,8 +92,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_selection_arguments(convert_parser)
     convert_parser.add_argument("--select", type=Path, default=None, help="campaign select JSON")
-    convert_parser.add_argument(
-        "--output-dir", type=Path, default=None, help="override dataset output directory"
+    convert_target = convert_parser.add_mutually_exclusive_group()
+    convert_target.add_argument("--dataset", type=_dataset_argument, help="named dataset slot (default: base)")
+    convert_target.add_argument(
+        "--output-root", type=Path,
+        help="explicit dataset output directory",
     )
     convert_parser.add_argument(
         "--replace", action="store_true", help="replace our own incomplete output"
@@ -91,7 +111,17 @@ def build_parser() -> argparse.ArgumentParser:
     _add_selection_arguments(train_parser)
     train_parser.add_argument("--mode", choices=("smoke", "overfit", "full"), default=None)
     train_parser.add_argument("--max-steps", type=int, default=None)
-    train_parser.add_argument("--data-root", type=Path, default=None)
+    train_target = train_parser.add_mutually_exclusive_group()
+    train_target.add_argument("--dataset", type=_dataset_argument, help="named dataset slot (default: base)")
+    train_target.add_argument("--data-root", type=Path, default=None)
+    train_parser.add_argument("--tag", help="safe experiment label used in the model directory name")
+    sample_filter = train_parser.add_mutually_exclusive_group()
+    sample_filter.add_argument(
+        "--sample-filter", type=Path, help="ACT full: override the anchor filter rule YAML"
+    )
+    sample_filter.add_argument(
+        "--no-sample-filter", action="store_true", help="ACT: disable the configured anchor filter"
+    )
     train_parser.add_argument("--allow-synthetic", action="store_true")
     train_parser.add_argument(
         "--preflight-only",
@@ -133,26 +163,56 @@ def _target(args: argparse.Namespace) -> tuple[str, str, str] | None:
 
 
 def _training_config(
-    args: argparse.Namespace, config_path: Path, selection: object | None = None
+    args: argparse.Namespace,
+    config_path: Path,
+    selection: object | None = None,
+    *,
+    variant_document: dict | None = None,
 ) -> object:
-    config = load_training_config(config_path, args.project_root)
+    config = (
+        load_training_config(config_path, args.project_root)
+        if variant_document is None
+        else parse_training_config(
+            variant_document, project_root=args.project_root, source=config_path, expanded=True
+        )
+    )
     updates: dict[str, object] = {}
     if getattr(args, "mode", None):
         updates["mode"] = args.mode
-    if getattr(args, "data_root", None):
-        updates["data_root"] = project_path(args.data_root, args.project_root)
-    elif selection is not None:
+    name = getattr(args, "dataset", None)
+    explicit_root = getattr(args, "data_root", None)
+    if selection is not None:
         paths = artifact_paths(
             selection.robot, selection.backend, selection.task, args.project_root
         )
-        updates["data_root"] = paths["dataset"]
+        if explicit_root is None:
+            chosen = name if name is not None else config.dataset.dataset_name
+            updates.update(
+                data_root=named_dataset_root(paths["dataset"], chosen),
+                selected_dataset_name=chosen,
+            )
         updates["cache_root"] = paths["cache"]
         updates["checkpoint"] = config.checkpoint.model_copy(update={"root": paths["models"]})
         updates["logging"] = config.logging.model_copy(update={"root": paths["training_logs"]})
+    elif name is not None:
+        updates.update(
+            data_root=named_dataset_root(config.data_root.parent, name),
+            selected_dataset_name=name,
+        )
+    if explicit_root is not None:
+        updates["data_root"] = project_path(explicit_root, args.project_root)
     if getattr(args, "visual_augment", None) is not None:
         updates["visual_augmentation"] = config.visual_augmentation.model_copy(
             update={"enabled": bool(args.visual_augment)}
         )
+    if getattr(args, "tag", None) is not None:
+        updates["tag"] = validate_tag(args.tag)
+    if getattr(args, "no_sample_filter", False):
+        updates["sample_filter"] = None
+    if getattr(args, "sample_filter", None) is not None:
+        if updates.get("mode", config.mode) != "full":
+            raise ValueError("--sample-filter is only applied in ACT full mode")
+        updates["sample_filter"] = project_path(args.sample_filter, args.project_root)
     return config.model_copy(update=updates)
 
 
@@ -177,9 +237,28 @@ def _learning_selection(args: argparse.Namespace, root: Path, *, recipe_field: s
         return selection.recipe_path, selection
     if args.shared_root is not None:
         raise ScenarioSelectionError("--shared-root requires --robot/--backend/--task")
+    if args.variant is not None:
+        raise ScenarioSelectionError("--variant requires --robot/--backend/--task")
     if args.config is None:
         raise ScenarioSelectionError("either --robot/--backend/--task or --config is required")
     return _resolve(args.config, root), None
+
+
+def _variant_recipe(args, root, baseline, selection, normalize, *, overlay_fields=None):
+    if args.variant is None:
+        return None, None
+    from robot_contracts.recipe_variants import load_variant_recipe
+
+    paths = artifact_paths(selection.robot, selection.backend, selection.task, root)
+    return load_variant_recipe(
+        baseline,
+        args.variant,
+        project_root=root,
+        source_roots=(selection.resolved.root, *selection.resolved.source_roots),
+        debug_recipes=paths["cache"].parent / "recipes",
+        normalize=lambda document, directory: normalize(document, directory, root),
+        overlay_fields=overlay_fields,
+    )
 
 
 def _check_selection(
@@ -192,10 +271,17 @@ def _check_selection(
         check_dataset_recipe_consistency(selection, dataset_config_path)
 
 
-def _selection_manifest(selection, *, dataset_recipe: bool = False) -> dict | None:
+def _selection_manifest(
+    selection, *, dataset_recipe: bool = False, variant: dict | None = None, config=None
+) -> dict | None:
     if selection is None:
         return None
-    return selection.summary(include_dataset_recipe=dataset_recipe)
+    result = selection.summary(include_dataset_recipe=dataset_recipe)
+    if variant is not None:
+        result["recipe_variant"] = variant
+        if config is not None:
+            result["effective_config"] = config.model_dump(mode="json")
+    return result
 
 
 def _training_overrides(args: argparse.Namespace, root: Path) -> dict[str, object]:
@@ -206,10 +292,18 @@ def _training_overrides(args: argparse.Namespace, root: Path) -> dict[str, objec
         overrides["max_steps"] = args.max_steps
     if getattr(args, "data_root", None) is not None:
         overrides["data_root"] = str(_resolve(args.data_root, root))
+    if getattr(args, "dataset", None) is not None:
+        overrides["dataset"] = args.dataset
     if getattr(args, "allow_synthetic", False):
         overrides["allow_synthetic"] = True
     if getattr(args, "visual_augment", None) is not None:
         overrides["visual_augment"] = bool(args.visual_augment)
+    if getattr(args, "tag", None) is not None:
+        overrides["tag"] = args.tag
+    if getattr(args, "no_sample_filter", False):
+        overrides["sample_filter"] = None
+    if getattr(args, "sample_filter", None) is not None:
+        overrides["sample_filter"] = str(_resolve(args.sample_filter, root))
     return overrides
 
 
@@ -225,6 +319,8 @@ def _print_effective_config(
     config_path: Path,
     selection: object,
     config: object,
+    *,
+    variant: dict | None = None,
 ) -> None:
     del config
     print(f"=== {title} ===", flush=True)
@@ -235,6 +331,8 @@ def _print_effective_config(
         )
         print(f"Binding 文件:    {selection.resolved.path}", flush=True)
     print(f"配置文件路径:    {config_path}", flush=True)
+    if variant is not None:
+        print(f"变体配置路径:    {variant['variant']['path']}", flush=True)
     print("=" * (len(title) + 8), flush=True)
 
 
@@ -256,38 +354,53 @@ def _logs_root(args: argparse.Namespace, root: Path) -> Path:
 
 def _command_convert(args: argparse.Namespace, root: Path) -> int:
     config_path, selection = _learning_selection(args, root, recipe_field="dataset")
-    config = load_dataset_config(config_path, root)
+    overlay_fields: set[str] = set()
+    document, variant = _variant_recipe(
+        args, root, config_path, selection, normalize_dataset_recipe, overlay_fields=overlay_fields
+    )
+    config = (
+        load_dataset_config(config_path, root)
+        if document is None else parse_dataset_config(document, root)
+    )
     _check_selection(selection, profile_path=config.profile_path)
     changes: dict[str, object] = {}
     overrides: dict[str, object] = {}
+    name = args.dataset if args.dataset is not None else config.dataset_name
     if selection is not None:
         paths = artifact_paths(selection.robot, selection.backend, selection.task, root)
-        changes.update(
-            select_path=paths["select"], output_root=paths["dataset"], cache_root=paths["cache"]
-        )
+        changes["cache_root"] = paths["cache"]
+        if "sources" not in overlay_fields:
+            changes["sources"] = (
+                config.sources[0].model_copy(update={"select": paths["select"]}), *config.sources[1:]
+            )
+        if args.output_root is None:
+            changes["output_root"] = named_dataset_root(paths["dataset"], name)
+    elif args.dataset is not None:
+        changes["output_root"] = named_dataset_root(config.output_root.parent, name)
+    if args.dataset is not None:
+        changes["dataset_name"] = name
+        overrides["dataset"] = name
     if args.select is not None:
-        changes["select_path"] = _resolve(args.select, root)
-        overrides["select"] = str(changes["select_path"])
-    if args.output_dir is not None:
-        changes["output_root"] = _resolve(args.output_dir, root)
-        overrides["output_dir"] = str(changes["output_root"])
+        if len(config.sources) != 1:
+            raise ValueError("--select cannot replace a multi-source dataset recipe")
+        selected = _resolve(args.select, root)
+        changes["sources"] = (config.sources[0].model_copy(update={"select": selected}),)
+        overrides["select"] = str(selected)
+    if args.output_root is not None:
+        changes["output_root"] = _resolve(args.output_root, root)
+        overrides["output_root"] = str(changes["output_root"])
     if args.replace:
         overrides["replace"] = True
     if args.synthetic:
         overrides["synthetic"] = True
     if changes:
         config = config.model_copy(update=changes)
-    split_text = f"验证比例 {config.validation_percent}%"
-    try:
-        raw_select = json.loads(config.select_path.read_text(encoding="utf-8"))
-        qualified_count = raw_select.get("qualified")
-        if type(qualified_count) is int and qualified_count >= 2:
-            train_count, val_count = config.split_counts(qualified_count)
-            split_text = f"{split_text}（{train_count} 条训练 / {val_count} 条验证）"
-    except (OSError, ValueError):
-        pass
+    split_text = (
+        f"验证哈希阈值 {config.validation_percent}%；种子 {config.split_seed}；"
+        f"固定验证 {len(config.pinned_validation_ids)} 条"
+    )
     settings = [
-        f"清单：{config.select_path}",
+        *(f"清单（{source.source_domain}）：{source.select}" for source in config.sources),
         f"输出：{config.output_root}",
         (
             f"{split_text}；{config.fps} Hz；"
@@ -296,17 +409,19 @@ def _command_convert(args: argparse.Namespace, root: Path) -> int:
     ]
     default_log = _timestamped_log(_logs_root(args, root) / "convert", "convert")
     if args.progress:
-        _print_effective_config("数据转换配置与详细参数", config_path, selection, config)
+        _print_effective_config(
+            "数据转换配置与详细参数", config_path, selection, config, variant=variant
+        )
         _write_effective_config_log(_resolve(args.log_file or default_log, root), config)
     with _operator_console(args, "数据转换配置", settings, default_log) as console:
         manifest = convert(
-            select_path=config.select_path,
+            select_path=config.select_path if len(config.sources) == 1 else None,
             config=config,
             config_path=config_path,
             replace=args.replace,
             synthetic=args.synthetic,
             progress=None if console is None else console.progress,
-            selection=_selection_manifest(selection),
+            selection=_selection_manifest(selection, variant=variant, config=config),
             overrides=overrides or None,
         )
     if args.progress:
@@ -338,13 +453,17 @@ def _command_train(args: argparse.Namespace, root: Path) -> int:
     if args.audit_raw_recordings and (args.policy_family != "pi05" or not args.preflight_only):
         raise ValueError("--audit-raw-recordings requires Pi05 --preflight-only")
     if args.policy_family == "pi05":
+        if args.sample_filter is not None or args.no_sample_filter:
+            raise ValueError("--sample-filter and --no-sample-filter are ACT-only; Pi05 does not use anchor filtering")
         return _command_train_pi05(args, root)
     if args.preflight_only:
         raise ValueError("--preflight-only requires --policy-family pi05")
     from .training.engine import train
 
     config_path, selection = _learning_selection(args, root, recipe_field="training")
-    config = _training_config(args, config_path, selection)
+    document, variant = _variant_recipe(args, root, config_path, selection, normalize_act_recipe)
+    config = _training_config(args, config_path, selection, variant_document=document)
+    config.checkpoint.validate_mode(config.mode_spec.validation)
     _check_selection(
         selection,
         profile_path=config.dataset.profile_path,
@@ -371,7 +490,9 @@ def _command_train(args: argparse.Namespace, root: Path) -> int:
     ]
     default_log = _timestamped_log(config.logging.root / "_console", "train")
     if args.progress:
-        _print_effective_config("ACT 训练配置与详细参数", config_path, selection, config)
+        _print_effective_config(
+            "ACT 训练配置与详细参数", config_path, selection, config, variant=variant
+        )
         _write_effective_config_log(_resolve(args.log_file or default_log, root), config)
     with _operator_console(args, "ACT 训练配置", settings, default_log) as console:
         if console is not None:
@@ -381,7 +502,9 @@ def _command_train(args: argparse.Namespace, root: Path) -> int:
             allow_synthetic=args.allow_synthetic,
             max_steps=args.max_steps,
             progress=None if console is None else console.progress,
-            selection=_selection_manifest(selection, dataset_recipe=True),
+            selection=_selection_manifest(
+                selection, dataset_recipe=True, variant=variant, config=config
+            ),
             overrides=_training_overrides(args, root) or None,
         )
     if args.progress:
@@ -410,20 +533,47 @@ def _command_train(args: argparse.Namespace, root: Path) -> int:
 
 
 def _command_train_pi05(args: argparse.Namespace, root: Path) -> int:
-    from .pi05_training import load_pi05_training_config, preflight_pi05_sources, train_pi05
+    from .pi05_training import (
+        load_pi05_training_config,
+        normalize_pi05_recipe,
+        parse_pi05_training_config,
+        preflight_pi05_sources,
+        train_pi05,
+    )
 
     config_path, selection = _learning_selection(args, root, recipe_field="training")
-    config = load_pi05_training_config(config_path, root)
+    document, variant = _variant_recipe(args, root, config_path, selection, normalize_pi05_recipe)
+    config = (
+        load_pi05_training_config(config_path, root)
+        if document is None
+        else parse_pi05_training_config(document, source=config_path, root=root)
+    )
     updates: dict[str, object] = {}
+    if args.tag is not None:
+        updates["tag"] = validate_tag(args.tag)
+    paths = (
+        artifact_paths(selection.robot, selection.backend, selection.task, root)
+        if selection is not None else None
+    )
+    if paths is not None:
+        updates.update(
+            cache_root=paths["cache"], output_root=paths["models"],
+            logging_root=paths["training_logs"],
+        )
     if args.mode is not None:
         updates["mode"] = args.mode
-    if args.data_root is not None:
+    if args.data_root is not None or args.dataset is not None:
         if len(config.sources) != 1:
-            raise ValueError("--data-root requires a single source; configure mixed roots in YAML")
+            option = "--dataset" if args.dataset is not None else "--data-root"
+            raise ValueError(f"{option} requires a single Pi05 source; configure mixed roots in YAML")
         name, source = next(iter(config.sources.items()))
-        updates["sources"] = {
-            name: source.model_copy(update={"root": _resolve(args.data_root, root)})
-        }
+        if args.dataset is not None:
+            parent = source.root.parent if paths is None else paths["dataset"]
+            data_root = named_dataset_root(parent, args.dataset)
+            updates["selected_dataset_name"] = args.dataset
+        else:
+            data_root = _resolve(args.data_root, root)
+        updates["sources"] = {name: source.model_copy(update={"root": data_root})}
     if args.visual_augment is not None:
         augmentation = config.training.visual_augmentation.model_copy(
             update={"enabled": args.visual_augment}
@@ -432,15 +582,21 @@ def _command_train_pi05(args: argparse.Namespace, root: Path) -> int:
             update={"visual_augmentation": augmentation}
         )
     config = config.model_copy(update=updates)
+    config.checkpoint.validate_mode(config.mode == "full")
     primary = next(iter(config.sources.values()))
     dataset = load_dataset_config(primary.dataset, root)
     _check_selection(
         selection, profile_path=dataset.profile_path, dataset_config_path=primary.dataset
     )
     if args.preflight_only:
-        _print(preflight_pi05_sources(
+        report = preflight_pi05_sources(
             config, allow_synthetic=args.allow_synthetic, audit_raw=args.audit_raw_recordings
-        ))
+        )
+        if variant is not None:
+            report["selection"] = _selection_manifest(
+                selection, dataset_recipe=True, variant=variant, config=config
+            )
+        _print(report)
         return 0
     settings = [
         f"模式：{config.mode}；设备：{config.device}；batch：{config.training.batch_size}",
@@ -452,7 +608,9 @@ def _command_train_pi05(args: argparse.Namespace, root: Path) -> int:
         f"模型目录：{config.output_root}；训练日志：{config.logging_root}",
     ]
     default_log = _timestamped_log(config.logging_root / "_console", "pi05_train")
-    _print_effective_config("Pi05 训练配置与详细参数", config_path, selection, config)
+    _print_effective_config(
+        "Pi05 训练配置与详细参数", config_path, selection, config, variant=variant
+    )
     if args.progress:
         _write_effective_config_log(_resolve(args.log_file or default_log, root), config)
     else:
@@ -463,6 +621,10 @@ def _command_train_pi05(args: argparse.Namespace, root: Path) -> int:
             allow_synthetic=args.allow_synthetic,
             max_steps=args.max_steps,
             progress=None if console is None else console.progress,
+            selection=(
+                _selection_manifest(selection, dataset_recipe=True, variant=variant)
+                if variant is not None else None
+            ),
         )
     _print(report)
     return 0

@@ -5,13 +5,12 @@ from __future__ import annotations
 import copy
 import json
 import re
-from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
-from pydantic import AliasPath, BeforeValidator, Field, model_validator
-from robot_contracts.io import sha256_file
-from robot_contracts.project_paths import project_path
+from pydantic import AliasPath, BeforeValidator, Field, PrivateAttr, model_validator
+from robot_contracts.io import canonical_sha256, sha256_file
+from robot_contracts.project_paths import DEFAULT_DATASET_NAME, dataset_name, project_path
 from robot_contracts.validation import (
     NonEmptyStr,
     NonNegativeFloat,
@@ -30,6 +29,9 @@ from robot_contracts.validation import (
 from robot_contracts.validation import (
     StrictMappingError as ConfigError,
 )
+
+from .dataset_recipe import DatasetSource, Transform
+from .training.versioning import CheckpointExports, validate_tag
 
 __all__ = [
     "CheckpointSpec",
@@ -135,7 +137,7 @@ class ModeSpec(StrictMappingModel):
         return self
 
 
-class CheckpointSpec(StrictMappingModel):
+class CheckpointSpec(CheckpointExports):
     root: Path
 
 
@@ -178,7 +180,13 @@ class DatasetConfig(StrictMappingModel):
     task_text: NonEmptyStr
     profile_path: Path = Field(validation_alias="profile")
     kinematics_path: Path = Field(validation_alias="kinematics")
-    select_path: Path = Field(validation_alias="select")
+    dataset_name: NonEmptyStr = DEFAULT_DATASET_NAME
+    sources: Annotated[tuple[DatasetSource, ...], BeforeValidator(as_tuple), Field(min_length=1)]
+    transforms: Annotated[tuple[Transform, ...], BeforeValidator(as_tuple)] = ()
+    max_episodes: Annotated[int, Field(strict=True, ge=2)] | None = None
+    apply_transforms_to_validation: bool = False
+    split_seed: NonNegativeInt = 0
+    pinned_validation_ids: Annotated[tuple[NonEmptyStr, ...], BeforeValidator(as_tuple)] = ()
     output_root: Path
     cache_root: Path
     attempt_export_glob: NonEmptyStr
@@ -205,23 +213,17 @@ class DatasetConfig(StrictMappingModel):
         dataset_after(self)
         return self
 
-    def split_counts(self, total_episodes: int) -> tuple[int, int]:
-        if (
-            isinstance(total_episodes, bool)
-            or not isinstance(total_episodes, int)
-            or total_episodes < 2
-        ):
-            raise ValueError("at least 2 episodes are required to split training and validation")
-        requested = Decimal(str(self.validation_percent)) * total_episodes / 100
-        rounded = int(requested.to_integral_value(rounding=ROUND_HALF_UP))
-        validation = min(total_episodes - 1, max(1, rounded))
-        return total_episodes - validation, validation
+    @property
+    def select_path(self) -> Path:
+        return self.sources[0].select
 
     def feature_spec(self, *, contact_force: bool = False) -> dict[str, dict[str, object]]:
         return feature_spec(self, contact_force=contact_force)
 
 
 class TrainingConfig(StrictMappingModel):
+    tag: Annotated[str, BeforeValidator(validate_tag)] | None = None
+    _recipe_sha256: str | None = PrivateAttr(default=None)
     project_root: Path
     source: Path
     mode: NonEmptyStr
@@ -230,6 +232,7 @@ class TrainingConfig(StrictMappingModel):
     cache_root: Path
     dataset_config_path: Path = Field(validation_alias=AliasPath("data", "config"))
     data_root: Path = Field(validation_alias=AliasPath("data", "root"))
+    selected_dataset_name: str | None = None
     manifest_name: NonEmptyStr = Field(validation_alias=AliasPath("data", "manifest"))
     train_dir: NonEmptyStr = Field(validation_alias=AliasPath("data", "train_dir"))
     validation_dir: NonEmptyStr = Field(validation_alias=AliasPath("data", "validation_dir"))
@@ -294,10 +297,77 @@ class TrainingConfig(StrictMappingModel):
 
     @property
     def sha256(self) -> str:
-        return sha256_file(self.source)
+        return self._recipe_sha256 or sha256_file(self.source)
 
     def to_document(self) -> dict[str, object]:
         return self.model_dump(mode="json")
+
+
+def _recipe_path(value: object, directory: Path, root: Path) -> object:
+    if not isinstance(value, str) or not value.strip():
+        return value
+    path = Path(value)
+    if path.is_absolute() or path.parts[:1] in {("shared",), ("output",), ("third_party",)}:
+        return str(project_path(path, root))
+    return str((directory / path).resolve())
+
+
+def normalize_recipe_paths(
+    document: dict[str, Any],
+    directory: Path,
+    root: Path,
+    *,
+    fields: tuple[tuple[str, ...], ...],
+) -> dict[str, Any]:
+    """Normalize only declared path fields, preserving explicit null and malformed types."""
+    values = copy.deepcopy(document)
+    for field in fields:
+        block = values
+        for section in field[:-1]:
+            child = block.get(section)
+            if not isinstance(child, dict):
+                break
+            block = child
+        else:
+            name = field[-1]
+            if name in block:
+                block[name] = _recipe_path(block[name], directory, root)
+    return values
+
+
+def normalize_dataset_recipe(
+    document: dict[str, Any], directory: Path, root: Path
+) -> dict[str, Any]:
+    values = normalize_recipe_paths(
+        document, directory, root,
+        fields=tuple((key,) for key in ("profile", "kinematics", "output_root", "cache_root")),
+    )
+    if isinstance(values.get("sources"), list):
+        values["sources"] = [
+            normalize_recipe_paths(value, directory, root, fields=(("select",), ("profile",)))
+            if isinstance(value, dict) else value
+            for value in values["sources"]
+        ]
+    if isinstance(values.get("transforms"), list):
+        values["transforms"] = [
+            normalize_recipe_paths(value, directory, root, fields=(("control_constraints",),))
+            if isinstance(value, dict) else value
+            for value in values["transforms"]
+        ]
+    return values
+
+
+def normalize_act_recipe(
+    document: dict[str, Any], directory: Path, root: Path
+) -> dict[str, Any]:
+    return normalize_recipe_paths(
+        document, directory, root,
+        fields=(
+            ("data", "config"), ("data", "root"), ("data", "sample_filter"),
+            ("cache_root",), ("checkpoint", "root"), ("logging", "root"),
+            ("model", "weights", "path"),
+        ),
+    )
 
 
 def dataset_before(data: object) -> object:
@@ -305,9 +375,19 @@ def dataset_before(data: object) -> object:
         return data
     data = dict(data)
     root = data.get("project_root", Path("."))
-    for name in ("profile", "kinematics", "select", "output_root", "cache_root"):
-        if name in data and not isinstance(data[name], Path):
+    for name in ("profile", "kinematics", "output_root", "cache_root"):
+        if isinstance(data.get(name), str) and data[name].strip():
             data[name] = project_path(data[name], root)
+    for block, fields in (("sources", ("select", "profile")), ("transforms", ("control_constraints",))):
+        if isinstance(data.get(block), (list, tuple)):
+            data[block] = [
+                {
+                    key: project_path(value, root)
+                    if key in fields and isinstance(value, str) and value.strip() else value
+                    for key, value in entry.items()
+                } if isinstance(entry, dict) else entry
+                for entry in data[block]
+            ]
     lerobot = data.get("lerobot")
     unknown(
         lerobot,
@@ -322,6 +402,14 @@ def dataset_before(data: object) -> object:
 
 
 def dataset_after(config: DatasetConfig) -> None:
+    try:
+        dataset_name(config.dataset_name)
+    except ValueError as error:
+        raise contract_error("dataset_name", str(error)) from error
+    if any(not identity.strip() for identity in config.pinned_validation_ids):
+        raise contract_error("pinned_validation_ids", "recording IDs must not be blank")
+    if len(set(config.pinned_validation_ids)) != len(config.pinned_validation_ids):
+        raise contract_error("pinned_validation_ids", "duplicate recording ID")
     if len(set(config.camera_names)) != len(config.camera_names):
         raise contract_error("camera_names", "must be unique")
     if config.lerobot_source_revision != PINNED_REVISION:
@@ -349,8 +437,9 @@ def training_before(data: object) -> object:
     if isinstance(block, dict):
         block = dict(block)
         for key in ("config", "root"):
-            block[key] = project_path(block[key], root)
-        if block.get("sample_filter") is not None:
+            if isinstance(block.get(key), str) and block[key].strip():
+                block[key] = project_path(block[key], root)
+        if isinstance(block.get("sample_filter"), str) and block["sample_filter"].strip():
             block["sample_filter"] = project_path(block["sample_filter"], root)
         unknown(
             block,
@@ -390,10 +479,10 @@ def training_before(data: object) -> object:
     if isinstance(model, dict):
         model = dict(model)
         weights = model.get("weights")
-        if isinstance(weights, dict):
+        if isinstance(weights, dict) and isinstance(weights.get("path"), str) and weights["path"].strip():
             model["weights"] = {**weights, "path": project_path(weights["path"], root)}
         data["model"] = model
-    if "cache_root" in data:
+    if isinstance(data.get("cache_root"), str) and data["cache_root"].strip():
         data["cache_root"] = project_path(data["cache_root"], root)
     for section, keys in (
         ("checkpoint", ("root",)),
@@ -403,7 +492,8 @@ def training_before(data: object) -> object:
         if isinstance(block, dict):
             block = dict(block)
             for key in keys:
-                block[key] = project_path(block[key], root)
+                if isinstance(block.get(key), str) and block[key].strip():
+                    block[key] = project_path(block[key], root)
             data[section] = block
     return data
 
@@ -475,21 +565,25 @@ def _dataset_config_path(document: dict) -> object:
     block = document.get("data")
     if isinstance(block, dict) and "config" in block:
         return block["config"]
-    return document["dataset_config_path"]
+    return document.get("dataset_config_path")
 
 
 def parse_training_config(
-    document: object, *, project_root: str | Path, source: str | Path
+    document: object, *, project_root: str | Path, source: str | Path, expanded: bool = False
 ) -> TrainingConfig:
     root = Path(project_root).resolve()
     if not isinstance(document, dict):
         raise ConfigError(str(source), "<root>", "must be a mapping")
-    dataset = parse_dataset_config(
-        load_yaml_mapping(project_path(_dataset_config_path(document), root)), root
-    )
+    dataset_path = _dataset_config_path(document)
+    if not isinstance(dataset_path, (str, Path)) or not str(dataset_path).strip():
+        raise ConfigError(str(source), "data.config", "must be a dataset recipe path")
+    dataset = parse_dataset_config(load_yaml_mapping(project_path(dataset_path, root)), root)
     value = copy.deepcopy(document)
     value.update({"project_root": root, "source": Path(source), "dataset": dataset})
-    return validate_config_model(TrainingConfig, value, source, ConfigError)
+    config = validate_config_model(TrainingConfig, value, source, ConfigError)
+    if expanded:
+        config._recipe_sha256 = canonical_sha256(document)
+    return config
 
 
 def load_training_config(

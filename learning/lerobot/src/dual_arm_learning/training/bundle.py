@@ -10,6 +10,8 @@ from typing import Any
 
 import numpy as np
 
+from .versioning import lineage_metadata
+
 MODEL_FILENAME = "model.safetensors"
 TRAINING_ARGS_FILENAME = "training_args.yaml"
 PREPROCESSOR_FILE = "policy_preprocessor_step_3_normalizer_processor.safetensors"
@@ -376,6 +378,7 @@ def save_model_package(
         "action_schema_json": json.dumps(action_schema, sort_keys=True),
         "synthetic": str(bool(synthetic)).lower(),
         "config_sha256": config_sha256,
+        **lineage_metadata(training_args),
     }
     temporary = model_dir / (MODEL_FILENAME + ".tmp")
     save_file(tensors, temporary, metadata=metadata)

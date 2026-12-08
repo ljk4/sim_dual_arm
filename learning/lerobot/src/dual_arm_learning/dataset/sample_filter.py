@@ -329,6 +329,7 @@ def _filter_episode(
     lead_ns: int,
     period_ns: int,
     rule: FilterRule,
+    derived_clock: bool = False,
 ) -> dict[str, Any]:
     episode_index = int(episode["dataset_episode_index"])
     global_index = int(episode["global_success_index"])
@@ -364,15 +365,19 @@ def _filter_episode(
         raise FilterError(
             f"episode {episode_index}: filter joint index exceeds state_dim={state_dim}"
         )
-    grid_ns = int(episode.get("source_facts", {}).get("control_grid_ns", 1))
-    if grid_ns <= 0 or any(
-        not is_adjacent_capture(int(delta), period_ns, grid_ns) for delta in np.diff(obs_ns)
-    ):
-        raise FilterError("Parquet observation clock does not follow the capture cadence")
-    if not np.array_equal(act_ns[:-1], obs_ns[1:]) or any(
-        not is_adjacent_capture(int(delta), lead_ns, grid_ns) for delta in act_ns - obs_ns
-    ):
-        raise FilterError("Parquet action clock does not follow the next capture")
+    if derived_clock:
+        if np.any(np.diff(obs_ns) <= 0) or np.any(np.diff(act_ns) <= 0) or np.any(act_ns <= obs_ns):
+            raise FilterError("derived Parquet does not preserve increasing physical capture/label clocks")
+    else:
+        grid_ns = int(episode.get("source_facts", {}).get("control_grid_ns", 1))
+        if grid_ns <= 0 or any(
+            not is_adjacent_capture(int(delta), period_ns, grid_ns) for delta in np.diff(obs_ns)
+        ):
+            raise FilterError("Parquet observation clock does not follow the capture cadence")
+        if not np.array_equal(act_ns[:-1], obs_ns[1:]) or any(
+            not is_adjacent_capture(int(delta), lead_ns, grid_ns) for delta in act_ns - obs_ns
+        ):
+            raise FilterError("Parquet action clock does not follow the next capture")
 
     filter_meta = episode.get("filter_metadata")
     if not isinstance(filter_meta, dict):
@@ -444,7 +449,14 @@ def build_filter_manifest(*, rule_path: str | Path, dataset_root: str | Path) ->
         raise FilterError("source dataset manifest is not a complete formal dataset")
     period_ns = round(1_000_000_000 / rule.fps)
     lead_ns = int(manifest.get("lerobot", {}).get("action_lead_ns", -1))
-    if lead_ns != period_ns:
+    derived_clock = any(
+        report["config"]["type"] in {"trim_static_physical", "temporal_resample", "action_align"}
+        for report in manifest.get("transforms", ())
+    )
+    effective_fps = manifest.get("fps")
+    if (effective_fps is not None and effective_fps != rule.fps) or (
+        not derived_clock and lead_ns != period_ns
+    ):
         raise FilterError(
             f"source dataset action_lead_ns {lead_ns} disagrees with rule period {period_ns}"
         )
@@ -457,7 +469,8 @@ def build_filter_manifest(*, rule_path: str | Path, dataset_root: str | Path) ->
 
     episodes = [
         _filter_episode(
-            episode=episode, split=training, lead_ns=lead_ns, period_ns=period_ns, rule=rule
+            episode=episode, split=training, lead_ns=lead_ns, period_ns=period_ns,
+            rule=rule, derived_clock=derived_clock
         )
         for episode in training["episodes"]
     ]

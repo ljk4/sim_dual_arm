@@ -8,6 +8,8 @@ run seed before strict :class:`BackendConfig` validation.
 
 from __future__ import annotations
 
+import os
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -21,7 +23,8 @@ from robot_contracts.binding import (
 )
 from robot_contracts.io import read_yaml_unique_mapping
 from robot_contracts.models import ContractError
-from robot_contracts.project_paths import resolve_shared_root as _contracts_shared_root
+from robot_contracts.project_paths import project_path, resolve_shared_root as _contracts_shared_root
+from robot_contracts.recipe_variants import load_variant_recipe
 from robot_contracts.robot_manifest import load_robot_manifest
 
 ROLE_RECIPES = {
@@ -94,7 +97,9 @@ def _load_scenario_binding(
 
 
 def _select(
-    *, robot: str, backend: str, task: str, role: str, shared_root: Path | None
+    *, robot: str, backend: str, task: str, role: str, shared_root: Path | None,
+    variant: str | Path | None = None, project_root: Path | None = None,
+    overlay_fields: set[str],
 ) -> tuple[dict[str, Any], Path, dict[str, Any], ResolvedBinding]:
     if role not in ROLE_RECIPES:
         raise ScenarioError("role must be 'teacher', 'policy' or 'teleop'")
@@ -115,7 +120,54 @@ def _select(
         "binding": {"path": str(resolved.path), "sha256": resolved.sha256},
         "recipe": reference.record(),
     }
-    return _load_recipe(reference.path), reference.path.parent, selection, resolved
+    baseline = _load_recipe(reference.path)
+    if variant is None:
+        return baseline, reference.path.parent, selection, resolved
+    if project_root is None:
+        project_root = Path(os.environ.get("PROJECT_ROOT") or _root.parent)
+    if resolved.binding.backend.kind != "simulation":
+        raise ScenarioError("backend variant requires a simulation binding")
+    try:
+        resolved.validate_stage(stage)
+        document, variant_source = load_variant_recipe(
+            reference.path, variant, project_root=project_root,
+            source_roots=(resolved.root, *resolved.source_roots),
+            debug_recipes=project_path(
+                Path("output") / robot / backend / task / "debug/recipes", project_root
+            ),
+            normalize=_normalize_robot_paths,
+            overlay_fields=overlay_fields,
+        )
+    except (BindingError, ValueError, OSError) as error:
+        raise ScenarioError(str(error)) from error
+    _check_variant_backend_contract(
+        document, _normalize_robot_paths(baseline, reference.path.parent)
+    )
+    selection["scenario_id"] = resolved.binding.scenario_id
+    selection["recipe_variant"] = variant_source
+    return document, reference.path.parent, selection, resolved
+
+
+def _normalize_robot_paths(document: dict[str, Any], directory: Path) -> dict[str, Any]:
+    robot = document.get("robot")
+    if isinstance(robot, dict):
+        for name in ROBOT_REFERENCE_FIELDS:
+            value = robot.get(name)
+            if isinstance(value, str) and value:
+                robot[name] = str((directory / value).resolve())
+    return document
+
+
+def _check_variant_backend_contract(document: dict[str, Any], baseline: dict[str, Any]) -> None:
+    robot = document.get("robot")
+    base = baseline.get("robot")
+    if not isinstance(robot, dict) or not isinstance(base, dict):
+        raise ScenarioError("backend recipe has no robot object")
+    if not isinstance(robot.get("profile"), str):
+        raise ScenarioError("variant robot.profile must preserve the binding profile")
+    for name in ("schemas", "task_type", "task_mode"):
+        if robot.get(name) != base.get(name):
+            raise ScenarioError(f"variant robot.{name} differs from the binding recipe")
 
 
 def resolve_robot_backend(
@@ -202,6 +254,9 @@ def resolve_scenario_backend(
     shared_root: Path | None = None,
     seed: int | None = None,
     scenario: str | None = None,
+    variant: str | Path | None = None,
+    project_root: Path | None = None,
+    default_seed: Callable[[], int] | None = None,
 ) -> ScenarioBackend:
     """Load a robot/backend/task recipe and return the effective backend document.
 
@@ -221,8 +276,10 @@ def resolve_scenario_backend(
         raise ScenarioError("robot, backend, and task are required")
     if seed is not None and (not isinstance(seed, int) or isinstance(seed, bool)):
         raise ScenarioError("seed must be an integer")
+    overlay_fields: set[str] = set()
     document, base_dir, selection, resolved = _select(
-        robot=robot, backend=backend, task=task, role=role, shared_root=shared_root
+        robot=robot, backend=backend, task=task, role=role, shared_root=shared_root,
+        variant=variant, project_root=project_root, overlay_fields=overlay_fields,
     )
     expected_profile = resolved.references["profiles.robot"].path
     _check_binding_profile(document, base_dir, expected_profile)
@@ -241,10 +298,17 @@ def resolve_scenario_backend(
         robot_config[field] = str(source)
     run = document.get("run")
     if not isinstance(run, dict):
+        if variant is not None:
+            raise ScenarioError("variant run must be a mapping")
         run = {}
         document["run"] = run
+    declared_seed = "run.seed" in overlay_fields
+    if declared_seed and run.get("seed") is None:
+        raise ScenarioError("variant run.seed must be an integer, not null")
     if seed is not None:
         run["seed"] = seed
+    elif default_seed is not None and not declared_seed:
+        run["seed"] = default_seed()
     return ScenarioBackend(document=document, base_dir=base_dir, selection=selection)
 
 

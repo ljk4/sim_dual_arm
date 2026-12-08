@@ -12,14 +12,20 @@ task_text: >-
   target cube.
 profile: shared/scenarios/marvin/mujoco/stack/profiles/robot/profile.json
 kinematics: shared/robots/marvin/teleop.yaml
-select: output/marvin/mujoco/stack/datasets/raw/formal-select.json
-output_root: output/marvin/mujoco/stack/datasets/lerobot
+dataset_name: base
+sources:
+  - select: output/marvin/mujoco/stack/datasets/raw/formal-select.json
+output_root: output/marvin/mujoco/stack/datasets/lerobot/base
 cache_root: output/marvin/mujoco/stack/debug/learning-cache
 # 相对单局采集目录的导出路径，Runtime 写入 <attempt>/export。
 attempt_export_glob: "export"
 verify_png_pixels: true
 require_quality: true
 validation_percent: 10
+split_seed: 0
+pinned_validation_ids: []
+transforms: []
+apply_transforms_to_validation: false
 lerobot:
   source_revision: 7e241bd630a3719a56157a497ce5d08f244784f1
   image_writer_threads: 4

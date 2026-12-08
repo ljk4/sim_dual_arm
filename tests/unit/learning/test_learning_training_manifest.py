@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 import yaml
 from dual_arm_learning.config import TrainingConfig, load_training_config
+from dual_arm_learning.dataset.split import recording_split
 from dual_arm_learning.training.manifest import verify_dataset_manifest
 from dual_arm_learning.training.support import TrainingError, masked_l1
 from model_helpers import replace
@@ -50,9 +51,12 @@ def _manifest(config: TrainingConfig, root: Path, *, episodes: int = 50) -> dict
             "source_facts": facts,
         }
 
-    # Use a valid stored split independent of the converter's random draw.
-    _, expected_val = config.dataset.split_counts(episodes)
-    validation_positions = list(range(1, expected_val + 1))
+    pins = ["ep-0"] if episodes == 2 else []
+    held = recording_split(
+        [f"ep-{i}" for i in range(episodes)], split_seed=0,
+        validation_percent=config.dataset.validation_percent, pinned_validation_ids=pins,
+    )
+    validation_positions = [i for i in range(episodes) if f"ep-{i}" in held]
     training_episodes = [
         episode(index) for index in range(episodes) if index not in validation_positions
     ]
@@ -74,11 +78,20 @@ def _manifest(config: TrainingConfig, root: Path, *, episodes: int = 50) -> dict
     return {
         "status": "complete",
         "synthetic": False,
+        "dataset_name": "base",
+        "sources": [{"select": "fixture.json", "sha256": "0" * 64}],
+        "transforms": [],
+        "apply_transforms_to_validation": False,
+        "cameras": list(config.dataset.camera_names),
+        "fps": config.dataset.fps,
+        "action_lead_ns": config.dataset.action_lead_ns,
+        "split_seed": 0,
+        "config_sha256": "1" * 64,
+        "pinned_validation_ids": pins,
         "expected": {
             "formal_episodes": episodes,
             "training_episodes": len(training_episodes),
             "validation_episodes": len(validation_episodes),
-            "validation_positions": validation_positions,
             "validation_percent": config.dataset.validation_percent,
         },
         "profile": {"semantic_sha256": semantic, "profile_id": profile.get("profile_id")},
@@ -104,40 +117,40 @@ def _manifest(config: TrainingConfig, root: Path, *, episodes: int = 50) -> dict
     }
 
 
-def test_manifest_reads_saved_45_5_split_and_validates_partition(tmp_path):
+def test_manifest_validates_actual_episode_partitions(tmp_path):
     config = load_training_config(SCENARIO / "configs/learning/act_training.yaml", ROOT)
     config = replace(config, data_root=tmp_path, mode="full")
     manifest = _manifest(config, tmp_path)
-    manifest["expected"]["validation_positions"].reverse()
     _write(tmp_path / "manifest.json", manifest)
     audit = verify_dataset_manifest(config, allow_synthetic=False, require_full=True)
-    assert len(audit.train_episodes) == 45
-    assert audit.validation_global_indices == (1, 2, 3, 4, 5)
+    assert len(audit.train_episodes) == 46
+    assert audit.validation_global_indices == (0, 8, 28, 49)
 
     bad = copy.deepcopy(manifest)
-    bad["expected"]["validation_positions"][0] = 8
+    train = bad["splits"]["training"]["episodes"]
+    validation = bad["splits"]["validation"]["episodes"]
+    train[0], validation[0] = validation[0], train[0]
     _write(tmp_path / "manifest.json", bad)
-    with pytest.raises(TrainingError, match="validation split"):
-        verify_dataset_manifest(config, allow_synthetic=False, require_full=True)
+    with pytest.raises(TrainingError, match="assignments conflict"):
+        verify_dataset_manifest(config)
 
     bad = copy.deepcopy(manifest)
-    bad["splits"]["validation"]["episodes"][0]["global_success_index"] = 0
+    bad["splits"]["validation"]["episodes"][0]["source_facts"]["episode_id"] = "ep-1"
     _write(tmp_path / "manifest.json", bad)
     with pytest.raises(TrainingError, match="overlap"):
-        verify_dataset_manifest(config, allow_synthetic=False, require_full=True)
-
-    bad = copy.deepcopy(manifest)
-    bad["splits"]["training"]["episodes"][0]["global_success_index"] = 50
-    _write(tmp_path / "manifest.json", bad)
-    with pytest.raises(TrainingError, match="partition"):
-        verify_dataset_manifest(config, allow_synthetic=False, require_full=True)
+        verify_dataset_manifest(config)
 
     bad = copy.deepcopy(manifest)
     bad["expected"]["training_episodes"] -= 1
-    bad["expected"]["validation_episodes"] += 1
     _write(tmp_path / "manifest.json", bad)
-    with pytest.raises(TrainingError, match="episode counts do not match"):
-        verify_dataset_manifest(config, allow_synthetic=False, require_full=True)
+    with pytest.raises(TrainingError, match="episode count disagrees"):
+        verify_dataset_manifest(config)
+
+    bad = copy.deepcopy(manifest)
+    bad["pinned_validation_ids"] = ["ep-1"]
+    _write(tmp_path / "manifest.json", bad)
+    with pytest.raises(TrainingError, match="assignments conflict"):
+        verify_dataset_manifest(config)
 
 
 def test_full_refuses_short_episode_and_synthetic_data(tmp_path):
@@ -156,10 +169,10 @@ def test_full_refuses_short_episode_and_synthetic_data(tmp_path):
         verify_dataset_manifest(config, allow_synthetic=True, require_full=True)
 
 
-def test_variable_manifest_counts_validate_against_dataset_percent(tmp_path):
+def test_manifest_admits_variant_threshold_and_pinned_two_episode_split(tmp_path):
     dataset_document = yaml.safe_load((SCENARIO / "configs/learning/act_dataset.yaml").read_text())
-    dataset_document["validation_percent"] = 50
-    dataset_path = tmp_path / "half_split_dataset.yaml"
+    dataset_document["validation_percent"] = 20
+    dataset_path = tmp_path / "variant_split_dataset.yaml"
     dataset_path.write_text(yaml.safe_dump(dataset_document))
 
     training_document = yaml.safe_load(
@@ -167,36 +180,28 @@ def test_variable_manifest_counts_validate_against_dataset_percent(tmp_path):
     )
     training_document["data"]["config"] = str(dataset_path)
     training_document["mode"] = "smoke"
-    training_path = tmp_path / "half_split_training.yaml"
+    training_path = tmp_path / "variant_split_training.yaml"
     training_path.write_text(yaml.safe_dump(training_document))
 
     config = load_training_config(training_path, ROOT)
     config = replace(config, data_root=tmp_path)
     _write(tmp_path / "manifest.json", _manifest(config, tmp_path, episodes=2))
     audit = verify_dataset_manifest(config, allow_synthetic=False, require_full=False)
-    assert audit.training_global_indices == (0,)
-    assert audit.validation_global_indices == (1,)
+    assert audit.training_global_indices == (1,)
+    assert audit.validation_global_indices == (0,)
     assert audit.train_frames == 60
     assert audit.validation_frames == 60
 
     standard = load_training_config(SCENARIO / "configs/learning/act_training.yaml", ROOT)
     standard = replace(standard, data_root=tmp_path, mode="smoke")
-    with pytest.raises(TrainingError, match="validation_percent"):
-        verify_dataset_manifest(standard, allow_synthetic=False, require_full=False)
-
-    manifest_60 = tmp_path / "sixty"
-    manifest_60.mkdir()
-    standard_60 = replace(standard, data_root=manifest_60)
-    _write(manifest_60 / "manifest.json", _manifest(standard_60, manifest_60, episodes=60))
-    audit_60 = verify_dataset_manifest(standard_60, allow_synthetic=False, require_full=False)
-    assert len(audit_60.train_episodes) == 54
-    assert len(audit_60.validation_global_indices) == 6
+    # A bound baseline is still a valid consumer of a variant's recorded assignment.
+    assert verify_dataset_manifest(standard).validation_global_indices == (0,)
 
     manifest = _manifest(config, tmp_path, episodes=2)
     manifest["splits"]["validation"]["episodes"] = []
     manifest["splits"]["validation"]["episode_count"] = 0
     _write(tmp_path / "manifest.json", manifest)
-    with pytest.raises(TrainingError, match="validation split"):
+    with pytest.raises(TrainingError, match="split is empty"):
         verify_dataset_manifest(config, allow_synthetic=False, require_full=False)
 
 

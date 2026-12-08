@@ -36,6 +36,8 @@ class SourceEpisode:
     quality: dict[str, Any]
     profile_hash: str
     source_facts: dict[str, Any]
+    source_domain: str = "sim"
+    source_index: int = 0
 
 
 def _profile_document(
@@ -54,17 +56,17 @@ def _profile_document(
     if not isinstance(cameras, list):
         raise ExportError("profile.cameras: expected an array")
     camera_names = tuple(str(item.get("name", "")) for item in cameras if isinstance(item, dict))
-    if camera_names != config.camera_names:
-        raise ExportError("profile.cameras: does not match the configured learning cameras")
+    if tuple(camera for camera in camera_names if camera in config.camera_names) != config.camera_names:
+        raise ExportError("profile.cameras: learning cameras must be a nonempty ordered subset")
     for camera in cameras:
         if not isinstance(camera, dict):
             raise ExportError("profile.cameras: every camera must be an object")
-        if (camera.get("width"), camera.get("height")) != (
+        if camera.get("name") in config.camera_names and (camera.get("width"), camera.get("height")) != (
             config.camera_width,
             config.camera_height,
         ):
             raise ExportError(f"profile.cameras[{camera.get('name')}]: wrong RGB size")
-    return doc, tuple(joint_names), camera_names
+    return doc, tuple(joint_names), config.camera_names
 
 
 def _resolve_attempt_dir(attempt_dir: str, project_root: Path) -> Path:
@@ -77,19 +79,20 @@ def _resolve_attempt_dir(attempt_dir: str, project_root: Path) -> Path:
     return resolved
 
 
-def _select_entries(select: dict[str, Any], config: DatasetConfig) -> list[dict[str, Any]]:
+def _select_entries(
+    select: dict[str, Any], config: DatasetConfig, *, minimum: int = 2
+) -> list[dict[str, Any]]:
     if select.get("status") != "SELECTED":
         raise ExportError(f"select: expected status SELECTED, got {select.get('status')!r}")
     qualified = require_int(select.get("qualified"), "select.qualified")
-    if qualified < 2:
-        raise ExportError(f"select.qualified: expected at least 2 episodes, got {qualified}")
+    if qualified < minimum:
+        raise ExportError(f"select.qualified: expected at least {minimum} episodes, got {qualified}")
     selected = select.get("selected")
     if not isinstance(selected, list):
         raise ExportError("select.selected: expected an array")
     if len(selected) != qualified:
         raise ExportError(f"select.selected: expected {qualified} entries, got {len(selected)}")
-    all_ids: set[str] = set()
-    all_seeds: set[int] = set()
+    attempts: dict[str, tuple[int, Path]] = {}
     parsed = []
     for index, raw in enumerate(selected):
         field = f"select.selected[{index}]"
@@ -102,17 +105,17 @@ def _select_entries(select: dict[str, Any], config: DatasetConfig) -> list[dict[
             raise ExportError(f"{field}.attempt_id: expected a non-empty string")
         if not isinstance(attempt_dir, str) or not attempt_dir:
             raise ExportError(f"{field}.attempt_dir: expected a non-empty string")
-        if attempt_id in all_ids:
-            raise ExportError(f"select: duplicate attempt_id {attempt_id!r}")
-        if seed in all_seeds:
-            raise ExportError(f"select: duplicate seed {seed}")
-        all_ids.add(attempt_id)
-        all_seeds.add(seed)
+        path = _resolve_attempt_dir(attempt_dir, config.project_root)
+        if previous := attempts.get(attempt_id):
+            if previous != (seed, path):
+                raise ExportError(f"select: conflicting duplicate attempt_id {attempt_id!r}")
+            continue
+        attempts[attempt_id] = (seed, path)
         parsed.append(
             {
                 "attempt_id": attempt_id,
                 "seed": seed,
-                "attempt_dir": _resolve_attempt_dir(attempt_dir, config.project_root),
+                "attempt_dir": path,
                 "global_index": index,
             }
         )
@@ -240,8 +243,8 @@ def _validate_row_rgb(
     export_dir: Path,
 ) -> None:
     rgb = row.get("rgb")
-    if not isinstance(rgb, dict) or tuple(sorted(rgb)) != tuple(sorted(config.camera_names)):
-        raise ExportError(f"{location}.rgb: expected exactly the configured learning cameras")
+    if not isinstance(rgb, dict) or not set(config.camera_names) <= set(rgb):
+        raise ExportError(f"{location}.rgb: missing configured learning cameras")
     for camera in config.camera_names:
         entry = rgb[camera]
         if not isinstance(entry, dict):
@@ -326,8 +329,10 @@ def _validate_export_headers(
     ):
         raise ExportError("export: visibility/trajectory qualification is false")
     camera_order = labels.get("camera_order")
-    if tuple(camera_order or ()) != config.camera_names:
-        raise ExportError("export: labels camera order does not match the profile")
+    if not isinstance(camera_order, list) or tuple(
+        camera for camera in camera_order if camera in config.camera_names
+    ) != config.camera_names:
+        raise ExportError("export: labels camera order does not contain the configured ordered subset")
 
 
 def _validate_raw_predictions(

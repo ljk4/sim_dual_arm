@@ -15,7 +15,9 @@ def test_real_learning_configs_load():
     assert dataset.camera_names == ("cam_high", "cam_left_wrist", "cam_right_wrist")
     assert dataset.chunk_size == 60
     assert dataset.validation_percent == 10
-    assert dataset.split_counts(50) == (45, 5)
+    assert dataset.dataset_name == "base"
+    assert dataset.split_seed == 0
+    assert dataset.transforms == ()
     assert training.mode == "smoke"
     assert training.batch_size == 32
     assert training.modes["smoke"].steps == 128
@@ -126,46 +128,17 @@ def test_split_rejects_counts_and_positions_in_recipe(tmp_path, split_key):
         load_dataset_config(bad, ROOT)
 
 
-@pytest.mark.parametrize("percent", [0, 100, -1, 100.1, "10", True, float("nan")])
-def test_validation_percent_requires_number_between_zero_and_hundred(tmp_path, percent):
+@pytest.mark.parametrize(("field", "value"), [
+    ("dataset_name", "processors"), ("dataset_name", "../unsafe"),
+    ("pinned_validation_ids", ["duplicated", "duplicated"]), ("transforms", [{"action_align": {}}]),
+])
+def test_m2_dataset_recipe_rejects_invalid_named_split_fields(tmp_path, field, value):
     document = yaml.safe_load((SCENARIO / "configs/learning/act_dataset.yaml").read_text())
-    document["validation_percent"] = percent
+    document[field] = value
     path = tmp_path / "dataset.yaml"
     path.write_text(yaml.safe_dump(document))
-    with pytest.raises(ConfigError, match="validation_percent"):
+    with pytest.raises(ConfigError, match=field):
         load_dataset_config(path, ROOT)
-
-
-@pytest.mark.parametrize(
-    ("count", "percent", "expected_validation"),
-    [
-        (50, 13.0, 7),
-        (50, 12.75, 6),
-        (50, 0.1, 1),
-        (50, 99.9, 49),
-        (2, 10, 1),
-        (4, 62.5, 3),
-        (60, 10, 6),
-    ],
-)
-def test_split_rounds_half_up_and_keeps_both_groups_non_empty(
-    tmp_path, count, percent, expected_validation
-):
-    document = yaml.safe_load((SCENARIO / "configs/learning/act_dataset.yaml").read_text())
-    document["validation_percent"] = percent
-    path = tmp_path / "dataset.yaml"
-    path.write_text(yaml.safe_dump(document))
-    config = load_dataset_config(path, ROOT)
-    assert config.validation_percent == percent
-    train_count, val_count = config.split_counts(count)
-    assert val_count == expected_validation
-    assert train_count == count - expected_validation
-
-
-def test_split_requires_at_least_two_episodes():
-    config = load_dataset_config(SCENARIO / "configs/learning/act_dataset.yaml", ROOT)
-    with pytest.raises(ValueError, match="at least 2 episodes"):
-        config.split_counts(1)
 
 
 def test_dataset_recipe_rejects_removed_expected_field(tmp_path):

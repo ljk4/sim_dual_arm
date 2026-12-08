@@ -50,12 +50,12 @@ def test_convert_uses_selected_dataset_recipe(tmp_path, monkeypatch):
     assert captured["selection"]["recipe"]["path"] == str(tree.dataset_recipe.resolve())
     assert captured["selection"]["binding"]["sha256"] == _sha(tree.scenario.binding_path)
     assert captured["overrides"]["select"] == str(tmp_path / "select.json")
-    assert captured["overrides"]["output_dir"] == str(tmp_path / "out")
+    assert captured["overrides"]["output_root"] == str(tmp_path / "out")
     assert captured["overrides"]["synthetic"] is True
 
 
 def test_learning_families_select_independent_recipes_and_model_prefixes(tmp_path):
-    from dual_arm_learning.scenario import artifact_paths, latest_model, select_scenario
+    from dual_arm_learning.scenario import artifact_paths, select_policy_model, select_scenario
 
     tree = _make_tree(tmp_path)
     pi05_recipe = tree.scenario.root / "configs/pi05_training.yaml"
@@ -79,10 +79,13 @@ def test_learning_families_select_independent_recipes_and_model_prefixes(tmp_pat
         assert selected.summary()["recipe"]["field"] == f"learning.{family}.training"
     models = artifact_paths("synthetic_sim", "mujoco", "stack", tree.repo)["models"]
     for name in ("act_20260101_000000", "pi05_20260201_000000", "act_post_20990101_000000"):
-        (models / name).mkdir(parents=True)
+        directory = models / name
+        directory.mkdir(parents=True)
+        (directory / "model.safetensors").touch()
+        (directory / "training_args.yaml").touch()
     for family, stamp in (("act", "20260101_000000"), ("pi05", "20260201_000000")):
         assert (
-            latest_model("synthetic_sim", "mujoco", "stack", tree.repo, policy_family=family)
+            select_policy_model("synthetic_sim", "mujoco", "stack", tree.repo, policy_family=family)[0]
             == models / f"{family}_{stamp}"
         )
 
@@ -117,7 +120,7 @@ def test_convert_requires_explicit_config_or_robot_task(tmp_path, monkeypatch):
                 "convert",
                 "--select",
                 str(tmp_path / "select.json"),
-                "--output-dir",
+                "--output-root",
                 str(tmp_path / "out"),
             ]
         )
@@ -141,7 +144,7 @@ def test_convert_requires_explicit_config_or_robot_task(tmp_path, monkeypatch):
                 str(custom),
                 "--select",
                 str(tmp_path / "select.json"),
-                "--output-dir",
+                "--output-root",
                 str(tmp_path / "out2"),
             ]
         )
@@ -164,7 +167,7 @@ def test_train_uses_selected_training_recipe_and_canonical_roots(tmp_path, monke
     assert config.dataset.task_text == "scenario dataset task"
     assert (
         config.data_root
-        == (tree.repo / "output/synthetic_sim/mujoco/stack/datasets/lerobot").resolve()
+        == (tree.repo / "output/synthetic_sim/mujoco/stack/datasets/lerobot/base").resolve()
     )
     assert (
         config.checkpoint.root == (tree.repo / "output/synthetic_sim/mujoco/stack/models").resolve()
@@ -206,9 +209,9 @@ def test_hardware_binding_shares_learning_parameters_and_keeps_artifact_roots(ta
     assert conversion["selection"]["backend"] == "tianji"
     assert dataset.profile_path == scenario / "profiles/robot/profile.json"
     assert dataset.select_path == artifact_root / "datasets/raw/formal-select.json"
-    assert dataset.output_root == artifact_root / "datasets/lerobot"
+    assert dataset.output_root == artifact_root / "datasets/lerobot/base"
     assert dataset.cache_root == artifact_root / "debug/learning-cache"
-    dataset_parameters = {"select_path", "output_root", "cache_root"}
+    dataset_parameters = {"sources", "output_root", "cache_root"}
     assert dataset.model_dump(exclude=dataset_parameters) == load_dataset_config(
         dataset_path, root
     ).model_dump(exclude=dataset_parameters)
@@ -218,13 +221,13 @@ def test_hardware_binding_shares_learning_parameters_and_keeps_artifact_roots(ta
     assert config.source == training_path.resolve()
     assert config.dataset_config_path == dataset_path.resolve()
     assert config.dataset.profile_path == dataset.profile_path
-    assert config.data_root == artifact_root / "datasets/lerobot"
+    assert config.data_root == artifact_root / "datasets/lerobot/base"
     assert config.cache_root == artifact_root / "debug/learning-cache"
     assert config.checkpoint.root == artifact_root / "models"
     assert config.logging.root == artifact_root / "logs/training"
     assert training["kwargs"]["selection"]["backend"] == "tianji"
     baseline = load_training_config(training_path, root)
-    training_parameters = {"data_root", "cache_root", "checkpoint", "logging"}
+    training_parameters = {"data_root", "selected_dataset_name", "cache_root", "checkpoint", "logging"}
     assert config.model_dump(exclude=training_parameters) == baseline.model_dump(
         exclude=training_parameters
     )
@@ -457,13 +460,13 @@ def test_policy_service_uses_recipe_and_explicit_model(tmp_path, model_fixtures,
     assert snapshot["source"]["model"] == str(config.model_path)
 
 
-def test_policy_service_auto_picks_latest_model(tmp_path, model_fixtures, monkeypatch):
+def test_policy_service_latest_picks_latest_tagged_model(tmp_path, model_fixtures, monkeypatch):
     tree = _make_tree(tmp_path)
     monkeypatch.setenv("PROJECT_ROOT", str(tree.repo))
     monkeypatch.setenv("DATA_ROOT", str(tree.repo / "output"))
     models = tree.repo / "output/synthetic_sim/mujoco/stack/models"
     older = model_fixtures(models / "act_20260101_000000", synthetic=False)
-    latest = model_fixtures(models / "act_20260102_000000", synthetic=False)
+    latest = model_fixtures(models / "act_20260102_000000_trim_best", synthetic=False)
     assert older.is_dir()
     captured: dict = {}
     _serve_patches(monkeypatch, captured)
@@ -480,11 +483,13 @@ def test_policy_service_auto_picks_latest_model(tmp_path, model_fixtures, monkey
             "--output-dir",
             str(tmp_path / "logs"),
             "--run-id",
-            "auto-model",
+            "latest-model",
+            "--latest",
         ]
     )
     assert code == 0
     assert captured["config"].model_path == latest.resolve()
+    assert captured["snapshot"]["model_source"]["source"] == "latest"
 
 
 def test_policy_service_missing_model_fails_before_serving(tmp_path, monkeypatch):

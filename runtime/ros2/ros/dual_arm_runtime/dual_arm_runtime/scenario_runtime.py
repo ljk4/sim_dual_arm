@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -14,7 +15,8 @@ from robot_contracts.binding import (
 )
 from robot_contracts.io import read_yaml_unique_mapping
 from robot_contracts.models import ContractError
-from robot_contracts.project_paths import resolve_shared_root as _contracts_shared_root
+from robot_contracts.project_paths import project_path, resolve_shared_root as _contracts_shared_root
+from robot_contracts.recipe_variants import load_variant_recipe
 from robot_contracts.robot_manifest import load_robot_manifest
 
 from dual_arm_runtime.simulation.scenario import configure_simulation_scenario
@@ -76,6 +78,29 @@ def _override_profile_paths(document: dict[str, Any], resolved: ResolvedBinding)
         document[field] = str(resolved.references[f"profiles.{name}"].path)
 
 
+def _normalize_recipe_paths(document: dict[str, Any], directory: Path) -> dict[str, Any]:
+    """Resolve references at the layer that declares them, never the final overlay."""
+    for name in (*[field for field, _ in POLICY_FIELDS], "control_constraints", "follower_config"):
+        value = document.get(name)
+        if isinstance(value, str) and value:
+            document[name] = str((directory / value).resolve())
+    teleop = document.get("teleop")
+    if isinstance(teleop, dict):
+        config = teleop.get("config")
+        if isinstance(config, str) and config:
+            teleop["config"] = str((directory / config).resolve())
+    return document
+
+
+def _check_variant_contract(document: dict[str, Any], resolved: ResolvedBinding) -> None:
+    for field, name in POLICY_FIELDS:
+        expected = str(resolved.references[f"profiles.{name}"].path)
+        if field in document and document[field] != expected:
+            raise ScenarioRuntimeError(f"variant {field} differs from binding profile {expected}")
+    if document.get("action_source") != "policy":
+        raise ScenarioRuntimeError("Runtime policy variant must preserve action_source=policy")
+
+
 def resolve_scenario_runtime(
     *,
     robot: str,
@@ -85,10 +110,14 @@ def resolve_scenario_runtime(
     shared_root: Path | None = None,
     project_root: Path,
     seed: int | None = None,
+    variant: str | Path | None = None,
+    default_seed: Callable[[], int] | None = None,
 ) -> ScenarioRuntime:
     """Resolve one runtime role into a document ready for strict validation."""
     if role not in ROLE_RECIPES:
         raise ScenarioRuntimeError("role must be 'teacher', 'policy' or 'teleop'")
+    if variant is not None and role != "policy":
+        raise ScenarioRuntimeError("--variant is only supported by the Runtime policy role")
     recipe_field, stage = ROLE_RECIPES[role]
     if seed is not None and (not isinstance(seed, int) or isinstance(seed, bool)):
         raise ScenarioRuntimeError("seed must be an integer")
@@ -116,7 +145,24 @@ def resolve_scenario_runtime(
         resolved.validate_stage(stage)
     except BindingError as error:
         raise ScenarioRuntimeError(str(error)) from error
-    document = _load_recipe(reference.path)
+    overlay_fields: set[str] = set()
+    if variant is None:
+        document = _load_recipe(reference.path)
+        variant_source = None
+    else:
+        try:
+            document, variant_source = load_variant_recipe(
+                reference.path, variant, project_root=project_root,
+                source_roots=(resolved.root, *resolved.source_roots),
+                debug_recipes=project_path(
+                    Path("output") / robot / backend / task / "debug/recipes", project_root
+                ),
+                normalize=_normalize_recipe_paths,
+                overlay_fields=overlay_fields,
+            )
+        except (ValueError, OSError) as error:
+            raise ScenarioRuntimeError(str(error)) from error
+        _check_variant_contract(document, resolved)
     selection: dict[str, Any] = {
         "mode": "scenario",
         "robot": robot,
@@ -128,6 +174,8 @@ def resolve_scenario_runtime(
         "binding": {"path": str(resolved.path), "sha256": resolved.sha256},
         "recipe": reference.record(),
     }
+    if variant_source is not None:
+        selection["recipe_variant"] = variant_source
     _override_profile_paths(document, resolved)
     if role == "teleop":
         teleop = dict(document.get("teleop") or {})
@@ -144,11 +192,16 @@ def resolve_scenario_runtime(
         raise ScenarioRuntimeError(str(error)) from error
     if teacher_api is not None:
         selection["teacher_api"] = teacher_api
+    reset = document.get("reset")
+    declared_seed = "reset.seed" in overlay_fields
+    if declared_seed and isinstance(reset, dict) and reset.get("seed") is None:
+        raise ScenarioRuntimeError("variant reset.seed must be an integer, not null")
     if seed is not None:
-        reset = document.get("reset")
         if not isinstance(reset, dict):
             raise ScenarioRuntimeError("--seed requires a reset block")
         reset["seed"] = seed
+    elif default_seed is not None and not declared_seed and isinstance(reset, dict):
+        reset["seed"] = default_seed()
     return ScenarioRuntime(
         document=document,
         base_dir=reference.path.parent,

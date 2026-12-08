@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import time
 from pathlib import Path
@@ -10,8 +9,9 @@ from typing import Any
 
 
 from ..config import DatasetConfig
+from ..dataset_recipe import UniformDownsample
 from ..console_progress import ConsoleProgress
-from .common import file_sha256, source_archive_sha256
+from .common import canonical_hash, file_sha256, source_archive_sha256
 from robot_dataset_io.errors import ExportError
 from .export import SourceEpisode
 
@@ -52,6 +52,8 @@ def _split_manifest(
                 "global_success_index": episode.global_index,
                 "attempt_id": episode.attempt_id,
                 "seed": episode.seed,
+                "source_index": episode.source_index,
+                "source_domain": episode.source_domain,
                 "attempt_dir": str(episode.attempt_dir.resolve()),
                 "export_dir": str(episode.export_dir.resolve()),
                 "frame_count": len(episode.rows),
@@ -60,7 +62,7 @@ def _split_manifest(
                 "source_facts": episode.source_facts,
                 "raw_chunk_count": len(episode.raw_by_chunk),
                 "action_lead_ns": config.action_lead_ns,
-                "observation_period_ns": config.action_lead_ns,
+                "observation_period_ns": round(1e9 / config.fps),
                 "filter_metadata": _episode_filter_metadata(episode, config.state_dim),
             }
         )
@@ -132,15 +134,16 @@ def _split_sections(
 def _manifest_body(
     *,
     config: DatasetConfig,
-    select_path: Path,
-    select: dict[str, Any],
+    recipe: DatasetConfig,
+    sources: list[dict],
+    transform_report: list[dict],
     config_path: Path | None,
     train_section: dict[str, Any],
     validation_section: dict[str, Any],
     train_eps: list[SourceEpisode],
     validation_eps: list[SourceEpisode],
     joint_names: tuple[str, ...],
-    camera_names: tuple[str, ...],
+    profile_camera_names: tuple[str, ...],
     profile_hash: str,
     profile_id: str,
     started: int,
@@ -155,32 +158,41 @@ def _manifest_body(
         CONTACT_FORCE_UNIT,
     )
 
+    aggregated_outcomes = any(isinstance(step, UniformDownsample) for step in recipe.transforms)
     manifest = {
         "status": "complete",
         "synthetic": bool(synthetic),
         "created_wall_time_ns": time.time_ns(),
         "conversion_seconds": (time.time_ns() - started) / 1e9,
         "project_root": str(config.project_root),
-        "select": {
-            "path": str(select_path.resolve()),
-            "sha256": file_sha256(select_path),
-            "status": select.get("status"),
-            "qualified": select.get("qualified"),
-            "rule": select.get("rule", ""),
+        "dataset_name": config.dataset_name,
+        "sources": sources,
+        "derived": bool(
+            recipe.transforms or recipe.max_episodes is not None or len(sources) > 1
+            or recipe.camera_names != profile_camera_names
+        ),
+        "max_episodes": recipe.max_episodes,
+        "transforms": transform_report,
+        "input_contract": {
+            "cameras": list(recipe.camera_names), "fps": recipe.fps,
+            "action_lead_ns": recipe.action_lead_ns,
         },
+        "apply_transforms_to_validation": config.apply_transforms_to_validation,
+        "cameras": list(config.camera_names),
+        "fps": config.fps,
+        "action_lead_ns": config.action_lead_ns,
+        "split_seed": config.split_seed,
+        "pinned_validation_ids": list(config.pinned_validation_ids),
+        "config_sha256": canonical_hash(recipe.model_dump(mode="json")),
         "expected": {
             "formal_episodes": len(train_eps) + len(validation_eps),
             "training_episodes": len(train_eps),
             "validation_episodes": len(validation_eps),
             "validation_percent": config.validation_percent,
-            "validation_positions": [episode.global_index for episode in validation_eps],
         },
         "config": {
             "path": str(config_path.resolve()) if config_path else "",
             "sha256": file_sha256(config_path) if config_path else "",
-            "dataset_config_sha256": hashlib.sha256(
-                json.dumps(config.model_dump(mode="json"), sort_keys=True).encode()
-            ).hexdigest(),
         },
         "profile": {
             "path": str(config.profile_path.resolve()),
@@ -188,7 +200,7 @@ def _manifest_body(
             "semantic_sha256": profile_hash,
             "profile_id": profile_id,
             "joint_names": list(joint_names),
-            "camera_names": list(camera_names),
+            "camera_names": list(profile_camera_names),
         },
         "lerobot": {
             "source_revision": config.lerobot_source_revision,
@@ -207,8 +219,14 @@ def _manifest_body(
         "diagnostics": {
             "kinematics": str(config.kinematics_path),
             "ee_pose_representation": "urdf_fk_xyz_rotvec_in_root",
-            "reward": "one_on_recorded_success_terminal_transition_else_zero",
-            "done": "recorded_task_terminal_at_action_label_time",
+            "reward": (
+                "max_recorded_reward_in_complete_sample_window" if aggregated_outcomes
+                else "one_on_recorded_success_terminal_transition_else_zero"
+            ),
+            "done": (
+                "any_recorded_terminal_in_complete_sample_window" if aggregated_outcomes
+                else "recorded_task_terminal_at_action_label_time"
+            ),
             "contact_force": {
                 "frame": CONTACT_FORCE_FRAME,
                 "unit": CONTACT_FORCE_UNIT,
@@ -232,13 +250,14 @@ def build_manifest(
     *,
     temp: Path,
     config: DatasetConfig,
-    select_path: Path,
-    select: dict[str, Any],
+    recipe: DatasetConfig,
+    sources: list[dict],
+    transform_report: list[dict],
     config_path: Path | None,
     train_eps: list[SourceEpisode],
     validation_eps: list[SourceEpisode],
     joint_names: tuple[str, ...],
-    camera_names: tuple[str, ...],
+    profile_camera_names: tuple[str, ...],
     profile_hash: str,
     profile_id: str,
     started: int,
@@ -250,15 +269,16 @@ def build_manifest(
     validation_section = _split_manifest(temp / "validation", validation_eps, config)
     manifest = _manifest_body(
         config=config,
-        select_path=select_path,
-        select=select,
+        recipe=recipe,
+        sources=sources,
+        transform_report=transform_report,
         config_path=config_path,
         train_section=train_section,
         validation_section=validation_section,
         train_eps=train_eps,
         validation_eps=validation_eps,
         joint_names=joint_names,
-        camera_names=camera_names,
+        profile_camera_names=profile_camera_names,
         profile_hash=profile_hash,
         profile_id=profile_id,
         started=started,

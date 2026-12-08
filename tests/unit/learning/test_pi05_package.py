@@ -163,11 +163,28 @@ def source_identity(tmp_path):
         splits[label] = {
             "root": directory,
             "episode_count": 1,
-            "episodes": [{"global_success_index": index, "source_facts": facts}],
+            "episodes": [{
+                "global_success_index": index,
+                "source_facts": {**facts, "episode_id": ("a", "b")[index]},
+            }],
         }
     manifest = {
         "status": "complete",
         "synthetic": True,
+        "dataset_name": "base",
+        "sources": [{"select": "fixture.json", "sha256": "0" * 64}],
+        "transforms": [],
+        "apply_transforms_to_validation": False,
+        "cameras": list(config.camera_names),
+        "fps": config.fps,
+        "action_lead_ns": config.action_lead_ns,
+        "split_seed": 0,
+        "config_sha256": "1" * 64,
+        "pinned_validation_ids": ["b"],
+        "expected": {
+            "formal_episodes": 2, "training_episodes": 1, "validation_episodes": 1,
+            "validation_percent": 10,
+        },
         "profile": {"semantic_sha256": profile_hash(config), "profile_id": profile["profile_id"]},
         "lerobot": {
             "source_revision": config.lerobot_source_revision,
@@ -196,7 +213,7 @@ def test_source_identity_accepts_matching_profile_axes_fps_and_lossless_cameras(
         ("manifest_fps", "source frequency"),
         ("split_fps", "split frequency"),
         ("camera_shape", "lossless RGB shape"),
-        ("overlap", "episodes overlap"),
+        ("overlap", "splits overlap"),
     ],
 )
 def test_source_identity_rejects_incompatible_data(source_identity, fault, message):
@@ -217,7 +234,7 @@ def test_source_identity_rejects_incompatible_data(source_identity, fault, messa
         camera = source_identity.config.camera_names[0]
         info["features"][f"observation.images.{camera}"]["shape"] = [240, 320, 3]
     else:
-        manifest["splits"]["validation"]["episodes"][0]["global_success_index"] = 0
+        manifest["splits"]["validation"]["episodes"][0]["source_facts"]["episode_id"] = "a"
     manifest_path.write_text(json.dumps(manifest))
     info_path.write_text(json.dumps(info))
     with pytest.raises(TrainingError, match=message):

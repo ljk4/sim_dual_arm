@@ -1,4 +1,4 @@
-"""ACT training context, step loop and single-file model finalization."""
+"""ACT training context, step loop and deployable checkpoint exports."""
 
 from __future__ import annotations
 
@@ -17,11 +17,10 @@ from ..config import TrainingConfig
 from ..console_progress import ConsoleProgress
 from ..dataset.sample_filter import SampleFilterMask
 from .bundle import (
-    TRAINING_ARGS_FILENAME,
     build_schema,
     save_model_package,
-    write_training_args,
 )
+from .versioning import checkpoint_dir, git_commit, reserve_run_name, trained_on
 from .manifest import sample_filter as _sample_filter
 from .manifest import verify_dataset_manifest
 from .support import (
@@ -35,7 +34,6 @@ from .support import (
     build_processors,
     build_report,
     masked_l1,
-    new_model_name,
 )
 from .support import (
     augment_visual_batch as _augment_visual_batch,
@@ -97,7 +95,9 @@ class _TrainingContext:
     step: int = 0
     best_step: int | None = None
     best_val: float | None = None
-    model_saved: bool = False
+    checkpoints: dict[str, Path] = field(default_factory=dict)
+    git_revision: str = "unknown"
+    training_date: str = ""
     loaded_backbone: int = 0
     weights_sha256: str = ""
     previous_sigint: Any = None
@@ -113,14 +113,18 @@ def _create_context(
     selection: dict[str, Any] | None = None,
     overrides: dict[str, Any] | None = None,
 ) -> _TrainingContext:
+    config.checkpoint.validate_mode(config.mode_spec.validation)
     if config.mode == "full" and allow_synthetic:
         raise TrainingError("full mode never accepts synthetic source data")
     audit = verify_dataset_manifest(
         config, allow_synthetic=allow_synthetic, require_full=config.mode == "full"
     )
+    if audit.dataset is not None:
+        config = config.model_copy(update={"dataset": audit.dataset})
     sample_filter = _sample_filter(config, audit)
-    model_name = new_model_name(config.checkpoint.root, config.logging.root)
-    model_dir = config.checkpoint.root / model_name
+    model_name = reserve_run_name("act", config.tag, config.checkpoint.root, config.logging.root)
+    preferred = config.checkpoint.export[0] if config.checkpoint.export else None
+    model_dir = checkpoint_dir(config.checkpoint.root, model_name, preferred)
     logger, log_root = _make_logger(config, model_name)
     context = _TrainingContext(
         config=config,
@@ -138,6 +142,8 @@ def _create_context(
         progress=progress,
         selection=selection,
         overrides=overrides,
+        git_revision=git_commit(config.project_root),
+        training_date=trained_on(),
     )
     context.previous_sigint = signal.signal(signal.SIGINT, _request_stop(context))
     context.previous_sigterm = signal.signal(signal.SIGTERM, _request_stop(context))
@@ -379,7 +385,7 @@ def _step_row(context: _TrainingContext, metrics: dict[str, Any]) -> dict[str, A
     }
 
 
-def _training_args(context: _TrainingContext) -> dict[str, Any]:
+def _training_args(context: _TrainingContext, *, kind: str, step: int) -> dict[str, Any]:
     config = context.config
     selection = context.selection or {}
     model_values = config.model.model_dump(mode="json")
@@ -403,7 +409,20 @@ def _training_args(context: _TrainingContext) -> dict[str, Any]:
     }
     return {
         "model_name": "act",
-        "trained_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "trained_at": context.training_date,
+        "trained_on": context.training_date,
+        "tag": config.tag,
+        "dataset_name": context.audit.dataset_name,
+        "dataset_manifest_sha256": context.audit.manifest_sha256,
+        "cameras": list(config.dataset.camera_names),
+        "fps": config.dataset.fps,
+        "chunk_size": config.dataset.chunk_size,
+        "sample_filter": context.sample_filter.summary() if context.sample_filter else "disabled",
+        "checkpoint_kind": kind,
+        "saved_step": step,
+        "parent_model_digest": context.weights_sha256 or None,
+        "parent_model_kind": "backbone" if context.weights_sha256 else None,
+        "git_commit": context.git_revision,
         "robot": selection.get("robot", ""),
         "task": selection.get("task", ""),
         "mode": config.mode,
@@ -423,14 +442,16 @@ def _schema(context: _TrainingContext) -> tuple[dict, dict]:
     return build_schema(context.config, profile)
 
 
-def _save_model(context: _TrainingContext, *, step: int) -> None:
+def _save_model(context: _TrainingContext, *, kind: str, step: int) -> None:
     if context.policy is None or context.act_config is None:
         return
     if context.progress is not None:
         context.progress.detail("保存 model.safetensors")
     observation, action = _schema(context)
+    component = context.config.checkpoint.component(kind, step)
+    target = checkpoint_dir(context.config.checkpoint.root, context.model_name, component)
     save_model_package(
-        context.model_dir,
+        target,
         policy=context.policy,
         act_config=context.act_config,
         dataset_root=context.config.data_root,
@@ -439,16 +460,10 @@ def _save_model(context: _TrainingContext, *, step: int) -> None:
         config_sha256=context.config.sha256,
         observation_schema=observation,
         action_schema=action,
-        training_args=_training_args(context),
+        training_args=_training_args(context, kind=component if kind == "step" else kind, step=step),
     )
-    context.model_saved = True
-    _emit(context.logger, "training.model", path=str(context.model_dir), step=step)
-
-
-def _write_training_args(context: _TrainingContext) -> None:
-    if not (context.model_dir / "model.safetensors").is_file():
-        return
-    write_training_args(context.model_dir / TRAINING_ARGS_FILENAME, _training_args(context))
+    context.checkpoints[component if kind == "step" else kind] = target
+    _emit(context.logger, "training.model", path=str(target), step=step, checkpoint_kind=kind)
 
 
 def _maybe_validate(context: _TrainingContext) -> None:
@@ -472,7 +487,8 @@ def _maybe_validate(context: _TrainingContext) -> None:
     if context.best_val is None or validation["val_l1"] < context.best_val:
         context.best_val = validation["val_l1"]
         context.best_step = context.step
-        _save_model(context, step=context.step)
+        if not config.checkpoint.export or "best" in config.checkpoint.export:
+            _save_model(context, kind="best", step=context.step)
 
 
 def _run_training_steps(context: _TrainingContext) -> None:
@@ -487,6 +503,8 @@ def _run_training_steps(context: _TrainingContext) -> None:
             context.metrics.write(row)
             _emit(context.logger, "training.step", **row)
         _maybe_validate(context)
+        if config.checkpoint.periodic(context.step):
+            _save_model(context, kind="step", step=context.step)
         if context.progress is not None:
             detail = f"loss={metrics['loss']:.5f}"
             if context.best_val is not None:
@@ -539,7 +557,7 @@ def _report_payload(context: _TrainingContext) -> dict[str, Any]:
     config = context.config
     reason = "failed" if context.errors else context.final_reason
     peak_alloc, peak_reserved = _peak_vram()
-    return build_report(
+    report = build_report(
         config=config,
         audit=context.audit,
         model_name=context.model_name,
@@ -562,6 +580,9 @@ def _report_payload(context: _TrainingContext) -> dict[str, Any]:
         overrides=context.overrides,
     )
 
+    report["checkpoints"] = {name: str(path) for name, path in context.checkpoints.items()}
+    return report
+
 
 def _write_report(context: _TrainingContext, report: dict[str, Any]) -> None:
     try:
@@ -577,24 +598,24 @@ def _restore_signals(context: _TrainingContext) -> None:
 
 
 def _save_final_model(context: _TrainingContext) -> None:
-    if (context.model_dir / "model.safetensors").is_file():
+    if context.final_reason == "failed" or context.policy is None or context.act_config is None:
         return
-    if context.final_reason == "failed":
-        return
-    if context.policy is None or context.act_config is None:
-        return
+    requested = context.config.checkpoint.export
     try:
-        _save_model(context, step=context.step)
+        if "last" in requested or (not requested and "best" not in context.checkpoints):
+            _save_model(context, kind="last", step=context.step)
+        if "best" in requested and "best" not in context.checkpoints and context.final_reason == "completed":
+            raise TrainingError("checkpoint.export best was requested but no validation result was produced")
     except BaseException as error:
         context.errors.append(f"model save failed: {type(error).__name__}: {error}")
+    for name in (*requested, "best", "last", *context.checkpoints):
+        if name in context.checkpoints:
+            context.model_dir = context.checkpoints[name]
+            break
 
 
 def _finalize_training(context: _TrainingContext) -> dict[str, Any]:
     _save_final_model(context)
-    try:
-        _write_training_args(context)
-    except BaseException as error:
-        context.errors.append(f"training args write failed: {type(error).__name__}: {error}")
     _close_logging(context)
     report = _report_payload(context)
     _write_report(context, report)
@@ -624,7 +645,7 @@ def train(
     selection: dict[str, Any] | None = None,
     overrides: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Run one mode and write one self-contained model package."""
+    """Run one mode and export standalone policy packages."""
     context: _TrainingContext = _create_context(
         config,
         allow_synthetic,

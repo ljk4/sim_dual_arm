@@ -6,7 +6,7 @@ device: cuda
 cache_root: output/marvin/mujoco/handover/debug/learning-cache
 data:
   config: shared/scenarios/marvin/mujoco/handover/configs/learning/act_dataset.yaml
-  root: output/marvin/mujoco/handover/datasets/lerobot
+  root: output/marvin/mujoco/handover/datasets/lerobot/base
   manifest: manifest.json
   train_dir: train
   validation_dir: validation

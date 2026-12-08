@@ -42,7 +42,7 @@ def write_dataset_recipe(scenario, tmp_path: Path, *, task_text: str) -> Path:
     )
     document["profile"] = str(scenario.root / "profiles/robot.json")
     document["kinematics"] = str(ROOT / "shared/robots/marvin/teleop.yaml")
-    document["select"] = str(tmp_path / "select.json")
+    document["sources"] = [{"select": str(tmp_path / "select.json")}]
     document["output_root"] = str(tmp_path / "data")
     document["cache_root"] = str(tmp_path / "cache")
     document["task_text"] = task_text
@@ -157,7 +157,7 @@ def convert_args(tree: Tree, tmp_path: Path) -> list[str]:
         "convert",
         "--select",
         str(tmp_path / "select.json"),
-        "--output-dir",
+        "--output-root",
         str(tmp_path / "out"),
         "--synthetic",
     )

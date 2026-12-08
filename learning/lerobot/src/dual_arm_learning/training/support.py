@@ -11,7 +11,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from ..config import TrainingConfig, VisualAugmentationSpec
+from ..config import DatasetConfig, TrainingConfig, VisualAugmentationSpec
 from ..dataset.common import configure_local_caches, file_sha256
 from ..dataset.sample_filter import SampleFilterMask
 
@@ -32,6 +32,8 @@ class DatasetAudit:
     validation_frames: int
     manifest_sha256: str
     synthetic: bool
+    dataset: DatasetConfig | None = None
+    dataset_name: str = "base"
 
 
 def masked_l1(prediction: Any, target: Any, action_is_pad: Any) -> tuple[Any, int]:
@@ -433,16 +435,6 @@ def emit(logger: Any, event: str, **fields: Any) -> None:
     logger.emit(event, fields=scalars)
 
 
-def new_model_name(*roots: Path) -> str:
-    base = time.strftime("act_%Y%m%d_%H%M%S")
-    if not roots or not any((root / base).exists() for root in roots):
-        return base
-    suffix = 2
-    while any((root / f"{base}_{suffix}").exists() for root in roots):
-        suffix += 1
-    return f"{base}_{suffix}"
-
-
 class TrainingInterrupted(TrainingError):
     """A bounded save was attempted after SIGINT/SIGTERM; exit is non-zero."""
 
@@ -530,7 +522,6 @@ __all__ = [
     "loader",
     "make_logger",
     "masked_l1",
-    "new_model_name",
     "process_batch",
     "sample_keys",
     "validation_loss",

@@ -7,7 +7,7 @@ tokenizer_dir: third_party/weights/paligemma-3b-pt-224-tokenizer
 sources:
   sim:
     dataset: shared/scenarios/marvin/mujoco/stack/configs/learning/act_dataset.yaml
-    root: output/marvin/mujoco/stack/datasets/lerobot
+    root: output/marvin/mujoco/stack/datasets/lerobot/base
     domain: sim
     weight: 1.0
     task_texts:

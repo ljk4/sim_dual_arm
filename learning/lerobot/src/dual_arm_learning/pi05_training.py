@@ -4,19 +4,20 @@ from __future__ import annotations
 
 import json
 import random
+import tempfile
 import time
 from collections import Counter
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
 import numpy as np
-from pydantic import BeforeValidator, Field, model_validator
+from pydantic import BeforeValidator, Field, field_validator, model_validator
 from robot_contracts.profiles import load_profile
 from robot_contracts.project_paths import project_path, resolve_shared_root
 from robot_contracts.validation import StrictMappingModel, as_tuple
 
-from .config import load_dataset_config, load_yaml_mapping
-from .dataset.common import configure_local_caches
+from .config import load_dataset_config, load_yaml_mapping, normalize_recipe_paths
+from .dataset.common import configure_local_caches, file_sha256
 from .pi05_package import (
     PI05_CHUNK_SIZE,
     build_pi05_metadata,
@@ -25,11 +26,20 @@ from .pi05_package import (
     pi05_config,
     pi05_processors,
 )
-from .training.bundle import write_training_args
+from .training.bundle import read_model_metadata, write_training_args
 from .training.local_dataset import load_local_dataset
-from .training.manifest import verify_source_identity
+from .training.manifest import effective_dataset, verify_source_identity
 from .training.pi05_data import MixedSources, Pi05Augmentation, augment_pi05, valid_anchors
 from .training.support import MetricsWriter, TrainingError
+from .training.versioning import (
+    CheckpointExports,
+    checkpoint_dir,
+    git_commit,
+    lineage_metadata,
+    reserve_run_name,
+    trained_on,
+    validate_tag,
+)
 
 
 class Pi05Source(StrictMappingModel):
@@ -68,10 +78,18 @@ class Pi05TrainingConfig(StrictMappingModel):
     base_dir: Path
     tokenizer_dir: Path
     sources: dict[str, Pi05Source] = Field(min_length=1)
+    selected_dataset_name: str | None = None
     steps: dict[str, int]
     training: Pi05Training = Field(default_factory=Pi05Training)
     output_root: Path
     logging_root: Path
+    tag: str | None = None
+    checkpoint: CheckpointExports = Field(default_factory=CheckpointExports)
+
+    @field_validator("tag")
+    @classmethod
+    def _safe_tag(cls, value: str | None) -> str | None:
+        return None if value is None else validate_tag(value)
 
     @model_validator(mode="after")
     def _training_contract(self) -> Pi05TrainingConfig:
@@ -84,21 +102,50 @@ class Pi05TrainingConfig(StrictMappingModel):
                 raise ValueError("source names must contain only letters, digits and underscores")
             if any(not text.strip() for text in source.task_texts):
                 raise ValueError("task_texts must contain nonempty natural-language instructions")
+        self.checkpoint.validate_mode(self.mode == "full")
         augmentation = self.training.visual_augmentation
         if augmentation.jpeg_quality_min > augmentation.jpeg_quality_max:
             raise ValueError("JPEG quality range is reversed")
         return self
 
 
+_PI05_PATH_FIELDS = ("base_dir", "tokenizer_dir", "cache_root", "output_root", "logging_root")
+_PI05_SOURCE_FIELDS = ("root", "dataset", "provenance_attestation")
+
+
+def normalize_pi05_recipe(
+    document: dict[str, Any], directory: Path, root: Path
+) -> dict[str, Any]:
+    fields = [(key,) for key in _PI05_PATH_FIELDS]
+    sources = document.get("sources")
+    if isinstance(sources, dict):
+        fields.extend(("sources", name, key) for name in sources for key in _PI05_SOURCE_FIELDS)
+    return normalize_recipe_paths(document, directory, root, fields=tuple(fields))
+
+
+def parse_pi05_training_config(
+    document: dict[str, Any], *, source: Path, root: Path
+) -> Pi05TrainingConfig:
+    def paths(mapping: dict[str, Any], fields: tuple[str, ...]) -> dict[str, Any]:
+        return {
+            key: project_path(value, root)
+            if key in fields and isinstance(value, str) and value.strip()
+            else value
+            for key, value in mapping.items()
+        }
+
+    values = paths(document, _PI05_PATH_FIELDS)
+    sources = values.get("sources")
+    if isinstance(sources, dict):
+        values["sources"] = {
+            name: paths(entry, _PI05_SOURCE_FIELDS) if isinstance(entry, dict) else entry
+            for name, entry in sources.items()
+        }
+    return Pi05TrainingConfig.model_validate({**values, "source": source, "project_root": root})
+
+
 def load_pi05_training_config(path: Path, root: Path) -> Pi05TrainingConfig:
-    document = load_yaml_mapping(path)
-    for key in ("base_dir", "tokenizer_dir", "cache_root", "output_root", "logging_root"):
-        document[key] = project_path(document[key], root)
-    for source in document["sources"].values():
-        for key in ("root", "dataset", "provenance_attestation"):
-            if source.get(key) is not None:
-                source[key] = project_path(source[key], root)
-    return Pi05TrainingConfig.model_validate({**document, "source": path, "project_root": root})
+    return parse_pi05_training_config(load_yaml_mapping(path), source=path, root=root)
 
 
 def _audit_sources(
@@ -114,7 +161,11 @@ def _audit_sources(
     identities: dict[str, set[tuple[str, str]]] = {"training": set(), "validation": set()}
     for name, source in config.sources.items():
         recipe = load_dataset_config(source.dataset, config.project_root)
-        manifest = verify_source_identity(recipe, source.root)
+        manifest = verify_source_identity(
+            recipe, source.root, expected_name=config.selected_dataset_name
+        )
+        if manifest.get("transforms"):
+            recipe = effective_dataset(recipe, manifest)
         is_synthetic = manifest.get("synthetic")
         if type(is_synthetic) is not bool:
             raise TrainingError(f"source {name}: synthetic declaration must be boolean")
@@ -128,18 +179,18 @@ def _audit_sources(
             or recorded.get("interface_digest", profile.interface_digest) != profile.interface_digest
             or tuple(recorded.get("joint_names", ())) != profile.joint_names
             or tuple(recorded.get("camera_names", ())) != profile.camera_names
-            or recipe.camera_names != profile.camera_names
+            or tuple(name for name in profile.camera_names if name in recipe.camera_names) != recipe.camera_names
             or len(profile.joints) != recipe.state_dim
             or any(
                 (camera.width, camera.height) != (recipe.camera_width, recipe.camera_height)
-                for camera in profile.cameras
+                for camera in profile.cameras if camera.name in recipe.camera_names
             )
         ):
             raise TrainingError(f"source {name}: recorded profile, axes or ordered cameras do not match")
         if source.domain == "real" and profile.test_only:
             raise TrainingError(f"source {name}: test-only profile cannot be used as Real")
 
-        signature = (profile.interface_digest, recipe.fps, recipe.action_lead_ns)
+        signature = (profile.interface_digest, recipe.camera_names, recipe.fps, recipe.action_lead_ns)
         if baseline is not None and signature != baseline:
             raise TrainingError(
                 f"source {name}: mixed sources must share interface_digest, SI axes, cameras and frequency"
@@ -181,7 +232,7 @@ def _audit_sources(
             "profile_sha256": profile.digest,
             "interface_digest": profile.interface_digest,
             "joint_axes": [[joint.name, joint.unit] for joint in profile.joints],
-            "camera_order": list(profile.camera_names),
+            "camera_order": list(recipe.camera_names),
             "camera_size": [recipe.camera_width, recipe.camera_height],
             "fps": recipe.fps,
             "action_lead_ns": recipe.action_lead_ns,
@@ -219,8 +270,12 @@ def _prepare_sources(
     next_episode = 0
     first_recipe = None
     synthetic = any(entry["synthetic"] for entry in descriptions)
-    for (name, source, recipe, _manifest), description in zip(admitted, descriptions, strict=True):
+    for (name, source, recipe, manifest), description in zip(admitted, descriptions, strict=True):
         first_recipe = first_recipe or recipe
+        description.update(
+            dataset_name=manifest["dataset_name"],
+            dataset_manifest_sha256=file_sha256(source.root / "manifest.json"),
+        )
         for split, destination in (("train", training), ("validation", validation)):
             dataset = load_local_dataset(
                 source.root / split,
@@ -286,19 +341,66 @@ def _prepare_sources(
 
 
 def _save_trained_policy(
-    policy: Any, metadata: dict, config: Pi05TrainingConfig, model_dir: Path, steps: int
+    policy: Any, metadata: dict, args: dict, model_dir: Path, steps: int, *,
+    pending_best: bool = False,
 ) -> None:
     from safetensors.torch import save_file
 
-    model_dir.mkdir(parents=True, exist_ok=False)
-    metadata = {**metadata, "step": str(steps), "training_kind": "fine_tuned"}
+    model_dir.mkdir(parents=True, exist_ok=pending_best)
+    metadata = {**metadata, **lineage_metadata(args), "step": str(steps), "training_kind": "fine_tuned"}
     # Independent CPU copies preserve tied parameter names for a strict offline reload.
     tensors = {
         name: tensor.detach().to(device="cpu", copy=True).contiguous()
         for name, tensor in policy.state_dict().items()
     }
-    save_file(tensors, model_dir / "model.safetensors", metadata=metadata)
-    write_training_args(model_dir / "training_args.yaml", config.model_dump(mode="json"))
+    target = model_dir / "model.safetensors"
+    temporary = target.with_suffix(".safetensors.tmp")
+    try:
+        save_file(tensors, temporary, metadata=metadata)
+        temporary.replace(target)
+    finally:
+        temporary.unlink(missing_ok=True)
+    write_training_args(model_dir / "training_args.yaml", args)
+
+
+def _lineage(config: Pi05TrainingConfig, sources: list[dict], metadata: dict) -> dict:
+    def source_field(key: str):
+        values = [source[key] for source in sources]
+        return values[0] if len(values) == 1 else values
+
+    return {
+        "tag": config.tag,
+        "dataset_name": source_field("dataset_name"),
+        "dataset_manifest_sha256": source_field("dataset_manifest_sha256"),
+        "cameras": json.loads(metadata["observation_schema_json"])["cameras"],
+        "fps": json.loads(metadata["action_schema_json"])["fps"],
+        "chunk_size": PI05_CHUNK_SIZE,
+        "sample_filter": "disabled",
+        "parent_model_digest": file_sha256(config.base_dir / "model.safetensors"),
+        "git_commit": git_commit(config.project_root),
+        "trained_on": trained_on(),
+    }
+
+
+def _verify_saved_policy(
+    model_dir: Path, config: Pi05TrainingConfig, train_set: Any,
+) -> list[int]:
+    import torch
+
+    _, saved_metadata = read_model_metadata(model_dir)
+    model_config = pi05_config(saved_metadata, device=config.device)
+    reloaded = load_pi05_policy(model_dir, model_config)
+    preprocessor, postprocessor = pi05_processors(saved_metadata, model_config, config.tokenizer_dir)
+    sample = train_set[0]
+    sample.pop("source_name")
+    sample.pop("action")
+    reloaded.eval()
+    with torch.inference_mode():
+        predictions = postprocessor(reloaded.predict_action_chunk(preprocessor(sample)))
+    expected = (1, model_config.chunk_size, model_config.output_features["action"].shape[0])
+    if tuple(predictions.shape) != expected or not torch.isfinite(predictions).all():
+        raise TrainingError(f"{model_dir}: saved Pi05 model failed absolute SI prediction self-check")
+    return list(expected)
 
 
 def train_pi05(
@@ -307,6 +409,7 @@ def train_pi05(
     allow_synthetic: bool = False,
     max_steps: int | None = None,
     progress: Any = None,
+    selection: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Fine-tune the protected base offline and prove the saved model reloads."""
     import torch
@@ -314,15 +417,18 @@ def train_pi05(
 
     if max_steps is not None and max_steps < 1:
         raise TrainingError("max_steps must be positive")
+    config.checkpoint.validate_mode(config.mode == "full")
     configure_local_caches(config.cache_root)
     random.seed(config.seed)
     np.random.seed(config.seed)
     torch.manual_seed(config.seed)
     steps = min(config.steps[config.mode], max_steps or config.steps[config.mode])
-    name = f"pi05_{time.strftime('%Y%m%d_%H%M%S')}"
-    model_dir, log_dir = config.output_root / name, config.logging_root / name
-    log_dir.mkdir(parents=True, exist_ok=False)
-    (log_dir / "resolved_config.json").write_text(config.model_dump_json(indent=2) + "\n")
+    name = reserve_run_name("pi05", config.tag, config.output_root, config.logging_root)
+    log_dir = config.logging_root / name
+    resolved = config.model_dump(mode="json")
+    if selection is not None:
+        resolved["selection"] = selection
+    (log_dir / "resolved_config.json").write_text(json.dumps(resolved, indent=2) + "\n")
     metrics = MetricsWriter(log_dir)
     started = time.monotonic()
     if progress:
@@ -341,7 +447,23 @@ def train_pi05(
     for key in ("gradient_checkpointing", "freeze_vision_encoder", "train_expert_only"):
         options[key] = getattr(model_config, key)
     metadata["pi05_config_json"] = json.dumps(options)
+    lineage = _lineage(config, sources, metadata)
     policy = load_pi05_weights(config.base_dir / "model.safetensors", model_config)
+    snapshots: list[dict] = []
+
+    def export(kind: str, step: int, pending: Path | None = None) -> None:
+        component = config.checkpoint.component(kind, step)
+        model_dir = checkpoint_dir(config.output_root, name, component)
+        args = {
+            **resolved, **lineage,
+            "checkpoint_kind": component if kind == "step" else kind,
+            "saved_step": step,
+        }
+        _save_trained_policy(
+            policy, metadata, args, pending or model_dir, step, pending_best=pending is not None,
+        )
+        if pending is None:
+            snapshots.append({"kind": args["checkpoint_kind"], "step": step, "model_dir": str(model_dir)})
     preprocessor, _postprocessor = pi05_processors(metadata, model_config, config.tokenizer_dir)
     parameters = [parameter for parameter in policy.parameters() if parameter.requires_grad]
     optimizer = torch.optim.AdamW(
@@ -366,81 +488,98 @@ def train_pi05(
     if progress:
         progress.phase("Pi05 微调", total=steps, unit="step")
     policy.train()
-    for step, batch in enumerate(loader, start=1):
-        counts.update(batch.pop("source_name"))
-        batch = augment_pi05(batch, config.training.visual_augmentation)
-        optimizer.zero_grad(set_to_none=True)
-        with torch.autocast(device_type=torch.device(config.device).type, dtype=torch.bfloat16):
-            loss, _details = policy(preprocessor(batch))
-        if not torch.isfinite(loss):
-            raise TrainingError(f"nonfinite Pi05 loss at step {step}")
-        loss.backward()
-        norm = torch.nn.utils.clip_grad_norm_(
-            parameters, config.training.grad_clip_norm, error_if_nonfinite=True
-        )
-        optimizer.step()
-        row = {
-            "step": step,
-            "loss": float(loss.detach()),
-            "grad_norm": float(norm),
-            "source_samples": dict(counts),
-            "elapsed_seconds": time.monotonic() - started,
-        }
-        if step == 1 or step % config.training.log_every_steps == 0 or step == steps:
-            metrics.write(row)
-        if config.mode == "full" and (step % config.training.val_every_steps == 0 or step == steps):
-            policy.eval()
-            losses = []
-            validation_sampler = WeightedRandomSampler(
-                validation_set.weights,
-                config.training.val_batches * config.training.batch_size,
-                replacement=True,
-                generator=torch.Generator().manual_seed(config.seed),
+    config.output_root.mkdir(parents=True, exist_ok=True)
+    pending_best = tempfile.TemporaryDirectory(prefix=f".{name}_best_", dir=config.output_root) if (
+        "best" in config.checkpoint.export
+    ) else None
+    try:
+        best_step = None
+        for step, batch in enumerate(loader, start=1):
+            counts.update(batch.pop("source_name"))
+            batch = augment_pi05(batch, config.training.visual_augmentation)
+            optimizer.zero_grad(set_to_none=True)
+            with torch.autocast(device_type=torch.device(config.device).type, dtype=torch.bfloat16):
+                loss, _details = policy(preprocessor(batch))
+            if not torch.isfinite(loss):
+                raise TrainingError(f"nonfinite Pi05 loss at step {step}")
+            loss.backward()
+            norm = torch.nn.utils.clip_grad_norm_(
+                parameters, config.training.grad_clip_norm, error_if_nonfinite=True
             )
-            validation_loader = DataLoader(
-                validation_set,
-                batch_size=config.training.batch_size,
-                sampler=validation_sampler,
-                num_workers=0,
+            optimizer.step()
+            row = {
+                "step": step,
+                "loss": float(loss.detach()),
+                "grad_norm": float(norm),
+                "source_samples": dict(counts),
+                "elapsed_seconds": time.monotonic() - started,
+            }
+            if step == 1 or step % config.training.log_every_steps == 0 or step == steps:
+                metrics.write(row)
+            if config.mode == "full" and (step % config.training.val_every_steps == 0 or step == steps):
+                policy.eval()
+                losses = []
+                validation_sampler = WeightedRandomSampler(
+                    validation_set.weights,
+                    config.training.val_batches * config.training.batch_size,
+                    replacement=True,
+                    generator=torch.Generator().manual_seed(config.seed),
+                )
+                validation_loader = DataLoader(
+                    validation_set,
+                    batch_size=config.training.batch_size,
+                    sampler=validation_sampler,
+                    num_workers=0,
+                )
+                cuda_devices = [torch.cuda.current_device()] if config.device.startswith("cuda") else []
+                with torch.random.fork_rng(devices=cuda_devices), torch.inference_mode():
+                    torch.manual_seed(config.seed)
+                    for validation_batch in validation_loader:
+                        validation_batch.pop("source_name")
+                        with torch.autocast(
+                            device_type=torch.device(config.device).type, dtype=torch.bfloat16
+                        ):
+                            val_loss, _ = policy(preprocessor(validation_batch))
+                        losses.append(float(val_loss))
+                value = float(np.mean(losses))
+                if not np.isfinite(value):
+                    raise TrainingError(f"nonfinite Pi05 validation loss at step {step}")
+                final_validation = value
+                if best_validation is None or value < best_validation:
+                    best_validation, best_step = value, step
+                    if pending_best is not None:
+                        export("best", step, Path(pending_best.name))
+                metrics.write({"step": step, "validation_loss": value})
+                policy.train()
+            if config.checkpoint.periodic(step):
+                export("step", step)
+            if progress:
+                progress.update(step, detail=f"loss={float(loss.detach()):.5f}")
+        if pending_best is not None:
+            if best_step is None:
+                raise TrainingError("Pi05 best requested but no validation completed")
+            best_dir = checkpoint_dir(
+                config.output_root, name, config.checkpoint.component("best", best_step),
             )
-            cuda_devices = [torch.cuda.current_device()] if config.device.startswith("cuda") else []
-            with torch.random.fork_rng(devices=cuda_devices), torch.inference_mode():
-                torch.manual_seed(config.seed)
-                for validation_batch in validation_loader:
-                    validation_batch.pop("source_name")
-                    with torch.autocast(
-                        device_type=torch.device(config.device).type, dtype=torch.bfloat16
-                    ):
-                        val_loss, _ = policy(preprocessor(validation_batch))
-                    losses.append(float(val_loss))
-            value = float(np.mean(losses))
-            if not np.isfinite(value):
-                raise TrainingError(f"nonfinite Pi05 validation loss at step {step}")
-            final_validation = value
-            best_validation = value if best_validation is None else min(best_validation, value)
-            metrics.write({"step": step, "validation_loss": value})
-            policy.train()
-        if progress:
-            progress.update(step, detail=f"loss={float(loss.detach()):.5f}")
-    _save_trained_policy(policy, metadata, config, model_dir, steps)
+            Path(pending_best.name).rename(best_dir)
+            snapshots.append({"kind": "best", "step": best_step, "model_dir": str(best_dir)})
+        if not config.checkpoint.export or "last" in config.checkpoint.export:
+            export("last", steps)
+    finally:
+        if pending_best is not None:
+            pending_best.cleanup()
     del optimizer, parameters, policy, preprocessor, _postprocessor, loss
     if config.device.startswith("cuda"):
         torch.cuda.empty_cache()
-    reloaded = load_pi05_policy(model_dir, model_config)
-    preprocessor, postprocessor = pi05_processors(metadata, model_config, config.tokenizer_dir)
-    sample = train_set[0]
-    sample.pop("source_name")
-    sample.pop("action")
-    reloaded.eval()
-    with torch.inference_mode():
-        predictions = postprocessor(reloaded.predict_action_chunk(preprocessor(sample)))
-    expected = (1, model_config.chunk_size, model_config.output_features["action"].shape[0])
-    if tuple(predictions.shape) != expected or not torch.isfinite(predictions).all():
-        raise TrainingError("saved Pi05 model failed absolute SI prediction self-check")
+    for snapshot in snapshots:
+        snapshot["offline_reload_shape"] = _verify_saved_policy(
+            Path(snapshot["model_dir"]), config, train_set,
+        )
+    primary = next((item for item in snapshots if item["kind"] == "last"), snapshots[-1])
     report = {
         "reason": "completed",
         "model_name": name,
-        "model_dir": str(model_dir),
+        "model_dir": primary["model_dir"],
         "mode": config.mode,
         "steps": steps,
         "device": config.device,
@@ -449,8 +588,11 @@ def train_pi05(
         "sources": sources,
         "best_validation_loss": best_validation,
         "final_validation_loss": final_validation,
-        "saved_step": steps,
-        "offline_reload_shape": list(expected),
+        "saved_step": primary["step"],
+        "offline_reload_shape": primary["offline_reload_shape"],
+        "checkpoints": snapshots,
     }
+    if selection is not None:
+        report["selection"] = selection
     (log_dir / "report.json").write_text(json.dumps(report, indent=2) + "\n")
     return report

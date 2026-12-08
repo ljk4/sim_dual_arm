@@ -23,6 +23,7 @@ options:
   --run-id <id>         backend run id prefix
   --output-dir <path>   override backend log output directory
   --shared-root <path>  override shared scenarios root
+  --variant <name|path> scenario recipe variant (requires the full robot/backend/task trio)
   --namespace <ns>      override robot.namespace
   --sync-state-from <ns> align initial pose from <ns>/state and expose <namespace>/sync_to_source
   --sync-timeout <sec>  seconds to wait for initial --sync-state-from state (default: 30)
@@ -40,6 +41,8 @@ seed=""
 run_id=""
 output_dir=""
 shared_root=""
+variant=""
+variant_given=false
 namespace=""
 sync_state_from=""
 sync_timeout=""
@@ -64,6 +67,8 @@ while [[ $# -gt 0 ]]; do
     --output-dir=*) output_dir="${1#*=}"; shift ;;
     --shared-root) shared_root="${2:?missing value for --shared-root}"; shift 2 ;;
     --shared-root=*) shared_root="${1#*=}"; shift ;;
+    --variant) variant="${2:?missing value for --variant}"; variant_given=true; shift 2 ;;
+    --variant=*) variant="${1#*=}"; variant_given=true; shift ;;
     --namespace) namespace="${2:?missing value for --namespace}"; shift 2 ;;
     --namespace=*) namespace="${1#*=}"; shift ;;
     --sync-state-from) sync_state_from="${2:?missing value for --sync-state-from}"; shift 2 ;;
@@ -84,6 +89,13 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+if [[ "$variant_given" == "true" && (
+  -n "$direct_config" || -z "$robot" || -z "$backend" || -z "$task" || -z "$variant"
+) ]]; then
+  printf 'scripts/backend.sh: --variant requires a value and --robot/--backend/--task with no --config\n' >&2
+  exit 2
+fi
 
 python3 "${SHARED_ROOT:-/shared}/common/tools/scripts/dev_workspace.py" check \
   --project-root / \
@@ -153,6 +165,7 @@ cmd=(
 [[ -n "$task" ]] && cmd+=(--task "$task")
 [[ -n "$seed" ]] && cmd+=(--seed "$seed")
 [[ -n "$shared_root" ]] && cmd+=(--shared-root "$shared_root")
+[[ "$variant_given" == "true" ]] && cmd+=(--variant "$variant")
 [[ -n "$namespace" ]] && cmd+=(--namespace "$namespace")
 [[ -n "$sync_state_from" ]] && cmd+=(--sync-state-from "$sync_state_from")
 [[ -n "$sync_timeout" ]] && cmd+=(--sync-timeout "$sync_timeout")

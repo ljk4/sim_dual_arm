@@ -6,12 +6,19 @@ import os
 import re
 from pathlib import Path
 
+DEFAULT_DATASET_NAME = "base"
+RESERVED_DATASET_NAMES = frozenset({"train", "validation", "processors"})
+
 DIRECT_SEGMENT = "_direct"
 RESERVED_ROBOT_SEGMENTS = frozenset({"build"})
 SEGMENT_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 
 __all__ = [
+    "DEFAULT_DATASET_NAME",
     "DIRECT_SEGMENT",
+    "dataset_name",
+    "named_dataset_root",
+    "RESERVED_DATASET_NAMES",
     "RESERVED_ROBOT_SEGMENTS",
     "SEGMENT_PATTERN",
     "container_data_root",
@@ -34,6 +41,21 @@ def _safe(segment: str, label: str) -> str:
     if label == "robot" and segment in RESERVED_ROBOT_SEGMENTS:
         raise ValueError(f"robot id {segment!r} is reserved")
     return segment
+
+
+def dataset_name(value: str) -> str:
+    """Validate one named LeRobot dataset segment."""
+    name = _safe(value, "dataset name")
+    if name.lower() in RESERVED_DATASET_NAMES:
+        raise ValueError(f"dataset name {name!r} is reserved")
+    return name
+
+
+def named_dataset_root(parent: Path, name: str = DEFAULT_DATASET_NAME) -> Path:
+    root = Path(parent) / dataset_name(name)
+    if not root.resolve().is_relative_to(Path(parent).resolve()) or root.is_symlink():
+        raise ValueError(f"dataset directory must not redirect outside its named slot: {root}")
+    return root
 
 
 def _triple(

@@ -75,6 +75,7 @@ def write_split(
     profile_id: str,
     progress: Any | None = None,
     progress_label: str = "",
+    include_source_domain: bool = False,
 ) -> None:
     from lerobot.datasets.lerobot_dataset import LeRobotDataset
     from robot_teleop.config import load_teleop_settings
@@ -82,6 +83,8 @@ def write_split(
 
     has_force = "contact_force" in episodes[0].rows[0]["_vectors"]
     features = config.feature_spec(contact_force=has_force)
+    if include_source_domain:
+        features["source_domain"] = {"dtype": "string", "shape": (1,), "names": None}
     # LeRobot stores task_index while recording; the final Parquet also carries text.
     features.pop("task")
     kinematics = EndEffectorKinematics(load_teleop_settings(config.kinematics_path), joint_names)
@@ -137,6 +140,8 @@ def write_split(
                     "reward": np.asarray([row["reward"]], dtype=np.float32),
                     "done": np.asarray([row["done"]], dtype=np.bool_),
                 }
+                if include_source_domain:
+                    frame["source_domain"] = episode.source_domain
                 if has_force:
                     frame["observation.contact_force"] = row["_vectors"]["contact_force"].astype(
                         np.float32

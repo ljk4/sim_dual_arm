@@ -105,6 +105,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--role", choices=("teacher", "policy", "teleop"), default=None)
     parser.add_argument("--shared-root", type=Path, help="shared tree containing scenarios/")
+    parser.add_argument("--variant", help="backend recipe variant short name or scoped YAML path")
     parser.add_argument(
         "--seed",
         type=int,
@@ -181,6 +182,10 @@ def _unique_run_id(run_root: Path, base: str) -> str:
 def _validate_selection_arguments(
     parsed: argparse.Namespace, target: tuple[str, str, str | None] | None
 ) -> None:
+    if getattr(parsed, "variant", None) is not None and (
+        parsed.config is not None or target is None or not target[2]
+    ):
+        raise SystemExit("--variant requires --robot/--backend/--task and no --config")
     if parsed.config is not None and target is not None:
         raise SystemExit("--config cannot be combined with --robot/--backend/--task")
     if target is not None:
@@ -257,7 +262,10 @@ def _prepare_run(parsed: argparse.Namespace):
     robot, backend, task = target if target is not None else (None, None, None)
     run_root = (parsed.output_dir or _default_run_root(robot, backend, task)).resolve()
     raw_run_id = _validate_run_id(_validate_arguments(parsed, target))
-    effective_seed = parsed.seed if parsed.seed is not None else _random_seed()
+    variant = getattr(parsed, "variant", None)
+    effective_seed = parsed.seed
+    if effective_seed is None and task is None:
+        effective_seed = _random_seed()
     selection: dict[str, Any]
     try:
         if target is not None:
@@ -276,6 +284,9 @@ def _prepare_run(parsed: argparse.Namespace):
                     role=parsed.role or "teacher",
                     shared_root=parsed.shared_root,
                     seed=effective_seed,
+                    variant=variant,
+                    project_root=_project_root(),
+                    default_seed=_random_seed,
                 )
             document, selection = resolved.document, resolved.selection
         else:
@@ -309,18 +320,22 @@ def _prepare_run(parsed: argparse.Namespace):
     except FileExistsError as error:
         raise SystemExit(f"run directory already exists: {run_dir}") from error
     snapshot = _write_snapshot(run_dir, document)
+    if variant is not None:
+        write_json_atomic(run_dir / "selection.json", selection)
     config = config.model_copy(update={"source": snapshot})
     if target is not None:
         label = f"{robot}/{backend}/{task}" if task is not None else f"{robot}/{backend} (空桌默认)"
         sync_line = (
             f"初始对齐源: {parsed.sync_state_from}/state\n" if parsed.sync_state_from else ""
         )
+        variant_line = f"变体: {variant}\n" if variant is not None else ""
         print(
             "=== 仿真后端启动 ===\n"
             f"方案: {label} | 角色: {parsed.role} | "
             f"run_id: {run_id} | seed: {config.seed}\n"
             f"Binding/Manifest: {selection['binding']['path']}\n"
             f"后端配方: {selection['recipe']['path']}\n"
+            f"{variant_line}"
             f"{sync_line}"
             f"命名空间: {config.namespace} | "
             f"可视化: {'开启' if config.visualization_enabled else '关闭'}\n"

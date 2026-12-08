@@ -46,7 +46,7 @@ def audit_inputs(tmp_path, monkeypatch):
             },
         }
     monkeypatch.setattr(pi05, "load_dataset_config", lambda *_: recipe)
-    monkeypatch.setattr(pi05, "verify_source_identity", lambda _recipe, root: manifests[root])
+    monkeypatch.setattr(pi05, "verify_source_identity", lambda _recipe, root, **_: manifests[root])
     offline_loader = Mock(side_effect=AssertionError("preflight must not load rows or train"))
     monkeypatch.setattr(pi05, "load_local_dataset", offline_loader)
     return config, manifests, profile, offline_loader

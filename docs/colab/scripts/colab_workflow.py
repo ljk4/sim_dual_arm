@@ -12,6 +12,7 @@ import threading
 import time
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from .drive_sync import SyncContext, download_dataset, remote_file_modtimes, upload_dataset
 from .loss_plot import display_loss_plot, load_metrics, render_loss_plot
@@ -128,13 +129,13 @@ def _remove_path(path: Path) -> None:
         shutil.rmtree(path)
 
 
-def _read_partial_episode_counts(datasets_dir: Path) -> tuple[int, int]:
+def _read_partial_episode_counts(dataset: Path) -> tuple[int, int]:
     candidates = sorted(
-        (p for p in datasets_dir.glob(".lerobot.partial-*") if p.is_dir()),
+        (p for p in dataset.parent.glob(f".{dataset.name}.partial-*") if p.is_dir()),
         key=lambda p: p.stat().st_mtime,
         reverse=True,
     )
-    target = candidates[0] if candidates else (datasets_dir / "lerobot")
+    target = candidates[0] if candidates else dataset
     if not target.is_dir():
         return 0, 0
 
@@ -161,7 +162,7 @@ def fetch_dataset(
     task: str,
     dataset_archive: str = "lerobot.tar",
 ) -> Path:
-    """Fetch and unpack the LeRobot dataset into `output/<robot>/<backend>/<task>/datasets/lerobot`."""
+    """Fetch and unpack the LeRobot dataset into `output/<robot>/<backend>/<task>/datasets/lerobot/base`."""
     work = Path(work_dir).resolve()
     remote_root = rclone_remote.rstrip("/")
     ctx = SyncContext(
@@ -196,7 +197,7 @@ def convert_dataset(
     local_out = work / "output" / robot / backend / task
     datasets_dir = local_out / "datasets"
     raw_dir = datasets_dir / "raw"
-    lerobot_dir = datasets_dir / "lerobot"
+    lerobot_dir = datasets_dir / "lerobot" / "base"
     ctx = SyncContext(
         repo_root=work,
         robot=robot,
@@ -287,7 +288,7 @@ def convert_dataset(
             last_done = -1
             last_report_t = started_t
             while not stop_event.wait(15.0):
-                tr_ep, va_ep = _read_partial_episode_counts(datasets_dir)
+                tr_ep, va_ep = _read_partial_episode_counts(lerobot_dir)
                 done_ep = tr_ep + va_ep
                 now_t = time.monotonic()
                 if done_ep == last_done and (now_t - last_report_t) < 30.0:
@@ -375,12 +376,12 @@ def prepare_dataset(
     cleanup_raw_after_convert: bool = True,
     sync_converted_to_drive: bool = True,
 ) -> Path:
-    """Prepare `datasets/lerobot` in Colab by auto-comparing Drive timestamps or forcing convert/fetch."""
+    """Prepare `datasets/lerobot/base` in Colab by auto-comparing Drive timestamps or forcing convert/fetch."""
     if convert_mode not in {"auto", "convert", "fetch"}:
         raise ValueError(f"不支持的 convert_mode: {convert_mode!r}（可选 auto / convert / fetch）")
 
     work = Path(work_dir).resolve()
-    local_lerobot = work / "output" / robot / backend / task / "datasets" / "lerobot"
+    local_lerobot = work / "output" / robot / backend / task / "datasets" / "lerobot" / "base"
     remote_datasets = f"{rclone_remote.rstrip('/')}/{robot}/{backend}/{task}/datasets"
 
     if convert_mode == "convert":
@@ -559,29 +560,47 @@ def _read_base_training_config(venv_python: Path, src_cfg: Path, mode: str) -> d
     return json.loads(proc.stdout.strip())
 
 
-def _write_temp_training_config(venv_python: Path, src_cfg: Path, dst_cfg: Path, mode: str, overrides: dict[str, Any]) -> None:
+def _act_training_baseline(venv_python: Path, binding: Path) -> Path:
     snippet = (
-        "import json, sys, yaml; "
-        "src, dst, mode, raw = sys.argv[1:5]; "
-        "ov = json.loads(raw); "
-        "doc = yaml.safe_load(open(src, encoding='utf-8')); "
-        "doc['training']['amp_dtype'] = ov['amp_dtype']; "
-        "doc['training']['batch_size'] = ov['batch_size']; "
-        "doc['training']['num_workers'] = ov['num_workers']; "
-        "doc['training']['prefetch_factor'] = ov['prefetch_factor']; "
-        "doc['training']['lr'] = ov['lr']; "
-        "doc['training']['lr_backbone'] = ov['lr_backbone']; "
-        "va = dict(doc['training'].get('visual_augmentation') or {}); "
-        "va['enabled'] = ov['visual_aug_enabled']; "
-        "va['camera_dropout_prob'] = ov['camera_dropout_prob']; "
-        "doc['training']['visual_augmentation'] = va; "
-        "(doc['modes'][mode].update({'steps': ov['steps']}) if ov['steps'] is not None else None); "
-        "yaml.safe_dump(doc, open(dst, 'w', encoding='utf-8'), sort_keys=False, allow_unicode=True)"
+        "import sys, yaml; "
+        "with_binding = yaml.safe_load(open(sys.argv[1], encoding='utf-8')); "
+        "print(with_binding['learning']['act']['training'])"
     )
-    subprocess.run(
-        [str(venv_python), "-c", snippet, str(src_cfg), str(dst_cfg), mode, json.dumps(overrides)],
+    value = subprocess.run(
+        [str(venv_python), "-c", snippet, str(binding)],
         check=True,
-    )
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    return (binding.parent / value).resolve(strict=True)
+
+
+def _write_training_variant(
+    recipe: Path, debug_recipes: Path, prefix: str, overlay: dict[str, Any]
+) -> Path:
+    """Write a YAML-compatible overlay at an auditable, per-launch debug path."""
+    debug_recipes.mkdir(parents=True, exist_ok=True)
+    variant = debug_recipes / f"{prefix}-{uuid4().hex}.yaml"
+    document = {"extends": os.path.relpath(recipe.resolve(), variant.parent.resolve()), **overlay}
+    with variant.open("x", encoding="utf-8") as stream:
+        json.dump(document, stream, ensure_ascii=False, indent=2, allow_nan=False)
+        stream.write("\n")
+    return variant
+
+
+def _act_training_overlay(mode: str, overrides: dict[str, Any]) -> dict[str, Any]:
+    training = {
+        key: overrides[key]
+        for key in ("amp_dtype", "batch_size", "num_workers", "prefetch_factor", "lr", "lr_backbone")
+    }
+    training["visual_augmentation"] = {
+        "enabled": overrides["visual_aug_enabled"],
+        "camera_dropout_prob": overrides["camera_dropout_prob"],
+    }
+    document = {"training": training}
+    if overrides["steps"] is not None:
+        document["modes"] = {mode: {"steps": overrides["steps"]}}
+    return document
 
 
 def run_training(
@@ -608,7 +627,8 @@ def run_training(
     """Launch ACT training with batch-based step scaling and periodic loss-curve rendering."""
     work = Path(work_dir).resolve()
     venv_python = work / ".venv" / "bin" / "python"
-    src_cfg = work / "shared" / "scenarios" / robot / backend / task / "configs" / "learning" / "act_training.yaml"
+    binding = work / "shared" / "scenarios" / robot / backend / task / "binding.yaml"
+    src_cfg = _act_training_baseline(venv_python, binding)
     probe_output = work / "output" / robot / backend / task / "debug" / "colab_probe_result.json"
 
     base_info = _read_base_training_config(venv_python, src_cfg, mode)
@@ -716,11 +736,12 @@ def run_training(
         f"visual_aug={target_aug_enabled} | camera_dropout_prob={target_cam_dropout:g}"
     )
 
-    train_args = ["bash", "learning/lerobot/scripts/train.sh"]
+    train_args = [
+        "bash", "learning/lerobot/scripts/train.sh",
+        "--robot", robot, "--backend", backend, "--task", task,
+    ]
     if needs_temp_cfg:
-        debug_dir = work / "output" / robot / backend / task / "debug"
-        debug_dir.mkdir(parents=True, exist_ok=True)
-        temp_cfg = debug_dir / "act_training_colab.yaml"
+        debug_recipes = work / "output" / robot / backend / task / "debug" / "recipes"
         overrides = {
             "amp_dtype": target_amp_dtype,
             "batch_size": target_batch_size,
@@ -732,12 +753,13 @@ def run_training(
             "camera_dropout_prob": target_cam_dropout,
             "steps": target_steps if steps_differ_from_default else None,
         }
-        _write_temp_training_config(venv_python, src_cfg, temp_cfg, mode, overrides)
-        print(f"已写入临时训练配置: {temp_cfg}")
-        train_args.extend(["--config", str(temp_cfg)])
+        variant = _write_training_variant(
+            src_cfg, debug_recipes, "act-colab", _act_training_overlay(mode, overrides)
+        )
+        print(f"已写入训练变体: {variant}")
+        train_args.extend(["--variant", str(variant)])
     else:
         print("使用方案默认训练配方。")
-        train_args.extend(["--robot", robot, "--backend", backend, "--task", task])
 
     train_args.extend(["--mode", mode, "--max-steps", str(target_steps)])
 

@@ -13,7 +13,7 @@ from typing import Any
 
 import yaml
 
-from .colab_workflow import _stream_cmd
+from .colab_workflow import _stream_cmd, _write_training_variant
 from .drive_sync import create_context, download_dataset, upload_model
 
 
@@ -128,7 +128,7 @@ def fetch_pi05_dataset(
         robot=robot, backend=backend, task=task, rclone_remote=rclone_remote, repo_root=repo_root
     )
     download_dataset(context)
-    return context.local_task_dir / "datasets/lerobot"
+    return context.local_task_dir / "datasets/lerobot/base"
 
 
 def run_pi05_cloud_training(
@@ -148,26 +148,40 @@ def run_pi05_cloud_training(
     binding = yaml.safe_load((scenario / "binding.yaml").read_text())
     recipe = scenario / binding["learning"]["pi05"]["training"]
     document = yaml.safe_load(recipe.read_text())
-    document["mode"] = mode
-    document["training"]["batch_size"] = batch_size
-    document["training"]["visual_augmentation"]["enabled"] = visual_augment
-    if sources is not None:
-        document["sources"] = sources
-    debug = repo_root / "output" / robot / backend / task / "debug/pi05-colab"
-    debug.mkdir(parents=True, exist_ok=True)
-    config_path = debug / "training.yaml"
-    config_path.write_text(yaml.safe_dump(document, sort_keys=False))
-    report_pattern = repo_root / document["logging_root"]
-    previous_reports = set(report_pattern.glob("pi05_*/report.json"))
+    task_output = repo_root / "output" / robot / backend / task
     command = [
         str(repo_root / "learning/lerobot/scripts/train.sh"),
-        "--policy-family",
-        "pi05",
-        "--config",
-        str(config_path),
-        "--mode",
-        mode,
+        "--policy-family", "pi05", "--mode", mode,
     ]
+    if sources is None:
+        overlay = {
+            "training": {
+                "batch_size": batch_size,
+                "visual_augmentation": {"enabled": visual_augment},
+            },
+        }
+        variant = _write_training_variant(
+            recipe, task_output / "debug" / "recipes", "pi05-colab", overlay
+        )
+        command.extend([
+            "--robot", robot, "--backend", backend, "--task", task, "--variant", str(variant),
+        ])
+        report_pattern = task_output / "logs" / "training"
+    else:
+        # Explicit cloud sources historically replace the entire mapping. Keep
+        # the old direct path for this opt-in; scenario variants deep-merge maps
+        # and enforce the binding's primary dataset recipe.
+        document["mode"] = mode
+        document["training"]["batch_size"] = batch_size
+        document["training"]["visual_augmentation"]["enabled"] = visual_augment
+        document["sources"] = sources
+        debug = task_output / "debug" / "pi05-colab"
+        debug.mkdir(parents=True, exist_ok=True)
+        config_path = debug / "training.yaml"
+        config_path.write_text(yaml.safe_dump(document, sort_keys=False))
+        command.extend(["--config", str(config_path)])
+        report_pattern = repo_root / document["logging_root"]
+    previous_reports = set(report_pattern.glob("pi05_*/report.json"))
     if max_steps is not None:
         command.extend(["--max-steps", str(max_steps)])
     _stream_cmd(

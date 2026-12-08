@@ -197,7 +197,7 @@ scripts/record.sh status --robot marvin --backend mujoco --task stack
 
 ### 3.2 转换数据集与训练 ACT 模型
 
-在 `lerobot` 容器内读取 `/data/marvin/mujoco/stack/datasets/raw/formal-select.json`。转换器按 `act_dataset.yaml` 的 `validation_percent` 随机抽取整局作为验证集（默认 10%，50 条合格局划分为 45 条训练和 5 条验证），划分结果写入 `/data/marvin/mujoco/stack/datasets/lerobot/manifest.json`。
+在 `lerobot` 容器内读取 `/data/marvin/mujoco/stack/datasets/raw/formal-select.json`。转换器按原始录制 ID 与 `split_seed` 的 SHA-256 阈值划分整局，验证比例为目标而非固定条数。默认写入 `/data/marvin/mujoco/stack/datasets/lerobot/base/manifest.json`；转换和训练均可用 `--dataset <name>` 选取同一命名数据集。
 
 ```bash
 scripts/convert.sh --robot marvin --backend mujoco --task stack
@@ -215,10 +215,10 @@ scripts/train.sh --robot marvin --backend mujoco --task stack --mode full
 
 ### 3.3 直接启动 Policy 推理服务
 
-在 `lerobot` 容器内启动 gRPC Policy 服务；省略 `--model` 时自动选择 `/data/marvin/mujoco/stack/models/` 下最新的 `act_*` 模型目录，也可显式指定模型目录或 `model.safetensors`：
+在 `lerobot` 容器内启动 gRPC Policy 服务。同范式只有一个完整包时自动选中；多个时用 `--latest` 或 `--model` 显式选择，后者支持场景短名、目录和 `model.safetensors`：
 
 ```bash
-scripts/serve_policy.sh --robot marvin --backend mujoco --task stack
+scripts/serve_policy.sh --robot marvin --backend mujoco --task stack --latest
 # 或显式指定模型
 scripts/serve_policy.sh --robot marvin --backend mujoco --task stack \
   --model /data/marvin/mujoco/stack/models/act_<YYYYMMDD_HHMMSS>
@@ -294,7 +294,7 @@ scripts/convert.sh --robot marvin --backend mujoco --task handover
 scripts/train.sh --robot marvin --backend mujoco --task handover --mode full
 
 # 推理：lerobot 策略服务、mujoco 后端、runtime 交互闭环
-scripts/serve_policy.sh --robot marvin --backend mujoco --task handover
+scripts/serve_policy.sh --robot marvin --backend mujoco --task handover --latest
 scripts/backend.sh --robot marvin --backend mujoco --task handover --role policy --seed 5100
 scripts/run_policy.sh -i --robot marvin --backend mujoco --task handover --seed 5100
 
