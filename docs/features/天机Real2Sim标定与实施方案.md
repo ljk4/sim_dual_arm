@@ -3,9 +3,8 @@
 本文定义实验室天机双臂平台（APEX 双臂 + 大寰 CTAG2F90-C 夹爪 + 3 路 RealSense + 4 路视触觉指垫）的 **Real2Sim 仿真对齐方案**、开工前待确认的硬件参数清单、跨端模块分工及四项定量验收门禁。
 
 > **状态区分**
-> - **当前已就位基础**：[`shared/robots/marvin/`](../../shared/robots/marvin/README.md) 7 轴双臂本体资产；[`simulation/mujoco/`](../../simulation/mujoco/README.md) 纯物理装配与结构化 `TaskObservation` 评价器；[`hardware/tianji/`](../../hardware/tianji/README.md)（APEX 双臂 TCP 9100 / UDP 9101 在线跟踪与 `forward_kinematics`、大寰 90C 夹爪 Modbus RTU 驱动、RealSense 与 4 路视触觉采集，见 [`devices.yaml`](../../hardware/tianji/configs/devices.yaml)）；[`runtime/ros2/`](../../runtime/ros2/README.md) 统一 `TargetSource` 流式护栏与 `RobotProfile.interface_digest`。
-> - **前置待确认项**：见第 2 节“待向实验室硬件同事确认清单”；确认末端 CAD 模型、指垫实测尺寸及手柄/拖动程序细节后启动阶段一代码改造。
-> - **阶段一实施目标**：完成 `marvin` 原地 Real2Sim 标定重构、5 项 RL 预留接口就位（见 [$\pi_{0.5}$、RL 与 Sim2Real 实施总计划](../todo/pi05-RL与Sim2Real实施总计划.md)）、[`hardware/tianji/`](../../hardware/tianji/README.md) ROS 2 后端与跨仿真/真机单手柄微分 IK 遥操打通，并以 `stack` 与 `handover` 双基准任务通过四项定量门禁收口。
+> - **当前已落地**：[`shared/robots/marvin/`](../../shared/robots/marvin/README.md) 422 mm 物理肩宽标定版 7 轴双臂 URDF 与 90C 软指垫解析几何；[`shared/common/python/trajectory/`](../../shared/common/python/trajectory/) 共享轨迹校验与 `braking` 核；[`simulation/mujoco/`](../../simulation/mujoco/README.md) 零 ROS 伺服步进层（`ServoDynamicsFilter`）、`30 Hz / 640×480` 三摄与通用接触力提取；[`hardware/tianji/`](../../hardware/tianji/README.md) 驱动、标定/Sys-ID 脚本与 `robot_api_msgs` ROS 2 后端（`scripts/backend.sh`）；[`runtime/ros2/`](../../runtime/ros2/README.md) 单手柄微分 IK 遥操（`scripts/teleop.sh` / `scripts/record.sh teleop`）与 Compare HUD（实测档案见 [real2sim-tianji-calibration.md](../experiments/real2sim-tianji-calibration.md)）。
+> - **待现场上电核验**：左臂 90C 反装固定指复装、首次 `--read-only` 禁用态 `0x060D` 读数、在线 `reconcile_fk.sh`、RealSense 曝光/白平衡锁定、Compare HUD 与右腕重投影复核（当前 `3.204 px`，目标 `< 3.0 px`），统一跟踪于 [待办规划索引](../todo/README.md)。
 
 ---
 
@@ -38,12 +37,9 @@
 
 ### 1.3 纯 Python 伺服步进层与单手柄微分 IK 遥操
 
-- **零 ROS 伺服步进层**：将 Sys-ID 拟合得到的双臂指令队列纯延迟 `τ_arm`、`OnlinePlanner` 带宽等效参数、APEX 单周期限幅（`max_joint_step_deg: 1.0°`）、90C 串口轮询延迟 `τ_gripper` 与重触发死区（`0.3 mm`）内聚到与 `rclpy` 完全隔离的纯 Python 步进器，使 `simulation/mujoco` ROS 后端与后续 Colab `rl_env` 执行完全一致的控制动力学。
-- **单手柄“微分 IK + 零空间肘部保持”遥操**：作为 `runtime/ros2` 的标准 `TargetSource` 实现（可先接入 `simulation/mujoco` 在 `viewer` 中调试，再零修改切至 `hardware/tianji`）：
-  - 手柄右摇杆/十字键/肩键映射为活跃臂（左臂 / 右臂 / 双臂同步平动）末端笛卡尔速度指令 `v_des ∈ R^6`，通过标定 URDF 计算 7 轴几何雅可比 `J` 的阻尼最小二乘逆，并叠加零空间投影 `(I - J^+ J) k_null (q_home - q)` 保持肘部自然构型、避开奇异与桌面碰撞；
-  - 扳机键连续控制活跃夹爪在 `[0.0, 0.090] m` 行程开合；
-  - 功能键负责切换控制臂、启停录制及人工标注 `SUCCEEDED` / `FAILED`（废弃重采）。
-- **工作站既有拖动采集程序预留**：后续迁入实验室工作站现有的“边拖边录 + 脚踏板数字输入控制”脚本时，通过独立离线适配入口把原始录制（关节位置、脚踏板事件与 3 路相机图像）规整为标准 `output/marvin/tianji/<task>/datasets/raw/` 与无损扩展版 LeRobot Parquet 契约，不破坏主链路。
+- **零 ROS 伺服步进层（已落地）**：`ServoDynamicsFilter` 将 Sys-ID 拟合得到的双臂指令队列纯延迟 `τ_arm`、`OnlinePlanner` 带宽等效参数、APEX 单周期限幅（`max_joint_step_deg: 1.0°`）、90C 串口轮询延迟 `τ_gripper` 与重触发死区（`0.3 mm`）内聚到与 `rclpy` 隔离的纯 Python 步进器，供 `simulation/mujoco` ROS 后端与 `learning/rl` `rl_env` 共用。
+- **单手柄“微分 IK + 零空间肘部保持”遥操（已落地）**：由 `shared/common/python/teleop/` 与 `runtime/ros2`（`control_node.py` / `scripts/teleop.sh`、`scripts/record.sh teleop`）提供，支持 `simulation/mujoco` 与 `hardware/tianji` 单端及 Lockstep 双端同控（按键与工作流见 [纯手柄遥操与 Real2Sim 实时对照](纯手柄遥操与Real2Sim实时对照.md) 与 [手柄遥操采集](gamepad-teleop.md)）。
+- **工作站既有拖动采集程序预留（阶段五）**：后续迁入实验室工作站现有的“边拖边录 + 脚踏板数字输入控制”脚本时，通过独立离线适配入口把原始录制（关节位置、脚踏板事件与 3 路相机图像）规整为标准 `output/marvin/tianji/<task>/datasets/raw/` 与无损扩展版 LeRobot Parquet 契约，不破坏主链路。
 
 ---
 
@@ -116,7 +112,7 @@ flowchart LR
 | 模块路径 | 核心职责与约束 |
 | :--- | :--- |
 | `shared/robots/marvin/` | 原地升级后的双臂本体 URDF、90C/支架视觉网格与碰撞规格、`marvin_rgb_joint.json`（`cam_high` / `cam_left_wrist` / `cam_right_wrist`）、`marvin_joint_position.json`（`[0.0, 0.090] m` 夹爪行程）。 |
-| `shared/common/python/trajectory/` | 从 `simulation/mujoco` 上提纯 Python 轨迹连续性检查、局部拼接覆盖与 `braking` 可刹停包络验证，供仿真后端与 `hardware/tianji` 共用。 |
+| `shared/common/python/trajectory/` | 已上提的纯 Python 轨迹连续性检查、局部拼接覆盖与 `braking` 可刹停包络验证，供仿真后端与 `hardware/tianji` 共用。 |
 | `simulation/mujoco/src/robot_backend_sim/marvin/` | 更新 `assembly.py` / `io.py` / `robot_config.py` / `scene_base.py`，暴露语义末端句柄（`tcp_site_ids`、`finger_pad_body_ids`、`pad_aperture_m`、`arm_collision_body_ids`），接入零 `rclpy` 伺服步进层，适配 `stack` / `handover` 的桌面高程、90C 抓取与三层域随机化。 |
 | `hardware/tianji/src/robot_backend_hardware/` | 提供标定与 Sys-ID 工具、预计算映射的 `cv2.remap` 去畸变和居中采集，以及暴露 `robot_api_msgs`（含 `BackendInfo.control_grid_ns`）的 ROS 2 后端节点。 |
 | `runtime/ros2/` | 基于 `BackendInfo.capabilities` 分流真机与仿真生命周期；新增跨后端单手柄微分 IK `TargetSource` 与手柄按键交互控制；在 `offline/` 预留“边拖边录 + 脚踏板”数据导入转换接口。 |
@@ -141,7 +137,7 @@ flowchart LR
 | **1. 运动学与外参精度** | 控制器 `forward_kinematics` 与 MuJoCo 法兰位姿偏差 `< 0.5 mm` 且姿态 `< 0.05°`；桌面标定板多视角闭环与 TCP 四角点触交叉校验残差 `< 2.0 mm`。 |
 | **2. 三路相机重投影对齐** | 在 `640×480` 下，以相同关节角和桌面标定物对比真机去畸变图像与 MuJoCo 渲染，原定门槛为 `< 3 px`。阶段一采用留存标定数据优化后的候选，右腕独立复验最大逐点误差为 `3.204 px`，该项未达门槛。[阶段一验收记录](../todo/pi05-RL与Sim2Real实施总计划.md#12-总进度跟踪表每完成一阶段同步勾选与记录分支证据) |
 | **3. 伺服与夹爪动态对齐** | 同一安全测试轨迹在真机与仿真下执行时，双臂关节角相位延迟差 `< 10 ms`、稳态与动态跟踪 RMSE 对齐，90C 开合时机一致，全程不触发 `0xFF73` / `0xE001`。 |
-| **4. 双任务与真机闭环** | 校准后的 `marvin/mujoco/{stack,handover}` 通过 `AGENTS.md §3.5` 四步全链路审查；`marvin/tianji/{stack,handover}` 在 `runtime` 下跑通单手柄微分 IK 遥操录制与仿真训练 ACT 策略真机闭环推理。 |
+| **4. 双任务与真机闭环** | 校准后的 `marvin/mujoco/{stack,handover}` 按需通过 `AGENTS.md §3.5` 四步参考流程（常规合入门禁见 `§3.4`）；`marvin/tianji/{stack,handover}` 在 `runtime` 下跑通单手柄微分 IK 遥操录制与真机策略闭环推理。 |
 
 ---
 

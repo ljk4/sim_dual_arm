@@ -9,7 +9,7 @@
 
 ## 执行方式
 
-从仓库根目录将当前检出的源码和测试送入容器内的临时目录，再用该端的 `scripts/test.sh` 执行。按用例依赖选择 `mujoco`、`runtime`、`lerobot` 或 `tianji`。下面以 MuJoCo 仿真场景测试为例。
+从仓库根目录将当前检出的源码和测试送入容器内的临时目录，再用该端的 `scripts/test.sh` 执行。按用例依赖选择 `mujoco`、`runtime`、`lerobot`、`rl`（如 `tests/unit/rl/`）或 `tianji`。下面以 MuJoCo 仿真场景测试为例。
 
 ```bash
 test_env=mujoco

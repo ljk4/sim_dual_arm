@@ -12,15 +12,18 @@ Marvin 固定根双臂方案：左手抓取物块、空中交接给右手、再�
 | `configs/simulation/scene/marvin_handover.yaml` | 机器人装配选择、任务环境、执行器/复位数值和相机安装 |
 | `configs/simulation/backend/backend_marvin_teacher.yaml` | 任务插件与 Teacher 后端（`task_type: handover`、`task_mode: teacher`），启用分割质量计数 |
 | `configs/simulation/backend/backend_marvin_policy.yaml` | Policy 推理后端（`task_mode: inference`），运行同一物理评价 |
+| `configs/simulation/backend/backend_handover_teleop.yaml` | 手柄遥操仿真后端配方 |
 | `configs/simulation/scene/marvin_handover_task.yaml` | 阶段门禁、终态评价、180 s 执行预算、Teacher 时钟与容量 |
 | `configs/simulation/scene/marvin_handover_task_inference.yaml` | 完整任务推理评价：Teacher 关闭、180 s 仿真 / 420 s 墙钟、同一门禁与成功判定 |
 | `configs/simulation/scene/handover_paths.yaml` | 任务目标、抓持点、接近/退避位、协调抬升、执行时长与诊断阈值 |
 | `configs/runtime/teacher_collect.yaml` | runtime Teacher 采集配方（180 s 任务预算、能力标识） |
 | `configs/runtime/policy_eval.yaml` | runtime Policy 执行配方（180 s 任务预算、1 s 停止余量、420 s 墙钟） |
-| `configs/learning/act_dataset.yaml` | 正式数据转换，50 条合格局，随机抽取 10% 作为验证集 |
-| `configs/learning/act_training.yaml` | ACT full 5000 步、训练日志与模型路径 |
-| `configs/learning/policy.yaml` | ACT Policy 服务；首轮关闭时间融合，为 `left_joint7` 与两夹爪配置逐轴修正额度 |
-| `configs/runtime/handover_campaign.yaml` | 正式采集预算（50 条 / 最多 100 次尝试）、种子、台账、阶段质量规则、导出标签上限与独立路径 |
+| `configs/runtime/evaluation.yaml` | 离线/批量评估配置 |
+| `configs/learning/act_dataset.yaml` | 正式数据转换（`fps: 30`，按原始录制 ID 的 SHA-256 与 `validation_percent: 10` 整局划分） |
+| `configs/learning/act_sample_filter.yaml` | `full` 模式训练期静止锚点过滤规则 |
+| `configs/learning/act_training.yaml` | ACT 训练配方（默认 `mode: smoke` 128 步、`overfit` 500 步、`full` 20000 步） |
+| `configs/learning/policy.yaml` | ACT Policy 服务（默认 `model.preprocess.mask_cameras: []`、`model.postprocess: []`，含逐轴 `max_prediction_corrections` 修正额度） |
+| `configs/runtime/handover_campaign.yaml` | 采集起始种子（pilot `3100` / formal `4100`）、磁盘余量门槛、台账、阶段质量规则、导出标签上限（`max_labels: 2100`）与独立路径 |
 | `../../../../robots/marvin/extensions/ros/marvin_teacher_api_msgs/` | Marvin 共享 60×16 Teacher IDL、能力标识与包构建文件 |
 | `../../../../robots/marvin/profiles/control/marvin_control.yaml` | 16 维控制轴、跟踪容差、停止与接触参数 |
 | `profiles/control/marvin_stream.yaml` | 连续块流的提前量、观测年龄与超时 |
@@ -41,49 +44,24 @@ Marvin 原始 URDF/STL 位于 [`shared/robots/marvin/`](../../../../robots/marvi
 
 ## 操作入口
 
-使用 `--robot marvin --backend mujoco --task handover` 选择本方案，或用 `--config` 指定配方：
+使用 `--robot marvin --backend mujoco --task handover`（可配 `--variant <name|path>`）选择本方案；完整参数说明、录制模式与交互循环见 [脚本入口与使用指南](../../../../../docs/features/脚本入口与使用指南.md)（产物位于 `output/marvin/mujoco/handover/`，命名数据集默认 `datasets/lerobot/base/`，模型目录为 `models/<arch>_<YYYYMMDD_HHMMSS>[_<tag>][_<ckpt>]/`）：
 
 ```bash
-# mujoco 容器：启动 Teacher 后端
-scripts/backend.sh --robot marvin --backend mujoco --task handover --role teacher \
-  --seed 0 --run-id teacher-backend
+# 采数：mujoco teacher 后端 + runtime 试采 / 宿主机并行正式采集
+scripts/backend.sh --robot marvin --backend mujoco --task handover --role teacher --seed 0 --run-id teacher-backend
+scripts/record.sh teacher --robot marvin --backend mujoco --task handover --purpose pilot --episodes 1 --max-failures 1
+./record_parallel.sh --robot marvin --backend mujoco --task handover --purpose formal --target-episodes 50 --workers auto
 
-# runtime 容器：试采与查看状态
-scripts/record.sh teacher --robot marvin --backend mujoco --task handover \
-  --purpose pilot --episodes 1 --max-failures 1
-scripts/record.sh status --robot marvin --backend mujoco --task handover
-
-# 宿主机项目根目录：并行补足 50 条正式数据
-./record_parallel.sh --robot marvin --backend mujoco --task handover \
-  --purpose formal --target-episodes 50 --workers auto
-```
-
-正式采集达到 campaign 目标时，Runtime 将有序合格局写入 `output/marvin/mujoco/handover/datasets/raw/formal-select.json`。
-
-```bash
-# lerobot 容器：转换正式数据（45/5），训练 5000 步
+# 转换与训练（lerobot 容器，full 模式默认 20000 步）
 scripts/convert.sh --robot marvin --backend mujoco --task handover
 scripts/train.sh --robot marvin --backend mujoco --task handover --mode full
-```
 
-训练将 `model.safetensors` 与 `training_args.yaml` 写入 `output/marvin/mujoco/handover/models/act_<时间戳>/`。
-
-```bash
-# lerobot 容器：从 models/ 选择最新模型，可用 --model 指定目录
-scripts/serve_policy.sh --robot marvin --backend mujoco --task handover
-
-# mujoco 容器：推理后端（不使用 Teacher）
-scripts/backend.sh --robot marvin --backend mujoco --task handover --role policy \
-  --seed 5100 --run-id policy-backend
-
-# runtime 容器：交互式一局或非交互式单局
+# 推理与批量汇总（多模型并存时须显式传 --latest 或 --model）
+scripts/serve_policy.sh --robot marvin --backend mujoco --task handover --latest
+scripts/backend.sh --robot marvin --backend mujoco --task handover --role policy --seed 5100
 scripts/run_policy.sh -i --robot marvin --backend mujoco --task handover --seed 5100
-scripts/run_policy.sh --robot marvin --backend mujoco --task handover \
-  --seed 5100 --run-id policy-run
-
-# 宿主机根目录：批量评估
-./eval_parallel.sh --robot marvin --backend mujoco --task handover \
-  --episodes 10 --seed-start 5100
+./eval_parallel.sh --robot marvin --backend mujoco --task handover --episodes 10 --seed-start 5100 --workers auto
+./eval_summary.sh --robot marvin --backend mujoco --task handover --output-format markdown
 ```
 
-目录导航：[公共层与方案绑定](../../../../README.md) · [根 README](../../../../../README.md)
+目录导航：[公共层与方案绑定](../../../../README.md) · [根 README](../../../../../README.md) · [脚本入口与使用指南](../../../../../docs/features/脚本入口与使用指南.md)

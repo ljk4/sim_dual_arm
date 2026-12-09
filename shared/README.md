@@ -8,16 +8,19 @@
 shared/
 ├── common/
 │   ├── interfaces/      # 公共接口约束：Policy Protobuf、ROS 2 IDL、JSON Schema
-│   ├── python/          # 公共 Python 包：contracts、ros_support、trajectory、run_logging
+│   ├── python/          # 公共 Python 包：contracts、dataset_io、policy_serving、ros_support、run_logging、teleop、trajectory
 │   └── tools/           # 容器环境、SDK 构建、测试、binding 校验、边界检查与宿主机并行编排
 ├── robots/
 │   └── marvin/          # 机器人本体资产：URDF、meshes、共享 profiles 与扩展 ROS IDL（marvin_teacher_api_msgs）
 └── scenarios/
     ├── _template/       # 新方案说明与不可直接运行的 binding.example.yaml
     └── marvin/
-        └── mujoco/
-            ├── stack/    # 实例：Marvin + MuJoCo 单臂堆叠
-            └── handover/ # 实例：Marvin + MuJoCo 抓取—空中交接—入箱
+        ├── mujoco/
+        │   ├── stack/    # 实例：Marvin + MuJoCo 单臂堆叠
+        │   └── handover/ # 实例：Marvin + MuJoCo 抓取—空中交接—入箱
+        └── tianji/
+            ├── stack/    # 实例：Marvin + TianJi 真机单臂堆叠
+            └── handover/ # 实例：Marvin + TianJi 真机交接
 ```
 
 | 层 | 回答的问题 | 不承担 |

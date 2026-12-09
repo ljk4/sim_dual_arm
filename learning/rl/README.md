@@ -2,6 +2,15 @@
 
 纯 Python 特权 Teacher 通过 Gymnasium 环境直连 MuJoCo，使用 TorchRL / TensorDict PPO 和 mink IK。Actor 的双臂笛卡尔增量在各环境进程内转换为16维绝对 SI 目标，由已有 RobotIO / ServoDynamicsFilter 步进。物体、TCP、接触力和奖励共享一次结构化 TaskObservation。
 
+## 目录结构
+
+| 目录 | 说明 |
+| :--- | :--- |
+| `src/dual_arm_rl/` | RL 核心包（`cli.py`、`ppo.py`、`bc_ppo.py`、`env_factory.py`、`teacher.py`、`collector.py`、`collection.py`、`export.py`） |
+| `scripts/` | 容器内单职责脚本：`train.sh`、`collect.sh`、`test.sh` |
+| `configs/` | 容器环境配置 |
+| `docker/` | `Dockerfile`、`docker-compose.yml`（默认 CPU）与 `egl.compose.yml`（`RL_EGL=1` 启用 NVIDIA EGL） |
+
 宿主机显式构建并进入独立环境：
 
 ```bash

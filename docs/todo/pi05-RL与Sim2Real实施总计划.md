@@ -12,7 +12,7 @@
 
 ### 1.1 已就位基线（当前 `main`）
 
-- **四维正交解耦骨架**：`shared/robots/marvin/` 本体资产、`shared/scenarios/<robot>/<backend>/<task>/` 三层方案绑定、`output/<robot>/<backend>/<task>/{datasets,models,logs,debug}/` 产物隔离、`./env.sh` 四容器（`runtime`、`mujoco`、`lerobot`、`tianji`）。
+- **四维正交解耦骨架**：`shared/robots/marvin/` 本体资产、`shared/scenarios/<robot>/<backend>/<task>/` 三层方案绑定、`output/<robot>/<backend>/<task>/{datasets,models,logs,debug}/` 产物隔离、`./env.sh` 五容器（`runtime`、`mujoco`、`lerobot`、`rl`、`tianji`）。
 - **天机 Real2Sim 几何与伺服对齐**：422 mm 物理肩宽 URDF、FK 对账 `< 0.004 mm`、90C 四连杆 + 软指垫解析几何、3 路 RealSense（`cam_high`、`cam_left_wrist`、`cam_right_wrist`）`cv2.remap` 去畸变居中重投影、双臂/夹爪 Sys-ID 伺服延迟步进层（`ServoDynamicsFilter`）、Mirror/Lockstep/Compare HUD 实时对照。已采用用户接受的标定候选；右腕独立复验为 `3.204 px`，原 `<3 px` 门槛未通过，处置见 §1.2（实测档案见 [real2sim-tianji-calibration.md](../experiments/real2sim-tianji-calibration.md) 与 [纯手柄遥操与Real2Sim实时对照.md](../features/纯手柄遥操与Real2Sim实时对照.md)）。
 - **现有策略与源码资产**：公共 `policy_serving`、多槽位 binding、无损 PNG Parquet、ACT 与 Pi05 离线服务及短训底座已通过工程验收；受保护离线源码 [`third_party/src/lerobot-act-v0.6.1/`](../../third_party/src/lerobot-act-v0.6.1/src/lerobot/policies/pi05/configuration_pi05.py) 已内置完整 PyTorch 版 `pi05`（流匹配、相对动作、`QUANTILES` 归一化、`224×224`、`RTCConfig`）；[`policy.proto`](../../shared/common/interfaces/policy/policy.proto) 已包含 `Observation.task_text` 与 `JPEG_RGB8` / `PNG_RGB8` 编码枚举；[`rendering.py`](../../simulation/mujoco/src/robot_backend_sim/common/render/rendering.py) 已内置 `render_segmentation`。
 
@@ -20,10 +20,10 @@
 
 | 阶段 | 核心目标 | 建议开发分支 | 状态 |
 | :--- | :--- | :--- | :--- |
-| **阶段一** | 机器人级通用底座：光照/阴影修复 + 木纹/背景墙/分割实景背景合成 + 全仓 `30 Hz / 640×480` 升级 + 三层 DR + 通用双指接触力提取 | `dev/sim-visual-30hz-640x480` | `[x] 开发与规范验收已确认，已合入 `main` |
-| **阶段二** | 公共 `policy_serving` 上提 + 多槽位 `binding` + 扩展无损 Parquet + 内置 LeRobot `pi05` 适配、跨机 gRPC 推理与 Sim-Real Co-training 管线 | `dev/lerobot-pi05-serving-cotrain` | `[x]` 工程开发与规范验收已确认；§6 延期项独立验收 |
-| **阶段三** | 零 ROS `rl_env` + `learning/rl/` + 特权 RL 更新、部署与通用并行 EGL 采数/无损导出短 smoke | `dev/rl-teacher-contact-task` | `[x]` 工程开发与规范验收已确认，已合入 main；合格 RL pilot 与完整训练归 §6.2 |
-| **阶段四** | 真机通用硬件/标定 + 遥操录制与导出入口 + Co-training 部署和四步漏斗工具链 | `dev/tianji-pi05-sim2real` | `[ ]` M1～M4 离线工程与规范验收已确认，已合入 `main`；现场硬件项（左爪复装、在线 FK、90C 禁用态 `0x060D` 只读核验、RealSense 锁定、Compare HUD / 右腕 3.204 px）待上电验收，正式采数/训练/闭环归 §6 |
+| **阶段一** | 机器人级通用底座：光照/阴影修复 + 木纹/背景墙/分割实景背景合成 + 全仓 `30 Hz / 640×480` 升级 + 三层 DR + 通用双指接触力提取 | `dev/sim-visual-30hz-640x480` | `[x]` 开发与规范验收已确认，已合入 `main`（`e47c9c9`） |
+| **阶段二** | 公共 `policy_serving` 上提 + 多槽位 `binding` + 扩展无损 Parquet + 内置 LeRobot `pi05` 适配、跨机 gRPC 推理与 Sim-Real Co-training 管线 | `dev/lerobot-pi05-serving-cotrain` | `[x]` 工程开发与规范验收已确认，已合入 `main`（`81bcdd1`）；§6 延期项独立验收 |
+| **阶段三** | 零 ROS `rl_env` + `learning/rl/` + 特权 RL 更新、部署与通用并行 EGL 采数/无损导出短 smoke | `dev/rl-teacher-contact-task` | `[x]` 工程开发与规范验收已确认，已合入 `main`（`3b0c561`）；合格 RL pilot 与完整训练归 §6.2 |
+| **阶段四** | 真机通用硬件/标定 + 遥操录制与导出入口 + Co-training 部署和四步漏斗工具链 | `dev/tianji-pi05-sim2real` | `[ ]` M1～M4 离线工程与规范验收已确认，已合入 `main`（`7249882`）；现场硬件项（左爪复装、在线 FK、90C 禁用态 `0x060D` 只读核验、RealSense 锁定、Compare HUD / 右腕 3.204 px）待上电验收，正式采数/训练/闭环归 §6 |
 | **阶段五（后续扩展）** | 独立视觉 RL 策略、宏步残差后训练器、真机 4 路视触觉转通用接触力融合、工作站“边拖边录 + 脚踏板”采集导入 | 按子主题独立立项 | `[ ] 规划预留` |
 
 **阶段一验收记录（2026-12-04）**
@@ -55,7 +55,7 @@
 
 ### 1.3 并行独立立项
 
-- [x] [实验多版本与推理链路组织方案](实验多版本与推理链路组织方案.md)：全 4 期已完成并合入 main（第 1～3 期 `350387b`、`dc978b4`、`22bcdf9`；第 4 期已完成离线专项与双批次 GPU 真渲染 `eval_parallel.sh` + `eval_summary.sh` 血缘反查验收）。覆盖配置与数据/模型变体、相机子集与策略后处理、Runtime 录制/归位/交互循环，以及批量评测扩展与本地对照汇总。
+- [x] [实验多版本与推理链路组织方案](实验多版本与推理链路组织方案.md)：全 4 期已完成并合入 `main`（第 1～4 期依次为 `350387b`、`dc978b4`、`22bcdf9`、`4dcae87`；另 `7168f79` 将 `AGENTS.md §3.5` 双任务四步闭环调整为按需参考）。覆盖配置与数据/模型变体、相机子集与策略后处理、Runtime 录制/归位/交互循环，以及批量评测扩展与本地对照汇总。当前暂停点与待推送/上电/§6 清单见 [待办规划索引](README.md)。
 
 ---
 
@@ -70,7 +70,7 @@
 | **5. $\pi_{0.5}$ 底座与离线边界** | 直接复用 [`third_party/src/lerobot-act-v0.6.1/`](../../third_party/src/lerobot-act-v0.6.1/src/lerobot/policies/pi05/configuration_pi05.py) 内置 PyTorch `pi05`。预训练权重（`pi05_base`）与 PaliGemma tokenizer 预先离线存放在 `third_party/weights/`，代码严格以本地路径离线加载（`local_files_only=True`），严禁联网自动下载兜底。 |
 | **6. 跨端动作与控制契约** | 跨端 [`policy.proto`](../../shared/common/interfaces/policy/policy.proto) 维持 16 维物理绝对 `joint_position` 动作块，透传 `Observation.task_text` 并启用可选 `JPEG_RGB8` / `PNG_RGB8` 压缩。`Pi05Adapter` 内部采用 **`chunk_size=50`**（30 Hz 下约 `1.67 s`）、**相对关节增量**（`use_relative_actions=true`，`relative_exclude_joints=["left_gripper_width", "right_gripper_width"]`）、`QUANTILES` 归一化、`224×224` `resize_with_pad`，预留 `RTCConfig` 开关。 |
 | **7. RL 三位一体与主线优先级** | 新建独立学习端 `learning/rl/`（基于 `TorchRL` + `TensorDict`，`./env.sh` 注册 `rl` 容器）。先实现 **角色一（RL-as-Teacher 特权自动示教与并行采数）** 的接口与短 smoke，再按已选子主题实现 **角色二（独立视觉 RL 策略）** 与 **角色三（宏步残差后训练器）**；Colab 完整收敛训练与规模化采数在 §6 统一执行。 |
-| **8. 公共策略服务与多范式绑定** | 将 `PolicyService`、`ChunkedPolicyPipeline` 与 `PolicyModelAdapter` 上提至 `shared/common/python/policy_serving/`，供 `lerobot`（ACT / $\pi_{0.5}$）、`rl` 与未来 VLA 共用。`binding.yaml` 升级支持按范式命名的多槽位字典（`learning.act`、`learning.pi05`、`learning.rl`，在线 RL 槽位不强依赖前置 `dataset`），产物平级归入 `models/<范式前缀>_<YYYYMMDD_HHMMSS>/`（`act_*`、`pi05_*`、`rl_*`、`act_post_*`）。 |
+| **8. 公共策略服务与多范式绑定** | 将 `PolicyService`、`ChunkedPolicyPipeline` 与 `PolicyModelAdapter` 上提至 `shared/common/python/policy_serving/`，供 `lerobot`（ACT / $\pi_{0.5}$）、`rl` 与未来 VLA 共用。`binding.yaml` 升级支持按范式命名的多槽位字典（`learning.act`、`learning.pi05`、`learning.rl`，在线 RL 槽位不强依赖前置 `dataset`），产物平级归入 `models/<范式前缀>_<YYYYMMDD_HHMMSS>[_<tag>][_<ckpt>]/`（`act_*`、`pi05_*`、`rl_*`、`act_post_*`）。 |
 | **9. 统一无损数据集契约** | 扩展版 LeRobot Parquet 分片作为唯一权威数据集格式：支持内嵌**无损 PNG 字节列**（256 MB 分片、像素 100% 无损），统一写入 `observation.state`、`observation.velocity`、`action`、**双臂末端 EE 6D 位姿**、`task` 自然语言指令、`reward` / `done` 以及可选通用接触力诊断列，既可直接供 ACT / $\pi_{0.5}$ / RL 消费，也可通过 `pyarrow` 无损转换为任意外部 VLA 格式。 |
 | **10. 算力部署与微调范式** | 工作站现有 GPU 环境可执行短 smoke 和 `PolicyService` 推理；完整训练与正式 Sim-Real 效果验证在 §6 统一安排。`runtime` 优先经局域网连接；跨机尾延迟暂不能收敛时，可先将 `runtime`、仿真后端和策略服务放在工作站同机完成工程验收，并把跨机限制登记到 §6。Colab 恢复后按实测耗时选择固定版本资产直接下载、已有缓存或 Drive，训练/推理仍保持离线加载。 |
 

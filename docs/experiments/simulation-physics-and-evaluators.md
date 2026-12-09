@@ -35,16 +35,16 @@
 
 ---
 
-## 3. 堆叠任务（`marvin_sim/stack`）评价器关键修复
+## 3. 堆叠任务（`marvin/mujoco/stack`）评价器关键修复
 
 ### 3.1 目标局部坐标系 XY 支撑投影（B02）
 
-- **问题根因**：`tasks/stack/evaluator.py::_support_xy_error` 在计算源方块中心相对目标方块顶面的水平越界量（XY over-edge）时，误用了 `R @ delta` 而非转置矩阵，导致当目标方块存在绕 Z 轴旋转（Yaw $\neq 0^\circ$）时水平投影计算错误（例如目标块旋转 $10^\circ$、局部偏移 `(0.027, 0.027)` 时，真实越界为 `-0.001 m` 在界内，旧公式算得 `+0.0066 m` 误判出界）。
+- **问题根因**：`simulation/mujoco/src/robot_backend_sim/marvin/stack/evaluator.py::_support_xy_error` 在计算源方块中心相对目标方块顶面的水平越界量（XY over-edge）时，误用了 `R @ delta` 而非转置矩阵，导致当目标方块存在绕 Z 轴旋转（Yaw $\neq 0^\circ$）时水平投影计算错误（例如目标块旋转 $10^\circ$、局部偏移 `(0.027, 0.027)` 时，真实越界为 `-0.001 m` 在界内，旧公式算得 `+0.0066 m` 误判出界）。
 - **修复标准**：使用 **`R.T @ delta`** 将世界系位置差严格投影到目标方块的局部坐标系，再与半尺寸及 `support_xy_margin_m` 比较；同时保持源块与目标块的独立倾角（upright）约束不变。
 
 ---
 
-## 4. 交接任务（`marvin_handover`）评价器关键修复
+## 4. 交接任务（`marvin/mujoco/handover`）评价器关键修复
 
 ### 4.1 箱底支撑按真实 `box_bottom` Geom 判定（B05）
 
@@ -53,7 +53,7 @@
 
 ### 4.2 空中交接纯物理事件序状态机（B03）
 
-无论运行 Teacher 还是 Policy（`steps=()`），`marvin_sim/handover/evaluator.py` 均通过独立于名义步骤的 `_SequenceFact` 状态机验证真实空中交接顺序（短去抖 `gates.stable_duration_s = 0.08 s`），严禁“直接单手把物块放入箱底即判成功”：
+无论运行 Teacher 还是 Policy（`steps=()`），`simulation/mujoco/src/robot_backend_sim/marvin/handover/evaluator.py` 均通过独立于名义步骤的 `_SequenceFact` 状态机验证真实空中交接顺序（短去抖 `gates.stable_duration_s = 0.08 s`），严禁“直接单手把物块放入箱底即判成功”：
 
 1. **左手空中独持（`left_airborne_stable`）**：左手双指有效接触持物、右手未持物、物块离桌达到 `lift_height_m` 且无任何外部支撑，连续满足 `gates.stable_duration_s`（`0.08 s`）。
 2. **双手空中共持（`dual_airborne_stable`）**：在完成左独持证明后，左右手双指同时有效持物且无任何外部支撑，连续满足 `0.08 s`。

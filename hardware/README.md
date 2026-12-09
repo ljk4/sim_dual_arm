@@ -1,6 +1,6 @@
 # 真机硬件接口边界（Hardware）
 
-本目录定义真机驱动的接入边界。[天机设备后端](tianji/README.md)提供天机双臂、夹爪和相机的独立实现、设备配置与 Docker 环境。现有完整工作流运行于 MuJoCo；真机 Robot API 适配、执行调度与采集入口待接入。
+本目录定义真机驱动的接入边界。[天机设备后端](tianji/README.md)已提供天机双臂、夹爪和相机驱动、设备配置、标定/Sys-ID 脚本、`robot_api_msgs` ROS 2 后端（`scripts/backend.sh`、`ros_backend.py`、`execution.py`、`robot_io.py`）与 `tianji` Docker 环境，支持纯手柄遥操、Mirror/Lockstep 对照与 `scripts/record.sh teleop` 单路录制；现场上电核验与正式策略闭环详见 [待办规划索引](../docs/todo/README.md)。
 
 ## 端间产出和消费
 
@@ -28,19 +28,19 @@
 
 ## Runtime 分层方案
 
-ROS 2 Runtime 的主包提供公共运行能力。`dual_arm_runtime/simulation/` 提供仿真任务和 Teacher 支持。真机示教与验收将在有实际后端时接入同一 Robot API。
+ROS 2 Runtime 的主包提供公共运行能力。`dual_arm_runtime/simulation/` 提供仿真任务和 Teacher 支持；真机遥操录制（`scripts/record.sh teleop`）与纯手柄控制（`scripts/teleop.sh`）已接入同一 Robot API，正式真机策略闭环按总计划 §6 推进。
 
 | 模块 | 输入和产出 |
 | --- | --- |
 | 公共运行层 | 根据 Profile 和能力接入后端，管理时钟上下文、租约、观测同步和 episode。通过 gRPC 获取策略目标，负责选窗、轨迹生成、提交和反馈管理。保存 MCAP，执行图像齐全、观测对齐、可解码性和执行证据检查。 |
 | 仿真运行层 | 调用仿真复位、Teacher、任务生命周期。从仿真状态和分割日志生成任务与可见性验收结果。宿主机批采入口启动和回收独立后端，仿真运行层消费批次配置。 |
-| 真机运行层 | 从操作者或遥操作接收示教及开始、结束信号，组织单台机器的 episode。任务验收消费人工确认或外部感知结果。设备通信、控制循环、硬限位、看门狗与停止由 `hardware/` 中的执行后端负责。 |
+| 真机运行层 | 已通过 `hardware/tianji` 接入 `robot_api_msgs`（`scripts/backend.sh`）、`teleop.sh` 与 `record.sh teleop`；设备通信、控制循环、硬限位、看门狗与停止由 `hardware/` 中的执行后端负责。 |
 
 ## 轨迹生成与执行边界
 
 Policy 和 Teacher 共用同一提交路径。Runtime 选窗后，从继承的交接位置和速度生成受限的分段多项式，用 `SubmitFollower` 提交原始窗口、锚点和 `ReferenceSegment` 系数。Learning 通过 gRPC 输出相对于观测时间的目标点。
 
-执行后端校验租约、上下文、位置和速度连续性、连续位置/速度/加速度限制、全窗偏差及端点制动条件。通过后按本地时钟采样生效系数，并发布 `FollowerReference`、控制事件和实测反馈。超时、失联或跟踪失效时由后端安全停止。导出按生效参考及开始、退役和制动事件生成 `observation + 50 ms` 的动作标签。
+执行后端校验租约、上下文、位置和速度连续性、连续位置/速度/加速度限制、全窗偏差及端点制动条件。通过后按本地时钟采样生效系数，并发布 `FollowerReference`、控制事件和实测反馈。超时、失联或跟踪失效时由后端安全停止。导出按生效参考及开始、退役和制动事件生成 `observation + action_period_ns`（当前 `30 Hz` 基线为 `33.33 ms`）的动作标签。
 
 ## 接入准则
 

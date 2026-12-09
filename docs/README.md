@@ -9,7 +9,7 @@
 | [features/](features/README.md) | 核心功能设计、跨模块协作流程与扩展演进说明 | 一个主题一篇，与当前代码实现保持同步 |
 | [todo/](todo/README.md) | 当前活跃的跨阶段架构规划、实施总计划与进度跟踪 | 统一收口未落地规划，完成后沉淀至 `features/` 与 `experiments/` |
 | [experiments/](experiments/README.md) | 关键实验对比、问题定位与可复用的工程经验 | 经确认后收录，保留实验条件、证据路径与适用边界 |
-| [colab/](colab/train_act_colab.ipynb) · [RL Notebook](colab/train_rl_colab.ipynb) | Google Colab 无 Docker 学习端环境配置脚本、大内存数据转换与训练 Notebook | 与 [LeRobot 学习端](../learning/lerobot/README.md) 和 [RL 学习端](../learning/rl/README.md) 环境约定保持同步 |
+| [colab/](colab/train_act_colab.ipynb) · [Pi05 Notebook](colab/train_pi05_colab.ipynb) · [RL Notebook](colab/train_rl_colab.ipynb) · [Drive 同步](colab/sync_drive_rclone.ipynb) | Google Colab 无 Docker 学习端环境配置脚本、大内存数据转换、训练与 Drive 同步 Notebook | 与 [LeRobot 学习端](../learning/lerobot/README.md) 和 [RL 学习端](../learning/rl/README.md) 环境约定保持同步 |
 
 ## 阅读建议
 

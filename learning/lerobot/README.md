@@ -6,7 +6,7 @@
 
 | 目录 / 文件 | 说明 |
 | :--- | :--- |
-| `src/dual_arm_learning/` | 学习端 Python 包，包含 `dataset/`（数据转换）、`training/`（ACT 训练与通用数据工具）、`pi05_training.py`（Pi05 混采训练）与 `adapters/`（模型适配器）；`policy_cli.py` 与 `policy_config.py` 负责服务入口、模型加载与部署配置 |
+| `src/dual_arm_learning/` | 学习端 Python 包，包含 `dataset/`（数据转换）、`dataset_recipe.py`（多源/变换配方）、`training/`（ACT 训练与通用数据工具）、`pi05_training.py`、`pi05_package.py` 与 `adapters/`（模型适配器）；`cli.py`、`policy_cli.py`、`policy_config.py` 与 `scenario.py` 负责 CLI、方案变体、模型加载与服务入口 |
 | [`shared/common/python/policy_serving/`](../../shared/common/python/policy_serving/) | 算法无关的公共 gRPC 策略服务、动作块流水线、逐轴安全准入与时间融合；学习端将模型适配器注入公共服务 |
 | `configs/` | 容器环境配置 `container.env` |
 | `docker/` | `Dockerfile`、[`docker-compose.yml`](docker/docker-compose.yml)（`network_mode: host`）与 [`learning-source.json`](docker/learning-source.json)（固定 LeRobot 版本、Python 版本与基础镜像声明） |
@@ -23,7 +23,7 @@
 ./env.sh lerobot
 ```
 
-在 `lerobot` 容器内执行，使用 `--robot <robot> --backend <backend> --task <task>` 或 `--config <recipe>` 选择配方。训练模式、步数上限、模型路径和设备等常用设置有专用参数，其余参数在对应配方中修改：
+在 `lerobot` 容器内执行，使用 `--robot <robot> --backend <backend> --task <task>`（可配 `--variant <name|path>` 叠加单层 `extends` 变体）或 `--config <recipe>` 选择配方。完整参数说明统一见 [脚本入口与使用指南](../../docs/features/脚本入口与使用指南.md)：
 
 - `scripts/convert.sh`：将合格采集数据转换为内嵌无损 PNG 的训练/验证 LeRobot Parquet 数据集，单片上限为 256 MiB（输出到 `output/<robot>/<backend>/<task>/datasets/lerobot/<name>/`，默认 `base`）。
   `--dataset <name>` 与转换的 `--output-root`、训练的 `--data-root` 分别互斥。显式 `--config` 的命名选择位于所配数据目录的同级；多源 Pi05 在 YAML 逐源指定目录，不接受单个 `--dataset`。
@@ -38,7 +38,8 @@
 
 数据集包含三路 RGB、16 维 `observation.state` / `observation.velocity`、16 维绝对 SI `action`、双臂 `observation.ee_pose`、`task` 文本与 `reward` / `done`。EE 为使用同一 URDF 与 TCP 配置、由测得关节位置计算的根坐标系 `xyz + rotvec`，每臂 6 维。`done` 按 `label_time` 对齐录包中的 `TaskState.terminal`；跨过首个成功任务状态的标签 `reward=1`，其余为 `0`。缺少图像、关节、运动学或任务状态来源时拒绝转换。
 
-时间变换配方：
+多源与有序变换配方（`sources` / `source_domain` / `max_episodes` / `apply_transforms_to_validation` / `transforms`，支持 `camera_subset`、`trim_static_physical`、`temporal_resample`（`uniform_downsample` / `adaptive_slow`）与 `action_align`）：
+- `camera_subset`、`uniform_downsample` 与 `action_align` 对 train/validation 两侧生效；`trim_static_physical` 与 `adaptive_slow` 默认仅作用于训练集（可通过 `apply_transforms_to_validation: true` 开启验证集变换）；派生产物不能复用 Real v2 凭据。
 - `temporal_resample/adaptive_slow` 的 `control_constraints` 可内联或指向 YAML，格式均为 `{max_step_si: {<轴名>: <正数>}}`。必须覆盖 profile 全部轴，旋转轴用 rad、线性轴用 m。这是相邻保留锚点的位移限制，不是 `marvin_control.yaml` 的控制器加速度/容差配置。
 - `action_align` 用观测时间加 `action_lead_ns` 精确查找已有动作标签，不做取整、就近替代或插值。名义 30 Hz 的 33,333,333 ns 在 100 Hz 控制网格上可能实际为 30/40 ms，在 500 Hz 上可能为 32/34 ms，不能直接用名义值做精确重对齐。若原始动作已按采集相邻帧对齐，可省略该变换；要重对齐，先核对录制时钟上存在所需偏移。
 - 仅裁剪相机不改变动作时钟；样本过滤仍严格检查相邻采集节拍。
@@ -182,9 +183,10 @@ bash learning/lerobot/scripts/serve_policy.sh --robot marvin --backend mujoco --
    scripts/run_policy.sh -i --robot marvin --backend mujoco --task stack \
      --seed 20000
 
-   # 批量并行评估（在本机宿主机仓库根目录执行）
+   # 批量并行评估与本地对照汇总（在本机宿主机仓库根目录执行）
    ./eval_parallel.sh --robot marvin --backend mujoco --task stack \
      --episodes 10 --workers auto
+   ./eval_summary.sh --robot marvin --backend mujoco --task stack --output-format markdown
    ```
 
 ---

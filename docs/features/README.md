@@ -9,14 +9,14 @@
 | [手柄遥操采集](gamepad-teleop.md) | 跨仿真/真机的 Runtime 手柄控制源、人工验收、MCAP 录制与数据导出 | 操作入口、按键、配置及产物语义 |
 | [纯手柄遥操与Real2Sim实时对照.md](纯手柄遥操与Real2Sim实时对照.md) | 无录制仿真/真机纯手柄控制、本机直连天机、Mirror 状态镜像、Lockstep 双端同控与 Compare HUD | 本轮已落地空桌场景、单端/双端控制、状态镜像、只读观测、串口覆盖与三摄误差对照 |
 | [跨端架构分工与解耦审查.md](跨端架构分工与解耦审查.md) | 各端职责分工、ROS 2 / gRPC / 文件交接协议，以及跨端契约、端内去重与挂载边界审查 | 公共契约统一、`*_backend_time_ns` / `BackendInfo.control_grid_ns`、四维正交路径与权限收窄已落地 |
-| [架构扩展与演进指南.md](架构扩展与演进指南.md) | 真机（`hardware/tianji`）、新仿真后端（Isaac Sim）、RL 学习范式与 Sim2Sim/Sim2Real 演进路线 | 架构骨架、容器命名、`shared/robots/` 与 `RobotProfile.interface_digest` 已就位；真机/新后端/RL 按指南逐步接入 |
+| [架构扩展与演进指南.md](架构扩展与演进指南.md) | 真机（`hardware/tianji`）、新仿真后端（Isaac Sim）、RL 学习范式与 Sim2Sim/Sim2Real 演进路线 | `hardware/tianji`、`learning/rl`、`policy_serving` 与 $\pi_{0.5}$ 已落地；新仿真器与新平台按指南扩展 |
 | [天机Real2Sim标定与实施方案.md](天机Real2Sim标定与实施方案.md) | 天机双臂 Real2Sim 8 项定型决策、待确认硬件清单、联合标定/Sys-ID 与手柄微分 IK 遥操方案 | 第一阶段几何与伺服标定已落地（实测见 `experiments/real2sim-tianji-calibration.md`） |
 | [异步流式推理与静止推进.md](异步流式推理与静止推进.md) | 后台异步推理、UMI 延迟匹配、启动预热与时序不变静止推进（新值优先） | 本轮已落地核心机制；短窗与多帧状态化流留作后续演进 |
 | [多轴协同过渡重定时.md](多轴协同过渡重定时.md) | 机器人协同轴组派生、可刹停包络与同臂等比例重定时 | 本轮已落地核心算法与轴组派生；Profile 显式声明留作后续演进 |
 | [精准静止锚点过滤.md](精准静止锚点过滤.md) | 精准静止锚点过滤（仅抽稀无用门控空等、保护物理稳态与双边界） | 本轮已落地采样掩码层精准过滤；Teacher 源头减等留作后续演进 |
 | [多爪负载转移通用守卫.md](多爪负载转移通用守卫.md) | 多爪负载转移任务级边界与零魔数通用守卫演进方案 | 已实现任务级移交判定和训练锚点过滤。L1 通用受载守卫与 L3 感知升级留作后续演进 |
 | [训练与推理全链路可观测性.md](训练与推理全链路可观测性.md) | 后端就绪反馈、并行 ETA、统一时间戳日志、前置拒覆盖、分组学习率与动态插件解耦 | 本轮全部已落地；失败原因实时聚合面板留作后续演进 |
-| [脚本入口与使用指南.md](脚本入口与使用指南.md) | 宿主机入口（`env.sh`、`record_parallel.sh`、`eval_parallel.sh`、`export_video.sh`）与各端容器脚本的详细参数、产物路径及使用示例 | 本轮已落地全部统一入口说明与示例；真机端脚本随 `hardware/` 演进 |
+| [脚本入口与使用指南.md](脚本入口与使用指南.md) | 宿主机入口（`env.sh`、`record_parallel.sh`、`eval_parallel.sh`、`eval_summary.sh`、`export_video.sh`）与各端容器脚本的详细参数、产物路径及使用示例 | 全仓 CLI 参数唯一信源（覆盖 `runtime`、`mujoco`、`lerobot`、`rl`、`tianji`） |
 
 ## 编写规范
 

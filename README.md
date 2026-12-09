@@ -52,7 +52,7 @@ mkdir -p output/build/ros-dev output/build/generated/policy-sdk
 - `output/build/`：存放 `runtime` 构建的生成 SDK（`ros-dev/` 与 `generated/policy-sdk/`）。
 - `output/<robot-id>/<backend-id>/<task-id>/`（容器内 `/data/<robot-id>/<backend-id>/<task-id>/`）：按三层坐标隔离的运行产物，每个方案目录严格分为四个平级目录（`datasets/`、`models/`、`logs/`、`debug/`）。
 
-容器统一将各自的实现目录只读挂载为 `/app`（`working_dir: /app`），公共目录 `shared/` 只读挂载为 `/shared`，运行输出 `output/` 挂载为 `/data`；`runtime` 将 `output/build/` 读写挂载为 `/build`，`mujoco` 与 `tianji` 只读挂载 `output/build/ros-dev` 至 `/opt/ros-dev` 与 `output/build` 至 `/data/build`，`lerobot` 只读挂载 `output/build/generated/policy-sdk` 至 `/opt/policy-sdk`。更新挂载配置后，重新执行 `./env.sh up <env>` 使配置生效。
+容器统一将各自的实现目录只读挂载为 `/app`（`working_dir: /app`），公共目录 `shared/` 只读挂载为 `/shared`，运行输出 `output/` 挂载为 `/data`；`runtime` 将 `output/build/` 读写挂载为 `/build`，`mujoco` 与 `tianji` 只读挂载 `output/build/ros-dev` 至 `/opt/ros-dev` 与 `output/build` 至 `/data/build`，`lerobot` 只读挂载 `third_party/` 至 `/third_party`、`output/build` 至 `/data/build` 与 `output/build/generated/policy-sdk` 至 `/opt/policy-sdk`，`rl` 在此基础上额外只读挂载 `simulation/mujoco/` 至 `/simulation` 与 `learning/lerobot/` 至 `/learning`。更新挂载配置后，重新执行 `./env.sh up <env>` 使配置生效。
 
 天机硬件环境使用 `./env.sh build tianji`、`./env.sh up tianji`，默认读取 `hardware/tianji/configs/devices.yaml` 中已迁入的设备配置。目录和使用方法见 [天机硬件后端](hardware/tianji/README.md)。
 
@@ -68,11 +68,11 @@ output/
     │   │   └── <purpose>-<seed>-<run_id>/   # 每次合格采集尝试
     │   │       ├── raw/                     # manifest.json、task_result.json、recording/（MCAP）
     │   │       └── export/                  # labels.json、raw_predictions.json、quality.json、rgb/<frame>/<camera>.png
-    │   └── lerobot/                         # 转换后的 train/、validation/、processors/、manifest.json
+    │   └── lerobot/<name>/                  # 命名数据集（默认 base/）：train/、validation/、processors/、manifest.json
     ├── models/
-    │   └── act_<YYYYMMDD_HHMMSS>/
+    │   └── <arch>_<YYYYMMDD_HHMMSS>[_<tag>][_<ckpt>]/
     │       ├── model.safetensors            # 网络权重与归一化统计量，推理直接加载
-    │       └── training_args.yaml           # 训练参数备忘，仅记录不消费
+    │       └── training_args.yaml           # 训练参数与数据血缘记录（eval_summary.sh 反查）
     ├── logs/
     │   ├── backend/<run-id>/                # 后端就绪标记（ready.json）、快照（backend.yaml）、status.json 与日志
     │   ├── collection/
@@ -80,13 +80,15 @@ output/
     │   │   ├── attempts/<attempt>/          # 每次采集尝试的运行日志
     │   │   └── record-pools/pool_*/         # 并行采集批次配置、worker 日志与汇总
     │   ├── convert/                         # 数据集转换详细日志
-    │   ├── training/act_<YYYYMMDD_HHMMSS>/  # 训练事件、指标与终态摘要
-    │   ├── policy-service/                  # 策略服务日志与预测记录
+    │   ├── training/<arch>_<YYYYMMDD_HHMMSS>[_<tag>]/  # 训练事件、指标与终态摘要
+    │   ├── policy-service/<run-id>/         # 策略服务日志、预测记录与 resolved_contract.json
     │   ├── recordings/<run-id>/             # 交互/单局推理录制
     │   ├── runs/                            # 运行端会话日志
     │   └── batch-policy/<batch-id>/         # 并行批量推理逐局记录与日志
     └── debug/
-        └── batch-policy/<batch-id>/report.json  # 并行批量推理评估报告
+        ├── batch-policy/<batch-id>/report.json      # 并行批量推理评估报告
+        ├── eval-sessions/<session-id>/report.json   # 连续交互（--loop -i）评估会话报告
+        └── recipes/                                 # 临时单层 extends 变体配方
 ```
 
 直接配置模式没有 `<robot-id>/<backend-id>/<task-id>` 三元组，统一使用保留段 `output/_direct/`；与方案无关的系统级调试产物写入 `output/_system/debug/`（`build` 为保留 `robot-id`）。
@@ -205,13 +207,13 @@ scripts/convert.sh --robot marvin --backend mujoco --task stack
 
 训练使用共享官方 ResNet18 权重文件 `third_party/weights/resnet18-f37072fd.pth`（按离线方式运行）；也可在容器内用 `RESNET18_WEIGHTS` 指定现有权重文件。
 
-启动完整模式训练（默认 5000 步，启用 PyAV 视频解码、张量批处理、多进程预取与 CUDA bfloat16 混合精度）：
+启动完整模式训练（`full` 模式默认 20000 步，配方默认 `mode: smoke` 为 128 步；直接读取内嵌无损 PNG 的 Parquet 分片，支持多进程预取与 CUDA bfloat16 混合精度）：
 
 ```bash
 scripts/train.sh --robot marvin --backend mujoco --task stack --mode full
 ```
 
-训练直接写出可部署模型目录 `output/marvin/mujoco/stack/models/act_<YYYYMMDD_HHMMSS>/`（包含 `model.safetensors` 与 `training_args.yaml`），训练事件、指标和终态摘要保存在 `output/marvin/mujoco/stack/logs/training/act_<YYYYMMDD_HHMMSS>/`。
+训练直接写出可部署模型目录 `output/marvin/mujoco/stack/models/<arch>_<YYYYMMDD_HHMMSS>[_<tag>][_<ckpt>]/`（包含 `model.safetensors` 与 `training_args.yaml`），训练事件、指标和终态摘要保存在 `output/marvin/mujoco/stack/logs/training/<arch>_<YYYYMMDD_HHMMSS>[_<tag>]/`。
 
 ### 3.3 直接启动 Policy 推理服务
 
@@ -262,6 +264,15 @@ scripts/run_policy.sh \
   --episodes 10 --seed-start 6000 --workers auto
 ```
 
+汇总本地所有批量评估与连续交互（`--loop -i`）报告为 Markdown 或 CSV 对照表（宿主机纯 Python 执行，不启动容器）：
+
+```bash
+./eval_summary.sh \
+  --robot marvin --backend mujoco --task stack --output-format markdown
+```
+
+配置变体（`--variant` / `--runtime-variant` / `--backend-variant`）、三档录制（`--record-mode` / `--no-record`）、平滑归位、连续交互循环（`--loop -i`）与多端口并行服务（`--port`）等完整选项见 [脚本入口与使用指南](docs/features/脚本入口与使用指南.md)。
+
 如需将录制的单局或批量 MCAP 合成为多视角可视化 MP4（默认保存到同目录下的 `<目录名>.mp4`），可在宿主机项目根目录运行：
 
 ```bash
@@ -298,9 +309,10 @@ scripts/serve_policy.sh --robot marvin --backend mujoco --task handover --latest
 scripts/backend.sh --robot marvin --backend mujoco --task handover --role policy --seed 5100
 scripts/run_policy.sh -i --robot marvin --backend mujoco --task handover --seed 5100
 
-# 本机项目根目录：并行批量评估
+# 本机项目根目录：并行批量评估与本地汇总
 ./eval_parallel.sh --robot marvin --backend mujoco --task handover \
   --episodes 10 --seed-start 5100 --workers auto
+./eval_summary.sh --robot marvin --backend mujoco --task handover --output-format markdown
 ```
 
 方案详细说明见 [`shared/scenarios/marvin/mujoco/handover/README.md`](shared/scenarios/marvin/mujoco/handover/README.md)。
@@ -309,12 +321,13 @@ scripts/run_policy.sh -i --robot marvin --backend mujoco --task handover --seed 
 
 ## 5. 路线图与待办事项（$\pi_{0.5}$ / RL / Sim2Real）
 
-系统已完成天机真机 Real2Sim 几何与伺服对齐底座（详见 [天机标定实测档案](docs/experiments/real2sim-tianji-calibration.md) 与 [纯手柄遥操与Real2Sim实时对照](docs/features/纯手柄遥操与Real2Sim实时对照.md)）。后续面向新双臂强接触任务的完整架构共识、分阶段任务清单、进度看板与验收门禁统一维护于 [$\pi_{0.5}$、RL 与 Sim2Real 实施总计划](docs/todo/pi05-RL与Sim2Real实施总计划.md)：
+当前 `main` 已完成全部通用工程底座与实验多版本工具链：
 
-- **阶段一**：机器人级通用底座（光照/阴影修复、木纹桌面与背景墙、`render_segmentation` 实景背景合成、全仓统一 `30 Hz / 640×480`、三层 DR 与通用双指接触力提取）；
-- **阶段二**：上提公共 `policy_serving`、多槽位 `binding`、扩展版无损 LeRobot Parquet，基于内置 `lerobot-act-v0.6.1` 接入 $\pi_{0.5}$ 训练、跨机工作站 gRPC 推理与 Sim-Real Co-training 引擎；
-- **阶段三**：落地零 ROS `rl_env` 与 `learning/rl/`（特权 RL-as-Teacher），完成通用并行 EGL 采数、无损导出与工程短 smoke；具体新任务在总计划 §6.0 落地，作为完整训练前置；
-- **阶段四**：真机通用硬件/FK收口、相机成像锁定、遥操录制/导出及 Co-training 部署与四步漏斗工具链；新道具标定与任务短验收在 §6.0，正式采数、完整混合微调与真实闭环效果在 §6.2～§6.5。
+- **阶段一～三（已合入 `main`）**：全仓 `30 Hz / 640×480` 视觉与通用双指接触力底座、公共 `policy_serving` 与 $\pi_{0.5}$ / 无损 PNG Parquet / Co-training 管线、零 ROS `rl_env` 与 `learning/rl/` 特权 RL-as-Teacher；
+- **阶段四 M1～M4 离线工程（已合入 `main`）**：天机真机驱动/标定、ROS 2 遥操录制与导出、Co-training 部署与四步漏斗工具链；
+- **实验多版本第 1～4 期（已合入 `main`）**：单层 `extends` / `--variant`、命名数据集与变换、模型 `--tag` / 血缘 / 快照、相机子集握手与声明式 `postprocess`、三档录制 / 平滑归位 / `--loop -i`、`./eval_parallel.sh` 变体与 `./eval_summary.sh` 汇总。
+
+当前暂停点、真机 5 项现场上电核验与后续正式采数/完整训练/新强接触任务清单统一维护在 [待办规划索引](docs/todo/README.md) 与 [$\pi_{0.5}$、RL 与 Sim2Real 实施总计划](docs/todo/pi05-RL与Sim2Real实施总计划.md)。
 
 ---
 

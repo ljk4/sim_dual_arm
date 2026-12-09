@@ -6,16 +6,16 @@
 
 | 目录 | 职责 |
 | --- | --- |
-| `src/robot_backend_hardware/common/` | 设备生命周期接口、夹爪服务循环、相机采集与针孔重映射、配置基础 |
-| `src/robot_backend_hardware/tianji/` | APEX 双臂、90C 夹爪、Real2Sim 标定与系统辨识、设备配置与装配 |
+| `src/robot_backend_hardware/common/` | 设备生命周期接口、夹爪服务循环、相机采集与针孔重映射、配置基础，以及公共轨迹执行与 ROS 2 后端（`execution.py`、`ros_backend.py`） |
+| `src/robot_backend_hardware/tianji/` | APEX 双臂、90C 夹爪、Robot API 后端与关节 I/O（`backend.py`、`robot_io.py`）、Real2Sim 标定与系统辨识、设备配置与装配 |
 | `src/robot_backend_hardware/tianji/apex_sdk/` | 随包提供的 APEX 通信实现 |
 | `configs/` | 已填入设备参数的 `devices.yaml` 与容器环境变量 |
 | `docker/` | Dockerfile、Compose 与固定依赖 |
-| `scripts/` | 配置检查、Real2Sim 标定/辨识与离线测试入口 |
+| `scripts/` | `backend.sh`、`check_config.sh`、Real2Sim 标定/辨识脚本与 `test.sh` |
 | `tests/` | 使用测试替身的驱动、协议与配置回归测试 |
 | `docs/` | SDK 协议与源码归属 |
 
-机器人和任务无关的实现归入 `common/`，机器人专属实现归入 `tianji/`。跨后端复用资产位于 `shared/robots/<robot-id>/`，三层任务绑定位于 `shared/scenarios/<robot-id>/tianji/<task-id>/`。当前包提供设备 I/O 层；ROS 2 Robot API、轨迹执行调度、时间同步和 Runtime 接入按[架构扩展与演进指南](../../docs/features/架构扩展与演进指南.md)逐步实现。
+机器人和任务无关的实现归入 `common/`，机器人专属实现归入 `tianji/`。跨后端复用资产位于 `shared/robots/<robot-id>/`，三层任务绑定位于 `shared/scenarios/<robot-id>/tianji/<task-id>/`。本包已提供设备 I/O 层与 `robot_api_msgs` ROS 2 后端（`scripts/backend.sh --enable-motion|--read-only`，完整参数见 [脚本入口与使用指南](../../docs/features/脚本入口与使用指南.md)）；待执行的现场上电核验见 [待办规划索引](../../docs/todo/README.md)。
 
 ## 启动环境
 
@@ -71,9 +71,9 @@ devices = build_devices(settings)
 | 90C 夹爪 | `leftarm/rightarm_gripper_cmd_pos` 与 `*_state_pos` 为开口米数；底层驱动使用毫米 | `send_cmd()` 写入目标邮箱，单一服务线程调用 `service_step()` 完成串口写入后读取；`invert_stroke=true` 映射天机安装方向 |
 | 相机 | `get_frame()` / `get_frames()` 返回 RGB HWC 数组，默认 640×480、30 FPS | RealSense、OpenCV V4L2、FFmpeg V4L2 三种后端；每路视触觉独立 FFmpeg 进程 |
 
-双臂驱动保留跟踪前停稳、反馈同步、单步限幅、失败退避、故障检测和状态流恢复。夹爪断线或读失败时返回空测量，双臂只报告实际支持的臂状态。上述设备字段尚未映射到跨端 Robot API。
+双臂驱动保留跟踪前停稳、反馈同步、单步限幅、失败退避、故障检测和状态流恢复。夹爪断线或读失败时返回空测量，双臂只报告实际支持的臂状态；`tianji/robot_io.py`、`common/execution.py` 与 `common/ros_backend.py` 将上述设备接口映射到跨端 `robot_api_msgs`（通过 `scripts/backend.sh` 启动）。
 
-APEX 在线目标由控制器 OnlinePlanner 平滑。配置中的 `poll_hz` 用于状态流恢复请求，读取调度由调用者提供；实际控制周期、左右臂命令时间差和轨迹生效语义需要在执行后端接入时确定。
+APEX 在线目标由控制器 OnlinePlanner 平滑。配置中的 `poll_hz` 用于状态流恢复请求；`scripts/backend.sh` 支持 `--enable-motion`（显式使能运动）与 `--read-only`（只读状态/相机发布）两种互斥模式。
 
 ## Real2Sim 标定与系统辨识
 

@@ -6,10 +6,10 @@
 
 | 目录 | 说明 |
 | :--- | :--- |
-| `src/robot_backend_sim/` | 物理引擎封装、运动控制、渲染线程、`common/` 通用机制与 `<robot>/<task>` 任务插件 |
+| `src/robot_backend_sim/` | 物理引擎封装、运动控制、渲染线程、`common/` 通用机制（含零 ROS `common/rl_env/`）与 `<robot>/<task>/` 对称任务插件（含 `rl_environment.py`、`collection_phases.py`） |
 | `configs/` | 仿真端环境变量 `container.env` |
 | `docker/` | `Dockerfile` 与 `docker-compose.yml` |
-| `scripts/` | 容器内单职责脚本：`backend.sh`（通过 `--role teacher\|policy\|teleop` 切换角色）、`viewer.sh`、`test.sh` |
+| `scripts/` | 容器内单职责脚本：`backend.sh`（支持 `--role teacher\|policy\|teleop`、`--variant`、`--sync-state-from`、`--no-visualization`）、`mirror.sh`（默认 `30.0 Hz` 状态镜像）、`viewer.sh`、`test.sh` |
 
 ## 快速使用
 

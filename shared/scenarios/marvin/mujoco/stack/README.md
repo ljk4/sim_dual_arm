@@ -5,7 +5,7 @@
 ## 公开契约
 
 - 控制轴顺序（16 维）：`left_joint1..left_joint7`、`left_gripper_width`、`right_joint1..right_joint7`、`right_gripper_width`。
-- Teacher 动作块网格：`60 点 × 16 维`（50 ms 步长），能力标识 `marvin_teacher_api_msgs.teacher_chunk`。
+- Teacher 动作块网格：`60 点 × 16 维`（`33.33 ms` 步长 @ `30 Hz`），能力标识 `marvin_teacher_api_msgs.teacher_chunk`。
 - 相机名称：`cam_high`、`cam_left_wrist`、`cam_right_wrist`（均为 `640×480` RGB，摘要随 `configs/simulation/scene/marvin_stack.yaml` 同步哈希）。
 - 臂关节限位来自源 URDF；夹爪总开度范围为 `0.0 .. 0.090 m`。
 
@@ -19,8 +19,8 @@
 | `configs/simulation/scene/marvin_stack.yaml` | 物理、Marvin 装配参数、桌块与三路相机声明 |
 | `configs/simulation/scene/marvin_stack_task.yaml` | 14 项堆叠成功判据、阶段门禁与 Teacher 参数 |
 | `configs/simulation/scene/stack_paths.yaml` | 右臂抓取、搬运与堆叠路径规划参数 |
-| `configs/simulation/backend/` | teacher / policy 两类后端启动配方 |
-| `configs/runtime/` | Teacher 采集、Policy 推理、阶段评估与 50 条正式 campaign 预算 |
-| `configs/learning/` | ACT 45/5 数据转换、采样过滤、训练与推理服务配置 |
+| `configs/simulation/backend/` | `teacher` / `policy` / `teleop`（`backend_stack_teleop.yaml`）三类后端启动配方 |
+| `configs/runtime/` | Teacher 采集、Policy 推理、评估配置（`evaluation.yaml`）与正式 campaign 配方（`stack_campaign.yaml`） |
+| `configs/learning/` | ACT 数据转换（`fps: 30`，按 SHA-256 `validation_percent: 10` 整局划分）、静止锚点过滤（`act_sample_filter.yaml`）、ACT / Pi05 训练（`act_training.yaml`、`pi05_training.yaml`）与推理服务（`policy.yaml`）配置 |
 
 堆叠与交接共用 Marvin 公共目录 `shared/robots/marvin/` 下的[观测档案](../../../../robots/marvin/profiles/observations/marvin_rgb_joint.json)、[动作档案](../../../../robots/marvin/profiles/actions/marvin_joint_position.json)、[运动限值](../../../../robots/marvin/profiles/control/marvin_control.yaml)、[Teacher 跟随参数](../../../../robots/marvin/profiles/control/marvin_follower.yaml)和[Policy 跟随参数](../../../../robots/marvin/profiles/control/marvin_follower_inference.yaml)。

@@ -14,7 +14,7 @@
 | **Step B：夹爪与指形实测** | `scripts/probe_gripper_caliper.sh --side both --mode empty` + 卡尺实测 | 获取 90C 空闭合软垫零位编码器读数 `pad_inward_offset_m` 与指座/硅胶尺寸 |
 | **Step C：手眼、桌面与内参** | `scripts/calibrate_handeye.sh`（1:1 ChArUco PDF、`--record` 原始视频+关节流录制、`--solve-session` 离线共板联合优化与留出验证） | 先落盘原始视频与 TCP 关节动作流，再离线提取静止关键帧、三路共享同一 `T_base_board` 联合优化并执行留出 `< 3 px` 门禁 |
 | **Step D：伺服系统辨识** | `scripts/run_sysid.sh --arm {left,right} --live` + MuJoCo 回放对比 | 辨识关节/夹爪传输延迟、单步限速与死区并在 MuJoCo 中同轨迹对比 |
-| **仿真回填与叠加验证** | 更新 `assembly.py`、场景 YAML 与 `profile.json` 摘要，在同关节角抓拍真机与仿真 `320×240` 画面 | 验证视觉重投影 `< 3 px` 与全链路闭环回归 |
+| **仿真回填与叠加验证** | 更新 `assembly.py`、场景 YAML 与 `profile.json` 摘要，在同关节角抓拍真机与仿真画面（当前全仓基线 `640×480`；初版标定阶段曾使用 `320×240`） | 验证视觉重投影 `< 3 px` 与全链路闭环回归 |
 
 ---
 

@@ -89,14 +89,14 @@ Agent 必须严格区分当前处于**开发阶段**还是**规范阶段**，严
 ### 2.2 禁止过度设计与过度防御（Anti-HERO）
 - **No Useless Hashing（禁止无用哈希/留痕）**：不为“证明跑过”生成无人消费的清单或摘要文件。仅当哈希/校验能跳过更昂贵的重复计算，或用于跨进程契约握手（如 Profile / 模型身份一致性）时才允许存在。
 - **No Unnecessary Indirection（禁止多余中间层）**：
-  - 禁止离线生成 `/data/prepared/` 等中间配置目录。三端在启动时通过 `--robot <robot-id> --task <task-id>` 或 `--config <path>` 在内存中解析配方。常用运行参数使用专用命令行选项，其余参数在配方中维护。
+  - 禁止离线生成 `/data/prepared/` 等中间配置目录。各端在启动时通过 `--robot <robot-id> --backend <backend-id> --task <task-id>`（可配 `--variant <name|path>`）或 `--config <path>` 在内存中解析配方。常用运行参数使用专用命令行选项，其余参数在配方中维护。
   - 禁止在同一目录树内复制同一份配置/JSON（`shutil.copy2`）；每份元数据只保留唯一权威文件。
   - 禁止编写纯透传包装类、空壳基类、未使用的插件注册表或 feature flag。
 - **No Fake Edge-Case Scaffolding（禁止假想敌兜底）**：单人本地使用，不写多租户权限、防篡改锁或不可达冷门异常兜底；同一调用链内已通过 Pydantic 校验的数据，禁止重复手写 `isinstance` 二次检查。
 - **SSOT（单一可信源）**：同一参数禁止在多份配置中重复维护。
 
 ### 2.3 架构隔离与端内对称化
-- **通用端 100% 方案无关**：`shared/common/`、`runtime/ros2/`、`learning/lerobot/` 的业务代码与默认配置中，**严禁硬编码 `marvin`、`mujoco`、`stack`、`handover` 等具体机器人/后端/任务名**，也严禁隐式回退到某一默认方案。
+- **通用端 100% 方案无关**：`shared/common/`、`runtime/ros2/`、`learning/lerobot/`、`learning/rl/` 的业务代码与默认配置中，**严禁硬编码 `marvin`、`mujoco`、`stack`、`handover` 等具体机器人/后端/任务名**，也严禁隐式回退到某一默认方案。
 - **本体资产与三层方案集中存放**：跨后端/跨任务的机器人公共资产（URDF、meshes、共享档案与机器人级扩展）统一收归 `shared/robots/<robot-id>/`；具体方案只存在于 `shared/scenarios/<robot-id>/<backend-id>/<task-id>/`（如 `shared/scenarios/marvin/mujoco/stack/`、`shared/scenarios/marvin/mujoco/handover/`），内含 `binding.yaml`、`profiles/`、`configs/`、`extensions/`；必须以机器人、后端、任务三级目录组织，禁止扁平合并命名。
 - **三端统一选择入口**：所有端的 CLI 一律通过 `--robot <robot-id> --backend <backend-id> --task <task-id>` 选择方案（与直接 `--config <recipe>` 互斥）；运行期产物路径也按同一三元组 `<robot-id>/<backend-id>/<task-id>` 展开，确保配置与产物一一对应。
 - **端内插件平级对称（Symmetry）**：在 `simulation/mujoco/` 等包含具体机器人/任务的端内，通用机制必须统一收敛到 `robot_backend_sim/common/`（含 `control/`、`motion/`、`follower/`、`render/`、`ros/`、`runtime/`、`kinematics/`、`physics/`、`config/`、`tasks/` 中方案无关的部分），与具体插件彻底分离；具体机器人/任务按场景 id 平级对称存放为 `robot_backend_sim/<robot-id>/<task-id>/`（如 `marvin/stack/`、`marvin/handover/`）。机器人级、任务无关的代码（robot assembly、robot kinematics、robot io、robot_config）直接放在 `<robot-id>/` 下；任务级代码（environment、evaluator、teacher、gate、task config、scene 编排）放在 `<robot-id>/<task-id>/` 下。调度注册表（`common/config/scene_loader.py`、`common/physics/robot_adapters.py`、`common/tasks/registry.py`）只按 assembly/task 名解析场景目录，新增机器人/任务只需新建 `<robot-id>/<task-id>/` 目录树并放入插件文件，严禁把先接入的机器人写在顶层公用目录，也严禁在 `common/` 内硬编码任何机器人/任务名。
@@ -124,21 +124,22 @@ Agent 必须严格区分当前处于**开发阶段**还是**规范阶段**，严
 - **新增容器环境时**：必须同步在 `env.sh` 的 `resolve_env` 与帮助信息中注册环境名、Compose 路径与服务名。
 - **单端启停边界**：所有端共享 Compose 项目名 `sim-dual-arm`。清理单端必须使用 `stop` + `rm`（或 `./env.sh stop <env>` / `./env.sh rm <env>`），**严禁对单端执行 `docker compose down --remove-orphans`**。
 
-### 3.2 宿主机与三端容器执行及挂载边界
+### 3.2 宿主机与各端容器执行及挂载边界
 修改源码只能在宿主机工作区进行（实时映射进容器）；运行业务脚本与测试必须在对应环境或容器内执行，严禁在容器内尝试写入只读挂载路径：
 
 | 执行环境 | 只读挂载（禁止容器内写入） | 可写挂载 | 负责执行的脚本与入口 |
 | :--- | :--- | :--- | :--- |
-| **宿主机（仓库根目录）** | — | 全部工作区源码、`output/` | `./env.sh`、`./record_parallel.sh`、`./eval_parallel.sh`、`./export_video.sh`、`./env.sh viewer ...` |
-| **`mujoco` 容器** | `/app`（`simulation/mujoco/`）、`/shared`（`shared/`）、`/opt/ros-dev`（`output/build/ros-dev/`）、`/data/build`（`output/build/`） | `/data`（`output/`） | `scripts/backend.sh`、`scripts/viewer.sh`、`scripts/test.sh` |
-| **`runtime` 容器** | `/app`（`runtime/ros2/`）、`/shared`（`shared/`） | `/build`（`output/build/`）、`/data`（`output/`） | `scripts/build_sdk.sh`、`scripts/record.sh`、`scripts/run_policy.sh`、`scripts/test.sh` |
+| **宿主机（仓库根目录）** | — | 全部工作区源码、`output/` | `./env.sh`、`./record_parallel.sh`、`./eval_parallel.sh`、`./eval_summary.sh`、`./export_video.sh`、`./env.sh viewer ...` |
+| **`mujoco` 容器** | `/app`（`simulation/mujoco/`）、`/shared`（`shared/`）、`/opt/ros-dev`（`output/build/ros-dev/`）、`/data/build`（`output/build/`） | `/data`（`output/`） | `scripts/backend.sh`、`scripts/mirror.sh`、`scripts/viewer.sh`、`scripts/test.sh` |
+| **`runtime` 容器** | `/app`（`runtime/ros2/`）、`/shared`（`shared/`） | `/build`（`output/build/`）、`/data`（`output/`） | `scripts/build_sdk.sh`、`scripts/record.sh`、`scripts/run_policy.sh`、`scripts/teleop.sh`、`scripts/compare_hud.sh`、`scripts/test.sh` |
 | **`lerobot` 容器** | `/app`（`learning/lerobot/`）、`/shared`（`shared/`）、`/third_party`（`third_party/`）、`/opt/policy-sdk`（`output/build/generated/policy-sdk/`）、`/data/build`（`output/build/`） | `/data`（`output/`） | `scripts/convert.sh`、`scripts/train.sh`、`scripts/serve_policy.sh`、`scripts/test.sh` |
-| **`tianji` 容器** | `/app`（`hardware/tianji/`）、`/shared`（`shared/`）、`/opt/ros-dev`（`output/build/ros-dev/`）、`/data/build`（`output/build/`） | `/data`（`output/`） | `scripts/check_config.sh`、`scripts/test.sh` |
+| **`rl` 容器** | `/app`（`learning/rl/`）、`/simulation`（`simulation/mujoco/`）、`/learning`（`learning/lerobot/`）、`/third_party`（`third_party/`）、`/shared`（`shared/`）、`/data/build`（`output/build/`）、`/opt/policy-sdk`（`output/build/generated/policy-sdk/`） | `/data`（`output/`） | `scripts/train.sh`、`scripts/collect.sh`、`scripts/test.sh` |
+| **`tianji` 容器** | `/app`（`hardware/tianji/`）、`/shared`（`shared/`）、`/opt/ros-dev`（`output/build/ros-dev/`）、`/data/build`（`output/build/`） | `/data`（`output/`） | `scripts/backend.sh`、`scripts/check_config.sh`、`scripts/reconcile_fk.sh`、`scripts/probe_gripper_caliper.sh`、`scripts/calibrate_handeye.sh`、`scripts/run_sysid.sh`、`scripts/test.sh` |
 
 > 容器内测试（`tests/`）统一按 [`tests/README.md`](tests/README.md) 方式将工作区源码打包送入容器 `/tmp` 临时目录，并调用对应端的 `/app/scripts/test.sh` 执行。
 
 ### 3.3 用户脚本设计与输出规范
-本节规范同时适用于**宿主机根目录脚本**（`env.sh`、`record_parallel.sh`、`eval_parallel.sh`、`export_video.sh`）以及**三端容器内的 `scripts/*.sh`**：
+本节规范同时适用于**宿主机根目录脚本**（`env.sh`、`record_parallel.sh`、`eval_parallel.sh`、`eval_summary.sh`、`export_video.sh`）以及**各端容器内的 `scripts/*.sh`**：
 - **单脚本单领域**：每个用户脚本只负责单一明确领域的任务，不把无关子命令混在一起。
 - **运行后展示配置与有效参数**：业务脚本启动时必须清晰打印实际使用的配置文件路径（如 Binding、配方路径、输出目录）与展开后的有效参数。
 - **长时任务用非刷屏进度条**：采集、转换、训练、批量评估等长时任务在 TTY 下必须使用原地刷新的非刷屏进度条；非 TTY 下仅输出关键阶段与最终摘要。
@@ -153,6 +154,7 @@ Agent 必须严格区分当前处于**开发阶段**还是**规范阶段**，严
 | **采集、录制或导出链路**（`runtime` 采集 / Teacher / 导出逻辑） | 启动对应 `scripts/backend.sh --role teacher`，在 `runtime` 容器跑通一次试采：`scripts/record.sh teacher --robot <robot-id> --backend <backend-id> --task <task-id> --purpose pilot --episodes 1 --max-failures 1`（退出码为 0 且 `qualified` 为 1） |
 | **`simulation/mujoco/`**（仿真后端、场景、运动学或评价器） | 按 [`tests/README.md`](tests/README.md) 在 `mujoco` 容器执行对应 `scripts/test.sh`（如 `tests/integration/test_sim_scene.py`）；涉及闭环语义时补跑一次 `pilot` 试采或单局推理 |
 | **`learning/lerobot/`**（转换、训练或 Policy 服务） | 按 [`tests/README.md`](tests/README.md) 在 `lerobot` 容器执行对应 `scripts/test.sh`；涉及推理服务或协议时，启动 `scripts/serve_policy.sh` 与 `scripts/backend.sh --role policy`，并在 `runtime` 容器跑通 `scripts/run_policy.sh`（或宿主机 `./eval_parallel.sh --robot <robot-id> --backend <backend-id> --task <task-id> --episodes 1 --workers 1`，可按需传 `--seed-start`）至少一局 |
+| **`learning/rl/`**（RL 环境适配、PPO 训练或并行采数） | 按 [`tests/README.md`](tests/README.md) 在 `rl` 容器执行 `scripts/test.sh` |
 | **`runtime/ros2/`**（控制、轨迹或流式客户端） | 按 [`tests/README.md`](tests/README.md) 在 `runtime` 容器执行对应 `scripts/test.sh`，并按影响面补跑一次 `pilot` 试采或单局 `scripts/run_policy.sh` |
 | **Docker Compose 挂载/环境或 Dockerfile 依赖** | 执行 `./env.sh up <env>` 或 `./env.sh build <env>`，并确认对应容器内入口脚本可正常运行 |
 
@@ -178,10 +180,10 @@ Agent 必须严格区分当前处于**开发阶段**还是**规范阶段**，严
 | 目录 | 允许存放 | 严禁混入 |
 | :--- | :--- | :--- |
 | `datasets/raw/` | 合格的原始录制数据（`raw/` 内 `manifest.json`、`task_result.json`、`recording/*.mcap`，以及 `export/` 解包帧/标签）与 `formal-select.json` | 不合格尝试、运行日志、模型权重 |
-| `datasets/lerobot/` | 经转换后供训练/验证消费的 LeRobot 数据集（`train/`、`validation/`、`processors/`、`manifest.json`） | 原始 MCAP、模型权重、运行日志 |
-| `models/` | **仅**以 `<模型名>_<YYYYMMDD_HHMMSS>/` 命名的模型文件夹（如 `act_20261117_143022/`），目录内**仅允许包含推理直接加载所需的最小产物集合**（当前 ACT 为 `model.safetensors` 网络权重与归一化统计量，以及仅作备忘不消费的 `training_args.yaml`） | 中间 checkpoint、预算台账、互斥锁、`runs/` 与 `bundles/` 中间层、原始录制数据、训练数据集、运行日志 |
-| `logs/` | 三端运行事件日志、后端日志（`backend/<run-id>/`）、采集台账与尝试日志（`collection/`）、转换日志（`convert/`）、训练过程指标（`training/`）、策略服务日志（`policy-service/`）、单局推理录制（`recordings/`）及批量推理逐局记录（`batch-policy/<batch-id>/`） | 正式 LeRobot 数据集、模型权重、离线诊断报告 |
-| `debug/` | 环境探针、场景/运动学检查、离线评估报告（如 `batch-policy/<batch-id>/report.json`）、集成/冒烟测试临时产物 | 正式采集录制、正式训练数据集、正式模型包 |
+| `datasets/lerobot/` | 按命名子目录 `datasets/lerobot/<name>/`（默认 `base/`）存放转换后的 LeRobot 数据集（`train/`、`validation/`、`processors/`、`manifest.json`） | 原始 MCAP、模型权重、运行日志 |
+| `models/` | **仅**以 `<模型名>_<YYYYMMDD_HHMMSS>[_<tag>][_<ckpt>]/` 命名的模型文件夹（如 `act_20261117_143022/`、`act_20261117_143022_base_best/`），目录内**仅允许包含推理直接加载所需的最小产物集合**（`model.safetensors` 网络权重与归一化统计量，以及记录训练参数与血缘的 `training_args.yaml`） | 中间 checkpoint、预算台账、互斥锁、`runs/` 与 `bundles/` 中间层、原始录制数据、训练数据集、运行日志 |
+| `logs/` | 各端运行事件日志、后端日志（`backend/<run-id>/`）、采集台账与尝试日志（`collection/`）、转换日志（`convert/`）、训练过程指标（`training/`）、策略服务日志与生效契约快照（`policy-service/<run-id>/resolved_contract.json`）、运行端会话日志（`runs/`）、单局推理录制（`recordings/`）及批量推理逐局记录（`batch-policy/<batch-id>/`） | 正式 LeRobot 数据集、模型权重、离线诊断报告 |
+| `debug/` | 环境探针、场景/运动学检查、临时实验变体配方（`recipes/`）、离线评估报告（`batch-policy/<batch-id>/report.json`）、连续交互评估会话（`eval-sessions/<session-id>/report.json`）、不录制单局结果（`eval-episodes/`）与集成/冒烟测试临时产物 | 正式采集录制、正式训练数据集、正式模型包 |
 
 > **合法保留段边界**：直接配置模式（无 `<robot-id>/<backend-id>/<task-id>` 三元组）统一使用 `output/_direct/`；与具体方案无关的系统级调试产物统一放入 `output/_system/debug/`；`build` 为保留 `robot-id`。严禁在 `output/` 根下新建其他目录。
 > **新产物准入铁律**：规范阶段保留的新功能若产生新的正式文件/目录类型，**必须先向用户说明其性质与消费者，经确认归属后再定型**。

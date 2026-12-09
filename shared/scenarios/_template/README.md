@@ -14,13 +14,14 @@
 
 | 字段 | 当前取值 | 接受位置 |
 | --- | --- | --- |
-| `backend.kind` / `backend.implementation` | `simulation` / `mujoco` | runtime 采集/推理选择与仿真后端 |
+| `backend.kind` / `backend.implementation` | `simulation` / `mujoco`、`hardware` / `tianji` | runtime 采集/推理选择与仿真/天机后端 |
 | `runtime.implementation` | `ros2` | runtime 采集/推理选择 |
 | `learning.act.implementation` / `learning.act.adapter` | `lerobot` / `act` | learning 转换、训练与推理服务 |
+| `learning.pi05.implementation` / `learning.pi05.adapter` | `lerobot` / `pi05` | learning 转换、训练与推理服务（`--policy-family pi05`） |
 
-`learning` 按策略范式命名槽位。ACT 使用 `learning.act`，其中集中声明 `implementation`、`adapter`、`dataset`、`training` 与 `policy_service`。学习阶段的公共结构门禁检查所选槽位的 `adapter` 与 `training`；具体转换和训练入口检查其所需的数据集配方。槽位结构允许在线 RL 省略 `dataset`。Runtime 推理仅校验控制与接口配方，学习端策略服务显式选择相应槽位。
+`learning` 按策略范式命名槽位（如 `learning.act`、`learning.pi05`），其中集中声明 `implementation`、`adapter`、`dataset`、`training` 与 `policy_service`。学习阶段的公共结构门禁检查所选槽位的 `adapter` 与 `training`；具体转换和训练入口检查其所需的数据集配方。槽位结构允许在线 RL 省略 `dataset`（独立 RL 入口见 [`learning/rl/README.md`](../../../learning/rl/README.md)）。Runtime 推理仅校验控制与接口配方，学习端策略服务显式选择相应槽位。
 
-`hardware` 与 `hardware/tianji` 的控制/相机底座已就位，待完成 ROS 2 Robot API 与运行时真机钩子后接入方案选择（详见[架构扩展与演进指南](../../../docs/features/架构扩展与演进指南.md)）。
+`hardware/tianji` 驱动与 `robot_api_msgs` ROS 2 后端已落地并接入 `shared/scenarios/marvin/tianji/{stack,handover}/`（详见[天机硬件后端](../../../hardware/tianji/README.md)）。
 
 ## 目录
 
@@ -48,17 +49,17 @@ shared/scenarios/<robot>/<backend>/<task>/
 - 档案唯一权威来源是 `shared/robots/<robot>/profiles/` 或本方案 `profiles/`；结构约束位于 `shared/common/interfaces/schemas/`。binding 加载时会校验 robot/observation/action 三者的绑定关系。
 - 配方由所属端维护。binding 只记录选中文件的路径，不接受 `extends`、`defaults` 等继承字段。
 - 被选中的配方必须引用 binding 声明的同一个 robot profile。各端启动或选择时会交叉校验 `robot.profile` 一致性。
-- 策略服务启动时从 `models/` 选择最新模型，或用 `--model` 指定模型目录；学习端校验 `model.safetensors` 内的模型和档案身份。
+- 策略服务在同范式仅 1 个完整包时自动选中；多模型并存时须显式传 `--latest` 或 `--model <短目录名或路径>`（互斥），学习端校验 `model.safetensors` 内的模型和档案身份。
 
 ## 校验与运行
 
-三端入口在内存中展开 binding 选定的配方。`--robot/--backend/--task` 与 `--config` 分别选择方案和直接配方：
+各端入口在内存中展开 binding 选定的配方（支持通过 `--variant <name|path>` 叠加单层 `extends` 变体，完整参数见 [脚本入口与使用指南](../../../docs/features/脚本入口与使用指南.md)）：
 
 ```bash
 # mujoco 容器（工作目录 /app）
 scripts/backend.sh --robot <robot> --backend <backend> --task <task> --role teacher \
   --seed 0 --run-id teacher-backend
-./env.sh viewer --robot <robot> --backend <backend> --task <task>
+scripts/viewer.sh --robot <robot> --backend <backend> --task <task>  # 宿主机推荐 ./env.sh viewer ...
 scripts/backend.sh --robot <robot> --backend <backend> --task <task> --role policy \
   --seed 0 --run-id policy-backend
 
@@ -67,17 +68,14 @@ scripts/build_sdk.sh
 scripts/record.sh teacher --robot <robot> --backend <backend> --task <task> \
   --purpose pilot --episodes 1 --max-failures 1
 scripts/run_policy.sh -i --robot <robot> --backend <backend> --task <task> --seed 0
-scripts/run_policy.sh --robot <robot> --backend <backend> --task <task> \
-  --seed 0 --run-id policy-run
 
 # lerobot 容器（工作目录 /app）
 scripts/convert.sh --robot <robot> --backend <backend> --task <task>
 scripts/train.sh --robot <robot> --backend <backend> --task <task> --mode smoke
-scripts/serve_policy.sh --robot <robot> --backend <backend> --task <task> \
-  --model /data/<robot>/<backend>/<task>/models/<act_timestamp>
+scripts/serve_policy.sh --robot <robot> --backend <backend> --task <task> --latest
 ```
 
-数据、模型、日志和诊断分别写入 `output/<robot>/<backend>/<task>/{datasets,models,logs,debug}/`。
+数据（`datasets/lerobot/<name>/`）、模型（`models/<family>_<YYYYMMDD_HHMMSS>[_<tag>][_<ckpt>]/`）、日志和诊断分别写入 `output/<robot>/<backend>/<task>/{datasets,models,logs,debug}/`。
 
 ## 更换内容时改哪里
 
