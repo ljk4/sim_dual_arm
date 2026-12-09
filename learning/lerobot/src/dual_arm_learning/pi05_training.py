@@ -54,7 +54,11 @@ class Pi05Source(StrictMappingModel):
 
 class Pi05Training(StrictMappingModel):
     batch_size: int = Field(default=1, ge=1, le=128, strict=True)
-    num_workers: int = Field(default=0, ge=0, le=16, strict=True)
+    gradient_accumulation_steps: int = Field(default=1, ge=1, le=256, strict=True)
+    amp_dtype: Literal["bfloat16", "float16"] = "bfloat16"
+    num_workers: int = Field(default=0, ge=0, le=32, strict=True)
+    prefetch_factor: int = Field(default=2, ge=1, le=32, strict=True)
+    pin_memory: bool = True
     lr: float = Field(default=2.5e-5, gt=0.0, strict=True)
     weight_decay: float = Field(default=0.01, ge=0.0, strict=True)
     grad_clip_norm: float = Field(default=1.0, gt=0.0, strict=True)
@@ -403,6 +407,39 @@ def _verify_saved_policy(
     return list(expected)
 
 
+_MAX_AMP_OVERFLOW_SKIPS = 32
+
+
+def _pi05_precision(config: Pi05TrainingConfig) -> tuple[str, Any, bool, str, Any]:
+    import torch
+
+    device_type = torch.device(config.device).type
+    use_cuda = device_type == "cuda" and torch.cuda.is_available()
+    if config.training.amp_dtype == "float16":
+        if use_cuda:
+            return (
+                device_type,
+                torch.float16,
+                True,
+                "float32",
+                torch.amp.GradScaler("cuda", enabled=True),
+            )
+        return (
+            device_type,
+            torch.bfloat16,
+            False,
+            "float32",
+            torch.amp.GradScaler("cuda", enabled=False),
+        )
+    return (
+        device_type,
+        torch.bfloat16,
+        True,
+        "bfloat16",
+        torch.amp.GradScaler("cuda", enabled=False),
+    )
+
+
 def train_pi05(
     config: Pi05TrainingConfig,
     *,
@@ -410,6 +447,7 @@ def train_pi05(
     max_steps: int | None = None,
     progress: Any = None,
     selection: dict[str, Any] | None = None,
+    hardware: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Fine-tune the protected base offline and prove the saved model reloads."""
     import torch
@@ -423,11 +461,16 @@ def train_pi05(
     np.random.seed(config.seed)
     torch.manual_seed(config.seed)
     steps = min(config.steps[config.mode], max_steps or config.steps[config.mode])
+    accum = int(config.training.gradient_accumulation_steps)
+    effective_batch_size = config.training.batch_size * accum
     name = reserve_run_name("pi05", config.tag, config.output_root, config.logging_root)
     log_dir = config.logging_root / name
     resolved = config.model_dump(mode="json")
+    resolved["effective_batch_size"] = effective_batch_size
     if selection is not None:
         resolved["selection"] = selection
+    if hardware is not None:
+        resolved["hardware_profile"] = hardware
     (log_dir / "resolved_config.json").write_text(json.dumps(resolved, indent=2) + "\n")
     metrics = MetricsWriter(log_dir)
     started = time.monotonic()
@@ -436,15 +479,19 @@ def train_pi05(
     train_set, validation_set, metadata, sources = _prepare_sources(
         config, allow_synthetic=allow_synthetic
     )
+    device_type, autocast_dtype, autocast_enabled, policy_dtype, scaler = _pi05_precision(config)
+    scaler_enabled = bool(scaler.is_enabled())
+    use_cuda = device_type == "cuda" and torch.cuda.is_available()
     model_config = pi05_config(
         metadata,
         device=config.device,
+        dtype=policy_dtype,
         gradient_checkpointing=config.training.gradient_checkpointing,
         freeze_vision_encoder=config.training.freeze_vision_encoder,
         train_expert_only=config.training.train_expert_only,
     )
     options = json.loads(metadata["pi05_config_json"])
-    for key in ("gradient_checkpointing", "freeze_vision_encoder", "train_expert_only"):
+    for key in ("dtype", "gradient_checkpointing", "freeze_vision_encoder", "train_expert_only"):
         options[key] = getattr(model_config, key)
     metadata["pi05_config_json"] = json.dumps(options)
     lineage = _lineage(config, sources, metadata)
@@ -474,14 +521,31 @@ def train_pi05(
     )
     generator = torch.Generator().manual_seed(config.seed)
     sampler = WeightedRandomSampler(
-        train_set.weights, steps * config.training.batch_size, replacement=True, generator=generator
+        train_set.weights,
+        steps * config.training.batch_size * accum,
+        replacement=True,
+        generator=generator,
     )
+    workers = config.training.num_workers
     loader = DataLoader(
         train_set,
         batch_size=config.training.batch_size,
         sampler=sampler,
-        num_workers=config.training.num_workers,
+        num_workers=workers,
+        pin_memory=bool(config.training.pin_memory and use_cuda),
+        prefetch_factor=config.training.prefetch_factor if workers > 0 else None,
+        persistent_workers=workers > 0,
     )
+    loader_iter = iter(loader)
+
+    def _next_train_batch() -> dict[str, Any]:
+        nonlocal loader_iter
+        try:
+            return next(loader_iter)
+        except StopIteration:
+            loader_iter = iter(loader)
+            return next(loader_iter)
+
     counts: Counter[str] = Counter()
     best_validation = None
     final_validation = None
@@ -492,24 +556,52 @@ def train_pi05(
     pending_best = tempfile.TemporaryDirectory(prefix=f".{name}_best_", dir=config.output_root) if (
         "best" in config.checkpoint.export
     ) else None
+    loss = None
     try:
         best_step = None
-        for step, batch in enumerate(loader, start=1):
-            counts.update(batch.pop("source_name"))
-            batch = augment_pi05(batch, config.training.visual_augmentation)
-            optimizer.zero_grad(set_to_none=True)
-            with torch.autocast(device_type=torch.device(config.device).type, dtype=torch.bfloat16):
-                loss, _details = policy(preprocessor(batch))
-            if not torch.isfinite(loss):
-                raise TrainingError(f"nonfinite Pi05 loss at step {step}")
-            loss.backward()
-            norm = torch.nn.utils.clip_grad_norm_(
-                parameters, config.training.grad_clip_norm, error_if_nonfinite=True
-            )
-            optimizer.step()
+        for step in range(1, steps + 1):
+            overflow_skips = 0
+            while True:
+                optimizer.zero_grad(set_to_none=True)
+                loss_sum = 0.0
+                for _ in range(accum):
+                    batch = _next_train_batch()
+                    counts.update(batch.pop("source_name"))
+                    batch = augment_pi05(batch, config.training.visual_augmentation)
+                    with torch.autocast(
+                        device_type=device_type, dtype=autocast_dtype, enabled=autocast_enabled
+                    ):
+                        loss, _details = policy(preprocessor(batch))
+                    if not torch.isfinite(loss):
+                        raise TrainingError(f"nonfinite Pi05 loss at step {step}")
+                    backward_loss = loss if accum == 1 else loss / accum
+                    scaler.scale(backward_loss).backward()
+                    loss_sum += float(loss.detach())
+                scaler.unscale_(optimizer)
+                norm = torch.nn.utils.clip_grad_norm_(
+                    parameters,
+                    config.training.grad_clip_norm,
+                    error_if_nonfinite=not scaler_enabled,
+                )
+                grad_finite = bool(torch.isfinite(norm))
+                scale_before = scaler.get_scale() if scaler_enabled else 0.0
+                scaler.step(optimizer)
+                scaler.update()
+                if scaler_enabled and scaler.get_scale() < scale_before:
+                    overflow_skips += 1
+                    if overflow_skips >= _MAX_AMP_OVERFLOW_SKIPS:
+                        raise TrainingError(
+                            f"nonfinite Pi05 gradient norm at step {step} "
+                            f"after {overflow_skips} consecutive GradScaler backoffs"
+                        )
+                    continue
+                if not grad_finite:
+                    raise TrainingError(f"nonfinite Pi05 gradient norm at step {step}")
+                break
+            mean_loss = loss_sum / accum
             row = {
                 "step": step,
-                "loss": float(loss.detach()),
+                "loss": mean_loss,
                 "grad_norm": float(norm),
                 "source_samples": dict(counts),
                 "elapsed_seconds": time.monotonic() - started,
@@ -531,13 +623,15 @@ def train_pi05(
                     sampler=validation_sampler,
                     num_workers=0,
                 )
-                cuda_devices = [torch.cuda.current_device()] if config.device.startswith("cuda") else []
+                cuda_devices = [torch.cuda.current_device()] if use_cuda else []
                 with torch.random.fork_rng(devices=cuda_devices), torch.inference_mode():
                     torch.manual_seed(config.seed)
                     for validation_batch in validation_loader:
                         validation_batch.pop("source_name")
                         with torch.autocast(
-                            device_type=torch.device(config.device).type, dtype=torch.bfloat16
+                            device_type=device_type,
+                            dtype=autocast_dtype,
+                            enabled=autocast_enabled,
                         ):
                             val_loss, _ = policy(preprocessor(validation_batch))
                         losses.append(float(val_loss))
@@ -554,7 +648,7 @@ def train_pi05(
             if config.checkpoint.periodic(step):
                 export("step", step)
             if progress:
-                progress.update(step, detail=f"loss={float(loss.detach()):.5f}")
+                progress.update(step, detail=f"loss={mean_loss:.5f}")
         if pending_best is not None:
             if best_step is None:
                 raise TrainingError("Pi05 best requested but no validation completed")
@@ -568,7 +662,7 @@ def train_pi05(
     finally:
         if pending_best is not None:
             pending_best.cleanup()
-    del optimizer, parameters, policy, preprocessor, _postprocessor, loss
+    del loader_iter, loader, optimizer, parameters, policy, preprocessor, _postprocessor, loss
     if config.device.startswith("cuda"):
         torch.cuda.empty_cache()
     for snapshot in snapshots:
@@ -582,6 +676,10 @@ def train_pi05(
         "model_dir": primary["model_dir"],
         "mode": config.mode,
         "steps": steps,
+        "batch_size": config.training.batch_size,
+        "gradient_accumulation_steps": accum,
+        "effective_batch_size": effective_batch_size,
+        "amp_dtype": config.training.amp_dtype,
         "device": config.device,
         "duration_seconds": time.monotonic() - started,
         "source_samples": dict(counts),
@@ -594,5 +692,7 @@ def train_pi05(
     }
     if selection is not None:
         report["selection"] = selection
+    if hardware is not None:
+        report["hardware_profile"] = hardware
     (log_dir / "report.json").write_text(json.dumps(report, indent=2) + "\n")
     return report

@@ -17,14 +17,19 @@ from pathlib import Path
 
 from host import docker_pool as _pool
 from host.docker_pool import (
+    HARDWARE_CHOICES,
+    MAX_PARALLEL_WORKERS,
     ROOT,
     BaseDockerWorkers,
+    ResolvedHardwareOverride,
     automatic_workers,
     container_data_root,
     container_path_to_host,
     debug_root,
+    format_environment_summary,
     host_path_to_container,
     positive_int,
+    resolve_pool_hardware,
     scenario_root,
     shared_root_to_container,
 )
@@ -41,7 +46,17 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument(
         "--seed-start", type=int, default=None, help="first reset seed (default: random)"
     )
-    result.add_argument("--workers", default="auto", help="1..16 or auto (default: auto)")
+    result.add_argument(
+        "--workers",
+        default="auto",
+        help=f"1..{MAX_PARALLEL_WORKERS} or auto (default: auto)",
+    )
+    result.add_argument(
+        "--hardware",
+        choices=HARDWARE_CHOICES,
+        default=None,
+        help="orthogonal hardware profile for --workers auto (auto or profile name)",
+    )
     result.add_argument(
         "--max-failures",
         type=positive_int,
@@ -286,7 +301,13 @@ class DockerWorkers(BaseDockerWorkers):
             _pool.subprocess = original
 
 
-def _print_startup_info(args: argparse.Namespace, plan: dict, directory: Path) -> None:
+def _print_startup_info(
+    args: argparse.Namespace,
+    plan: dict,
+    directory: Path,
+    *,
+    hardware_resolved: ResolvedHardwareOverride | None = None,
+) -> None:
     print("=== 并行评估启动 ===", flush=True)
     selection = plan.get("selection") or {}
     if selection.get("mode") == "scenario":
@@ -298,6 +319,14 @@ def _print_startup_info(args: argparse.Namespace, plan: dict, directory: Path) -
     else:
         print(f"Runtime 配方: {args.runtime_config}", flush=True)
         print(f"Backend 配方: {args.backend_config}", flush=True)
+    if hardware_resolved is not None:
+        print(
+            f"硬件档位: {hardware_resolved.profile_name}（请求: {hardware_resolved.requested}） | "
+            f"{format_environment_summary(hardware_resolved.snapshot)}",
+            flush=True,
+        )
+        for hint in hardware_resolved.hints:
+            print(f"资源提示: {hint}", flush=True)
     print(
         f"局数: {args.episodes} | 起始 seed: {args.seed_start} | "
         f"并行 worker: {args.workers}（无可视化） | "
@@ -342,9 +371,20 @@ def main(argv: list[str] | None = None) -> int:
         segment = f"{args.robot}/{args.backend}/{args.task}"
     else:
         segment = "_direct"
-    args.workers = automatic_workers() if args.workers == "auto" else int(args.workers)
-    if not 1 <= args.workers <= 16:
-        cli.error("workers must be 1..16 or auto")
+    hardware_resolved: ResolvedHardwareOverride | None = None
+    if args.workers == "auto":
+        if args.hardware is not None:
+            hardware_resolved = resolve_pool_hardware(args.hardware)
+            args.workers = int(hardware_resolved.overrides["parallel_workers"])
+        else:
+            args.workers = automatic_workers()
+    else:
+        try:
+            args.workers = int(args.workers)
+        except ValueError:
+            cli.error(f"workers must be 1..{MAX_PARALLEL_WORKERS} or auto")
+    if not 1 <= args.workers <= MAX_PARALLEL_WORKERS:
+        cli.error(f"workers must be 1..{MAX_PARALLEL_WORKERS} or auto")
     if args.domain_base is None:
         args.domain_base = random.randint(100, 200 - args.workers)
     if not 0 <= args.domain_base <= 232 - args.workers + 1:
@@ -385,7 +425,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         plan = docker.preflight()
         args.workers = min(args.workers, args.episodes)
-        _print_startup_info(args, plan, directory)
+        _print_startup_info(args, plan, directory, hardware_resolved=hardware_resolved)
         directory.parent.mkdir(parents=True, exist_ok=True)
         workers = docker.prepare(plan)
         print(f"正在启动 {args.workers} 个无头仿真 worker 并等待就绪...", flush=True)

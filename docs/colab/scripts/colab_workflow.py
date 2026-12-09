@@ -8,11 +8,25 @@ import os
 import shlex
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
+
+_CONTRACTS_SRC = Path(__file__).resolve().parents[3] / "shared" / "common" / "python" / "contracts" / "src"
+if _CONTRACTS_SRC.is_dir() and str(_CONTRACTS_SRC) not in sys.path:
+    sys.path.insert(0, str(_CONTRACTS_SRC))
+
+from robot_contracts.hardware import (  # noqa: E402
+    can_stage_in_shm,
+    detect_hardware,
+    format_environment_summary,
+    memory_and_shm_hints,
+    read_ram_and_shm,
+    resolve_training_hardware,
+)
 
 from .drive_sync import SyncContext, download_dataset, remote_file_modtimes, upload_dataset
 from .loss_plot import display_loss_plot, load_metrics, render_loss_plot
@@ -99,27 +113,6 @@ def setup_learning_env(
     if use_drive_cache:
         print(f"回传新增缓存到 {remote_cache}...")
         subprocess.run(["rclone", "copy", str(cache_local), remote_cache, "--transfers", "4"], check=False)
-
-
-def _read_ram_and_shm() -> dict[str, int]:
-    mem_total = 0
-    mem_avail = 0
-    try:
-        for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
-            if line.startswith("MemTotal:"):
-                mem_total = int(line.split(":", 1)[1].strip().split()[0]) * 1024
-            elif line.startswith("MemAvailable:"):
-                mem_avail = int(line.split(":", 1)[1].strip().split()[0]) * 1024
-    except (OSError, ValueError, IndexError):
-        pass
-    shm_free = shutil.disk_usage("/dev/shm").free if Path("/dev/shm").exists() else 0
-    shm_total = shutil.disk_usage("/dev/shm").total if Path("/dev/shm").exists() else 0
-    return {
-        "mem_total": mem_total,
-        "mem_avail": mem_avail,
-        "shm_total": shm_total,
-        "shm_free": shm_free,
-    }
 
 
 def _remove_path(path: Path) -> None:
@@ -210,15 +203,10 @@ def convert_dataset(
         raw_archive=raw_archive,
     )
 
-    mem_info = _read_ram_and_shm()
-    cpu_count = os.cpu_count() or 1
-    print(
-        f"[转换环境] CPU: {cpu_count} 核 | RAM: {mem_info['mem_avail'] / (1024**3):.1f}/"
-        f"{mem_info['mem_total'] / (1024**3):.1f} GiB | "
-        f"/dev/shm: {mem_info['shm_free'] / (1024**3):.1f}/{mem_info['shm_total'] / (1024**3):.1f} GiB"
-    )
-    if 0 < mem_info["mem_total"] < 20 * (1024**3):
-        print("[提示] 当前总内存低于 20 GiB，若数据量较大建议在 Colab 切换为高 RAM 运行时。")
+    snapshot = detect_hardware()
+    print(f"[转换环境] {format_environment_summary(snapshot)}")
+    for hint in memory_and_shm_hints(snapshot):
+        print(f"[提示] {hint}")
 
     remote_datasets = f"{ctx.remote_task_dir}/datasets"
     if raw_archive not in remote_file_modtimes(remote_datasets):
@@ -236,13 +224,7 @@ def convert_dataset(
         subprocess.run(["rclone", "copyto", remote_raw_archive, str(tmp_tar), "--progress"], check=True)
 
         tar_bytes = tmp_tar.stat().st_size
-        mem_now = _read_ram_and_shm()
-        needed_bytes = int(tar_bytes * 1.3)
-        can_use_shm = (
-            use_shm
-            and mem_now["shm_free"] >= needed_bytes + 8 * (1024**3)
-            and mem_now["mem_avail"] >= needed_bytes + 10 * (1024**3)
-        )
+        can_use_shm = use_shm and can_stage_in_shm(tar_bytes, detect_hardware())
 
         _remove_path(raw_dir)
         datasets_dir.mkdir(parents=True, exist_ok=True)
@@ -295,7 +277,7 @@ def convert_dataset(
                     continue
                 last_done = done_ep
                 last_report_t = now_t
-                mem_cur = _read_ram_and_shm()
+                mem_cur = read_ram_and_shm()
                 used_gb = max(0, mem_cur["mem_total"] - mem_cur["mem_avail"]) / (1024**3)
                 total_gb = mem_cur["mem_total"] / (1024**3)
                 elapsed = now_t - started_t
@@ -542,8 +524,10 @@ def _read_base_training_config(venv_python: Path, src_cfg: Path, mode: str) -> d
         "print(json.dumps({"
         "'amp_dtype': tr.get('amp_dtype', 'bfloat16'), "
         "'batch_size': int(tr['batch_size']), "
+        "'gradient_accumulation_steps': int(tr.get('gradient_accumulation_steps', 1)), "
         "'num_workers': int(tr.get('num_workers', 4)), "
         "'prefetch_factor': int(tr.get('prefetch_factor', 2)), "
+        "'pin_memory': bool(tr.get('pin_memory', True)), "
         "'lr': float(tr['lr']), "
         "'lr_backbone': None if tr.get('lr_backbone') is None else float(tr['lr_backbone']), "
         "'visual_aug_enabled': bool(va.get('enabled', False)), "
@@ -593,6 +577,9 @@ def _act_training_overlay(mode: str, overrides: dict[str, Any]) -> dict[str, Any
         key: overrides[key]
         for key in ("amp_dtype", "batch_size", "num_workers", "prefetch_factor", "lr", "lr_backbone")
     }
+    for optional_key in ("gradient_accumulation_steps", "pin_memory"):
+        if optional_key in overrides and overrides[optional_key] is not None:
+            training[optional_key] = overrides[optional_key]
     training["visual_augmentation"] = {
         "enabled": overrides["visual_aug_enabled"],
         "camera_dropout_prob": overrides["camera_dropout_prob"],
@@ -617,7 +604,9 @@ def run_training(
     plot_every_steps: int = 1000,
     max_steps: int | None = None,
     auto_probe: bool = True,
+    hardware: str | None = None,
     batch_size: int | None = None,
+    gradient_accumulation_steps: int | None = None,
     num_workers: int | None = None,
     prefetch_factor: int | None = None,
     scale_lr_sqrt: bool = False,
@@ -634,56 +623,64 @@ def run_training(
     base_info = _read_base_training_config(venv_python, src_cfg, mode)
     base_amp_dtype = base_info["amp_dtype"]
     base_batch_size = int(base_info["batch_size"])
+    base_grad_accum = int(base_info.get("gradient_accumulation_steps", 1))
     base_num_workers = int(base_info["num_workers"])
     base_prefetch_factor = int(base_info["prefetch_factor"])
+    base_pin_memory = bool(base_info.get("pin_memory", True))
     base_lr = float(base_info["lr"])
     base_lr_backbone = base_info["lr_backbone"]
     base_aug_enabled = bool(base_info["visual_aug_enabled"])
     base_cam_dropout = float(base_info["camera_dropout_prob"])
     default_steps = int(base_info["default_steps"])
 
-    if auto_probe and probe_output.is_file():
+    hardware_hints: tuple[str, ...] = ()
+    target_pin_memory = base_pin_memory
+    if hardware is None and auto_probe and probe_output.is_file():
         rec = json.loads(probe_output.read_text(encoding="utf-8"))["recommended"]
         target_amp_dtype = str(rec["amp_dtype"])
         target_batch_size = int(rec["batch_size"])
+        target_grad_accum = int(rec.get("gradient_accumulation_steps", base_grad_accum))
         target_num_workers = int(rec["num_workers"])
         target_prefetch_factor = int(rec["prefetch_factor"])
         param_source = f"硬件探测 ({probe_output.name})"
     else:
-        gpu_probe = json.loads(
-            subprocess.run(
-                [
-                    str(venv_python),
-                    "-c",
-                    (
-                        "import json, torch; "
-                        "cuda_ok = torch.cuda.is_available(); "
-                        "cap = list(torch.cuda.get_device_capability(0)) if cuda_ok else [0, 0]; "
-                        "print(json.dumps({'amp_dtype': 'bfloat16' if (cuda_ok and cap[0] >= 8) else 'float16'}))"
-                    ),
-                ],
-                check=True,
-                capture_output=True,
-                text=True,
-            ).stdout.strip()
+        hw_spec = "auto" if hardware is None else hardware
+        resolved_hw = resolve_training_hardware(
+            hw_spec,
+            family="act",
+            base_batch_size=base_batch_size,
+            base_grad_accum=base_grad_accum,
         )
-        target_amp_dtype = str(gpu_probe["amp_dtype"])
-        target_batch_size = base_batch_size
-        target_num_workers = min(8, max(2, os.cpu_count() or 2))
-        target_prefetch_factor = base_prefetch_factor
-        param_source = "默认配方 + 硬件能力检测"
+        hw = resolved_hw.overrides
+        target_amp_dtype = str(hw.get("amp_dtype", base_amp_dtype))
+        target_batch_size = int(hw["batch_size"])
+        target_grad_accum = int(hw["gradient_accumulation_steps"])
+        target_num_workers = int(hw["num_workers"])
+        target_prefetch_factor = int(hw["prefetch_factor"])
+        target_pin_memory = bool(hw["pin_memory"])
+        hardware_hints = resolved_hw.hints
+        param_source = (
+            f"自动硬件档位 ({resolved_hw.profile_name})"
+            if hardware is None
+            else f"硬件档位 ({resolved_hw.profile_name}, 请求={resolved_hw.requested})"
+        )
+        print(f"[训练环境] {format_environment_summary(resolved_hw.snapshot)}")
 
     if batch_size is not None:
         target_batch_size = int(batch_size)
+    if gradient_accumulation_steps is not None:
+        target_grad_accum = int(gradient_accumulation_steps)
     if num_workers is not None:
         target_num_workers = int(num_workers)
     if prefetch_factor is not None:
         target_prefetch_factor = int(prefetch_factor)
 
+    base_effective_batch = base_batch_size * base_grad_accum
+    effective_batch = target_batch_size * target_grad_accum
     target_lr = base_lr
     target_lr_backbone = base_lr_backbone
-    if scale_lr_sqrt and target_batch_size != base_batch_size:
-        lr_scale = math.sqrt(target_batch_size / base_batch_size)
+    if scale_lr_sqrt and effective_batch != base_effective_batch:
+        lr_scale = math.sqrt(effective_batch / base_effective_batch)
         target_lr = base_lr * lr_scale
         if base_lr_backbone is not None:
             target_lr_backbone = base_lr_backbone * lr_scale
@@ -698,7 +695,7 @@ def run_training(
         effective_base_steps = int(base_steps) if base_steps is not None else default_steps
         target_steps = compute_scaled_steps(
             effective_base_steps,
-            target_batch_size,
+            effective_batch,
             reference_batch_size=reference_batch_size,
             step_multiple=step_multiple,
             auto_scale=auto_scale_steps,
@@ -706,7 +703,8 @@ def run_training(
         if auto_scale_steps:
             step_desc = (
                 f"基准 {effective_base_steps} @ batch={reference_batch_size} -> "
-                f"batch={target_batch_size} 向上取整至 {step_multiple} 的倍数 = {target_steps}"
+                f"eff_batch={target_batch_size}x{target_grad_accum}={effective_batch} "
+                f"向上取整至 {step_multiple} 的倍数 = {target_steps}"
             )
         else:
             step_desc = f"固定基准步数 {target_steps}（已禁用按 batch 缩放）"
@@ -718,8 +716,10 @@ def run_training(
     needs_temp_cfg = (
         target_amp_dtype != base_amp_dtype
         or target_batch_size != base_batch_size
+        or target_grad_accum != base_grad_accum
         or target_num_workers != base_num_workers
         or target_prefetch_factor != base_prefetch_factor
+        or target_pin_memory != base_pin_memory
         or target_lr != base_lr
         or target_lr_backbone != base_lr_backbone
         or target_aug_enabled != base_aug_enabled
@@ -728,12 +728,16 @@ def run_training(
     )
 
     print(f"参数来源: {param_source}")
+    for hint in hardware_hints:
+        print(f"[提示] {hint}")
     print(f"步数策略: {step_desc}")
     print(
-        f"有效训练参数: batch_size={target_batch_size} | num_workers={target_num_workers} | "
-        f"prefetch_factor={target_prefetch_factor} | amp_dtype={target_amp_dtype} | "
-        f"lr={target_lr:g} | lr_backbone={target_lr_backbone} | steps={target_steps} | "
-        f"visual_aug={target_aug_enabled} | camera_dropout_prob={target_cam_dropout:g}"
+        f"有效训练参数: batch_size={target_batch_size} | grad_accum={target_grad_accum} "
+        f"(eff={effective_batch}) | num_workers={target_num_workers} | "
+        f"prefetch_factor={target_prefetch_factor} | pin_memory={target_pin_memory} | "
+        f"amp_dtype={target_amp_dtype} | lr={target_lr:g} | lr_backbone={target_lr_backbone} | "
+        f"steps={target_steps} | visual_aug={target_aug_enabled} | "
+        f"camera_dropout_prob={target_cam_dropout:g}"
     )
 
     train_args = [
@@ -742,7 +746,7 @@ def run_training(
     ]
     if needs_temp_cfg:
         debug_recipes = work / "output" / robot / backend / task / "debug" / "recipes"
-        overrides = {
+        overrides: dict[str, Any] = {
             "amp_dtype": target_amp_dtype,
             "batch_size": target_batch_size,
             "num_workers": target_num_workers,
@@ -753,6 +757,10 @@ def run_training(
             "camera_dropout_prob": target_cam_dropout,
             "steps": target_steps if steps_differ_from_default else None,
         }
+        if target_grad_accum != base_grad_accum:
+            overrides["gradient_accumulation_steps"] = target_grad_accum
+        if target_pin_memory != base_pin_memory:
+            overrides["pin_memory"] = target_pin_memory
         variant = _write_training_variant(
             src_cfg, debug_recipes, "act-colab", _act_training_overlay(mode, overrides)
         )
@@ -773,7 +781,10 @@ def run_training(
     stop_event = threading.Event()
     io_lock = threading.Lock()
     state: dict[str, Any] = {"metrics_path": None, "plot_path": None, "display_id": None}
-    plot_title = f"{robot}/{backend}/{task} ({mode}, batch={target_batch_size}, steps={target_steps})"
+    batch_label = (
+        f"{target_batch_size}x{target_grad_accum}" if target_grad_accum > 1 else str(target_batch_size)
+    )
+    plot_title = f"{robot}/{backend}/{task} ({mode}, batch={batch_label}, steps={target_steps})"
 
     def _find_active_metrics() -> Path | None:
         if state["metrics_path"] is not None:

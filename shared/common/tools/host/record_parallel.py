@@ -16,12 +16,17 @@ from pathlib import Path
 from host import docker_pool as _pool
 from host.docker_pool import (
     CONTAINER_MOUNTS,
+    HARDWARE_CHOICES,
+    MAX_PARALLEL_WORKERS,
     ROOT,
     BaseDockerWorkers,
+    ResolvedHardwareOverride,
     automatic_workers,
     container_path_to_host,
+    format_environment_summary,
     host_path_to_container,
     positive_int,
+    resolve_pool_hardware,
     scenario_root,
     shared_root_to_container,
 )
@@ -49,7 +54,17 @@ def parser() -> argparse.ArgumentParser:
         type=positive_int,
         help="resume until the campaign has this many qualified episodes in total",
     )
-    result.add_argument("--workers", default="auto", help="1..16 or auto (default: auto)")
+    result.add_argument(
+        "--workers",
+        default="auto",
+        help=f"1..{MAX_PARALLEL_WORKERS} or auto (default: auto)",
+    )
+    result.add_argument(
+        "--hardware",
+        choices=HARDWARE_CHOICES,
+        default=None,
+        help="orthogonal hardware profile for --workers auto (auto or profile name)",
+    )
     result.add_argument(
         "--max-failures",
         type=positive_int,
@@ -248,7 +263,11 @@ class DockerWorkers(BaseDockerWorkers):
 
 
 def _print_startup_info(
-    args: argparse.Namespace, plan: dict, directory: Path
+    args: argparse.Namespace,
+    plan: dict,
+    directory: Path,
+    *,
+    hardware_resolved: ResolvedHardwareOverride | None = None,
 ) -> None:
     print(f"=== 并行采集启动 ({args.source}) ===", flush=True)
     selection = plan.get("selection") or {}
@@ -262,6 +281,14 @@ def _print_startup_info(
         print(f"Campaign 配置: {args.campaign_config}", flush=True)
         print(f"Runtime 配置: {args.runtime_config}", flush=True)
         print(f"Backend 配置: {args.backend_config}", flush=True)
+    if hardware_resolved is not None:
+        print(
+            f"硬件档位: {hardware_resolved.profile_name}（请求: {hardware_resolved.requested}） | "
+            f"{format_environment_summary(hardware_resolved.snapshot)}",
+            flush=True,
+        )
+        for hint in hardware_resolved.hints:
+            print(f"资源提示: {hint}", flush=True)
     target = (
         f"目标总数 {args.target_episodes}"
         if args.target_episodes is not None
@@ -319,9 +346,17 @@ def main(argv: list[str] | None = None) -> int:
                     "one of --robot/--backend/--task or all of --campaign-config/"
                     "--runtime-config/--backend-config is required"
                 )
-        args.workers = automatic_workers() if args.workers == "auto" else int(args.workers)
-        if not 1 <= args.workers <= 16:
-            raise ValueError("workers must be 1..16 or auto")
+        hardware_resolved: ResolvedHardwareOverride | None = None
+        if args.workers == "auto":
+            if args.hardware is not None:
+                hardware_resolved = resolve_pool_hardware(args.hardware)
+                args.workers = int(hardware_resolved.overrides["parallel_workers"])
+            else:
+                args.workers = automatic_workers()
+        else:
+            args.workers = int(args.workers)
+        if not 1 <= args.workers <= MAX_PARALLEL_WORKERS:
+            raise ValueError(f"workers must be 1..{MAX_PARALLEL_WORKERS} or auto")
         if args.domain_base is None:
             args.domain_base = random.randint(100, 200 - args.workers)
         if not 0 <= args.domain_base <= 232 - args.workers + 1:
@@ -355,13 +390,13 @@ def main(argv: list[str] | None = None) -> int:
             if reached:
                 if args.episodes is None:
                     args.episodes = 0
-                _print_startup_info(args, plan, directory)
+                _print_startup_info(args, plan, directory, hardware_resolved=hardware_resolved)
                 return 0
             args.workers = min(args.workers, args.episodes)
-            _print_startup_info(args, plan, directory)
+            _print_startup_info(args, plan, directory, hardware_resolved=hardware_resolved)
         else:
             args.workers = min(args.workers, args.episodes)
-            _print_startup_info(args, plan, directory)
+            _print_startup_info(args, plan, directory, hardware_resolved=hardware_resolved)
         directory.parent.mkdir(parents=True, exist_ok=True)
         workers = docker.prepare(plan)
         print(f"正在启动 {args.workers} 个无头仿真 worker 并等待就绪...", flush=True)

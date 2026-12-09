@@ -242,6 +242,9 @@ class TrainingConfig(StrictMappingModel):
     batch_size: Annotated[PositiveInt, Field(le=256)] = Field(
         validation_alias=AliasPath("training", "batch_size")
     )
+    gradient_accumulation_steps: Annotated[PositiveInt, Field(le=256)] = Field(
+        default=1, validation_alias=AliasPath("training", "gradient_accumulation_steps")
+    )
     num_workers: Annotated[NonNegativeInt, Field(le=32)] = Field(
         default=4, validation_alias=AliasPath("training", "num_workers")
     )
@@ -458,6 +461,7 @@ def training_before(data: object) -> object:
         data.get("training"),
         {
             "batch_size",
+            "gradient_accumulation_steps",
             "num_workers",
             "pin_memory",
             "prefetch_factor",

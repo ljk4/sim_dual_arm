@@ -9,18 +9,74 @@ from host import docker_pool, record_parallel
 
 
 @pytest.mark.parametrize("cpus,memory_gib,gpu_free,expected", [
-    (16, 12, 5600, 4), (4, 12, 5600, 1), (16, 12, 2560, 2), (16, 2.5, 5600, 1),
+    (16, 12, 5600, 4),
+    (4, 12, 5600, 1),
+    (16, 12, 2560, 2),
+    (16, 2.5, 5600, 1),
+    (16, 48, 30000, 7),
+    (24, 48, 30000, 11),
+    (32, 48, 30000, 15),
+    (64, 128, 80000, 16),
 ])
 def test_auto_workers_respects_cpu_memory_and_gpu_headroom(
     monkeypatch, cpus, memory_gib, gpu_free, expected
 ):
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     monkeypatch.setattr(docker_pool.os, "sched_getaffinity", lambda _: set(range(cpus)))
-    monkeypatch.setattr(Path, "read_text", lambda self: f"MemAvailable: {int(memory_gib*2**20)} kB")
     monkeypatch.setattr(
-        docker_pool.subprocess, "run",
-        lambda *args, **kwargs: SimpleNamespace(returncode=0, stdout=f"{gpu_free}\n"),
+        Path,
+        "read_text",
+        lambda self, *args, **kwargs: f"MemAvailable: {int(memory_gib*2**20)} kB",
+    )
+    monkeypatch.setattr(
+        docker_pool.subprocess,
+        "run",
+        lambda *args, **kwargs: SimpleNamespace(
+            returncode=0,
+            stdout=f"NVIDIA Test GPU, {max(gpu_free, 6144)}, {gpu_free}, 8.9, GPU-test\n",
+        ),
     )
     assert record_parallel.automatic_workers() == expected
+
+
+def test_record_and_eval_parallel_accept_hardware_profile(tmp_path, monkeypatch):
+    from host import eval_parallel
+
+    seen_record: list[int] = []
+
+    class _CaptureRecord(_FakeDocker):
+        def __init__(self, args, directory):
+            seen_record.append(args.workers)
+            super().__init__(args, directory, [])
+
+    monkeypatch.setattr(record_parallel, "DockerWorkers", _CaptureRecord)
+    assert (
+        record_parallel.main(
+            [
+                "--project-root", str(tmp_path),
+                "--robot", "synthetic_sim", "--backend", "mujoco", "--task", "stack",
+                "--episodes", "20", "--hardware", "gpu_32g",
+            ]
+        )
+        == 0
+    )
+    assert seen_record == [16]
+
+    parsed_eval = eval_parallel.parser().parse_args(
+        ["--robot", "synthetic_sim", "--backend", "mujoco", "--task", "stack", "--hardware", "gpu_24g"]
+    )
+    assert parsed_eval.hardware == "gpu_24g"
+    assert parsed_eval.workers == "auto"
+
+    with pytest.raises(SystemExit) as error:
+        record_parallel.main(
+            [
+                "--project-root", str(tmp_path),
+                "--robot", "synthetic_sim", "--backend", "mujoco", "--task", "stack",
+                "--hardware", "unknown_tier",
+            ]
+        )
+    assert error.value.code == 2
 
 
 @pytest.mark.parametrize("arguments", [

@@ -11,6 +11,14 @@ import time
 from collections.abc import Sequence
 from pathlib import Path
 
+from robot_contracts.hardware import (
+    HARDWARE_CHOICES,
+    GpuInfo,
+    ResolvedHardwareOverride,
+    detect_hardware,
+    format_environment_summary,
+    resolve_training_hardware,
+)
 from robot_contracts.project_paths import dataset_name, named_dataset_root, project_path
 from robot_dataset_io.errors import ExportError
 
@@ -138,6 +146,12 @@ def build_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=None,
         help="override configured visual augmentation",
+    )
+    train_parser.add_argument(
+        "--hardware",
+        choices=HARDWARE_CHOICES,
+        default=None,
+        help="in-memory orthogonal hardware resource profile override (auto or profile name)",
     )
 
     for command_parser in (convert_parser, train_parser):
@@ -284,6 +298,53 @@ def _selection_manifest(
     return result
 
 
+def _torch_gpu_probe() -> GpuInfo | None:
+    try:
+        import torch
+    except ImportError:
+        return None
+    if not torch.cuda.is_available():
+        return None
+    index = torch.cuda.current_device()
+    props = torch.cuda.get_device_properties(index)
+    total_mib = int(props.total_memory // (1024 * 1024))
+    try:
+        free_bytes, total_bytes = torch.cuda.mem_get_info(index)
+        free_mib = int(free_bytes // (1024 * 1024))
+        total_mib = int(total_bytes // (1024 * 1024))
+    except RuntimeError:
+        free_mib = total_mib
+    return GpuInfo(
+        name=props.name,
+        memory_total_mib=total_mib,
+        memory_free_mib=free_mib,
+        compute_major=int(props.major),
+        compute_minor=int(props.minor),
+    )
+
+
+def _resolve_hardware_override(
+    spec: str | None,
+    *,
+    family: str,
+    base_batch_size: int,
+    base_grad_accum: int,
+    allow_torch_fallback: bool = True,
+) -> ResolvedHardwareOverride | None:
+    if spec is None:
+        return None
+    snapshot = detect_hardware()
+    if allow_torch_fallback and snapshot.gpu is None and snapshot.gpu_query_failed:
+        snapshot = detect_hardware(gpu_probe=_torch_gpu_probe)
+    return resolve_training_hardware(
+        spec,
+        family=family,  # type: ignore[arg-type]
+        base_batch_size=base_batch_size,
+        base_grad_accum=base_grad_accum,
+        snapshot=snapshot,
+    )
+
+
 def _training_overrides(args: argparse.Namespace, root: Path) -> dict[str, object]:
     overrides: dict[str, object] = {}
     if getattr(args, "mode", None) is not None:
@@ -298,6 +359,8 @@ def _training_overrides(args: argparse.Namespace, root: Path) -> dict[str, objec
         overrides["allow_synthetic"] = True
     if getattr(args, "visual_augment", None) is not None:
         overrides["visual_augment"] = bool(args.visual_augment)
+    if getattr(args, "hardware", None) is not None:
+        overrides["hardware"] = args.hardware
     if getattr(args, "tag", None) is not None:
         overrides["tag"] = args.tag
     if getattr(args, "no_sample_filter", False):
@@ -321,6 +384,7 @@ def _print_effective_config(
     config: object,
     *,
     variant: dict | None = None,
+    hardware: ResolvedHardwareOverride | None = None,
 ) -> None:
     del config
     print(f"=== {title} ===", flush=True)
@@ -333,6 +397,17 @@ def _print_effective_config(
     print(f"配置文件路径:    {config_path}", flush=True)
     if variant is not None:
         print(f"变体配置路径:    {variant['variant']['path']}", flush=True)
+    if hardware is not None:
+        print(
+            f"硬件档位:        {hardware.profile_name}（请求: {hardware.requested}）",
+            flush=True,
+        )
+        print(
+            f"硬件探测:        {format_environment_summary(hardware.snapshot)}",
+            flush=True,
+        )
+        for hint in hardware.hints:
+            print(f"资源提示:        {hint}", flush=True)
     print("=" * (len(title) + 8), flush=True)
 
 
@@ -463,6 +538,14 @@ def _command_train(args: argparse.Namespace, root: Path) -> int:
     config_path, selection = _learning_selection(args, root, recipe_field="training")
     document, variant = _variant_recipe(args, root, config_path, selection, normalize_act_recipe)
     config = _training_config(args, config_path, selection, variant_document=document)
+    hardware = _resolve_hardware_override(
+        args.hardware,
+        family="act",
+        base_batch_size=config.batch_size,
+        base_grad_accum=config.gradient_accumulation_steps,
+    )
+    if hardware is not None:
+        config = config.model_copy(update=hardware.overrides)
     config.checkpoint.validate_mode(config.mode_spec.validation)
     _check_selection(
         selection,
@@ -474,11 +557,23 @@ def _command_train(args: argparse.Namespace, root: Path) -> int:
         if args.max_steps is None
         else min(config.mode_spec.steps, args.max_steps)
     )
+    eff_batch = config.batch_size * config.gradient_accumulation_steps
+    batch_text = (
+        f"{config.batch_size}×{config.gradient_accumulation_steps}={eff_batch}"
+        if config.gradient_accumulation_steps > 1
+        else str(config.batch_size)
+    )
     settings = [
         f"模式：{config.mode}；设备：{config.device}；目标：{steps} step；"
-        f"batch：{config.batch_size}",
+        f"batch：{batch_text}",
         f"学习率：{config.lr:g}；AMP：{config.amp_dtype if config.use_amp else '关闭'}；"
-        f"数据 worker：{config.num_workers}",
+        f"数据 worker：{config.num_workers}（prefetch={config.prefetch_factor}，"
+        f"pin_memory={'开' if config.pin_memory else '关'}）",
+        *(
+            [f"硬件档位：{hardware.profile_name}（请求：{hardware.requested}）"]
+            if hardware is not None
+            else []
+        ),
         (
             f"视觉增强：{'开启' if config.visual_augmentation.enabled else '关闭'}"
             "（仅 full 生效；"
@@ -491,7 +586,12 @@ def _command_train(args: argparse.Namespace, root: Path) -> int:
     default_log = _timestamped_log(config.logging.root / "_console", "train")
     if args.progress:
         _print_effective_config(
-            "ACT 训练配置与详细参数", config_path, selection, config, variant=variant
+            "ACT 训练配置与详细参数",
+            config_path,
+            selection,
+            config,
+            variant=variant,
+            hardware=hardware,
         )
         _write_effective_config_log(_resolve(args.log_file or default_log, root), config)
     with _operator_console(args, "ACT 训练配置", settings, default_log) as console:
@@ -506,6 +606,7 @@ def _command_train(args: argparse.Namespace, root: Path) -> int:
                 selection, dataset_recipe=True, variant=variant, config=config
             ),
             overrides=_training_overrides(args, root) or None,
+            hardware=None if hardware is None else hardware.to_record(),
         )
     if args.progress:
         val_l1 = report.get("best_val_l1")
@@ -574,13 +675,22 @@ def _command_train_pi05(args: argparse.Namespace, root: Path) -> int:
         else:
             data_root = _resolve(args.data_root, root)
         updates["sources"] = {name: source.model_copy(update={"root": data_root})}
+    training_updates: dict[str, object] = {}
     if args.visual_augment is not None:
-        augmentation = config.training.visual_augmentation.model_copy(
+        training_updates["visual_augmentation"] = config.training.visual_augmentation.model_copy(
             update={"enabled": args.visual_augment}
         )
-        updates["training"] = config.training.model_copy(
-            update={"visual_augmentation": augmentation}
-        )
+    hardware = _resolve_hardware_override(
+        args.hardware,
+        family="pi05",
+        base_batch_size=config.training.batch_size,
+        base_grad_accum=config.training.gradient_accumulation_steps,
+        allow_torch_fallback=not args.preflight_only,
+    )
+    if hardware is not None:
+        training_updates.update(hardware.overrides)
+    if training_updates:
+        updates["training"] = config.training.model_copy(update=training_updates)
     config = config.model_copy(update=updates)
     config.checkpoint.validate_mode(config.mode == "full")
     primary = next(iter(config.sources.values()))
@@ -596,10 +706,27 @@ def _command_train_pi05(args: argparse.Namespace, root: Path) -> int:
             report["selection"] = _selection_manifest(
                 selection, dataset_recipe=True, variant=variant, config=config
             )
+        if hardware is not None:
+            report["hardware_profile"] = hardware.to_record()
         _print(report)
         return 0
+    pi05_eff = config.training.batch_size * config.training.gradient_accumulation_steps
+    pi05_batch_text = (
+        f"{config.training.batch_size}×{config.training.gradient_accumulation_steps}={pi05_eff}"
+        if config.training.gradient_accumulation_steps > 1
+        else str(config.training.batch_size)
+    )
     settings = [
-        f"模式：{config.mode}；设备：{config.device}；batch：{config.training.batch_size}",
+        f"模式：{config.mode}；设备：{config.device}；batch：{pi05_batch_text}；"
+        f"AMP：{config.training.amp_dtype}；"
+        f"grad_ckpt={'开' if config.training.gradient_checkpointing else '关'}",
+        f"数据 worker：{config.training.num_workers}（prefetch={config.training.prefetch_factor}，"
+        f"pin_memory={'开' if config.training.pin_memory else '关'}）",
+        *(
+            [f"硬件档位：{hardware.profile_name}（请求：{hardware.requested}）"]
+            if hardware is not None
+            else []
+        ),
         f"基础权重：{config.base_dir}；tokenizer：{config.tokenizer_dir}",
         *[
             f"数据源 {name}（{source.domain}）：{source.root}；权重 {source.weight:g}"
@@ -609,7 +736,12 @@ def _command_train_pi05(args: argparse.Namespace, root: Path) -> int:
     ]
     default_log = _timestamped_log(config.logging_root / "_console", "pi05_train")
     _print_effective_config(
-        "Pi05 训练配置与详细参数", config_path, selection, config, variant=variant
+        "Pi05 训练配置与详细参数",
+        config_path,
+        selection,
+        config,
+        variant=variant,
+        hardware=hardware,
     )
     if args.progress:
         _write_effective_config_log(_resolve(args.log_file or default_log, root), config)
@@ -625,6 +757,7 @@ def _command_train_pi05(args: argparse.Namespace, root: Path) -> int:
                 _selection_manifest(selection, dataset_recipe=True, variant=variant)
                 if variant is not None else None
             ),
+            hardware=None if hardware is None else hardware.to_record(),
         )
     _print(report)
     return 0

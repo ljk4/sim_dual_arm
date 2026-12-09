@@ -76,6 +76,7 @@ class _TrainingContext:
     progress: ConsoleProgress | None = None
     selection: dict[str, Any] | None = None
     overrides: dict[str, Any] | None = None
+    hardware: dict[str, Any] | None = None
     stop_signal: int | None = None
     final_reason: str = "completed"
     interrupted: TrainingInterrupted | None = None
@@ -112,6 +113,7 @@ def _create_context(
     progress: ConsoleProgress | None = None,
     selection: dict[str, Any] | None = None,
     overrides: dict[str, Any] | None = None,
+    hardware: dict[str, Any] | None = None,
 ) -> _TrainingContext:
     config.checkpoint.validate_mode(config.mode_spec.validation)
     if config.mode == "full" and allow_synthetic:
@@ -142,6 +144,7 @@ def _create_context(
         progress=progress,
         selection=selection,
         overrides=overrides,
+        hardware=hardware,
         git_revision=git_commit(config.project_root),
         training_date=trained_on(),
     )
@@ -233,6 +236,8 @@ def _emit_model_ready(context: _TrainingContext) -> None:
         context.logger,
         "training.model_ready",
         batch_size=config.batch_size,
+        gradient_accumulation_steps=config.gradient_accumulation_steps,
+        effective_batch_size=config.batch_size * config.gradient_accumulation_steps,
         lr=config.lr,
         lr_backbone=(config.lr if config.lr_backbone is None else config.lr_backbone),
         visual_augmentation_enabled=config.visual_augmentation.enabled,
@@ -308,31 +313,42 @@ def _train_step(context: _TrainingContext, amp: tuple[bool, Any, Any]) -> dict[s
     import torch
 
     config = context.config
+    accum = int(config.gradient_accumulation_steps)
     amp_enabled, amp_dtype, scaler = amp
     scaler_enabled = bool(scaler.is_enabled())
     overflow_skips = 0
     while True:
         if context.stop_signal is not None:
             raise _signal_reason(context)
-        try:
-            batch = next(context.iterator)
-        except StopIteration:
-            context.iterator = iter(context.policy_loader)
-            batch = next(context.iterator)
         step_started = time.monotonic()
-        if _visual_augmentation_active(config):
-            batch = _augment_visual_batch(
-                batch,
-                config.visual_augmentation,
-                device=getattr(config, "device", None),
-            )
-        processed = _process_batch(context.pre, batch, _sample_keys(config))
         context.optimizer.zero_grad(set_to_none=True)
-        with torch.amp.autocast(device_type="cuda", dtype=amp_dtype, enabled=amp_enabled):
-            loss, loss_metrics = context.policy.forward(processed)
-        if not torch.isfinite(loss):
-            raise TrainingError(f"non-finite training loss at step {context.step}")
-        scaler.scale(loss).backward()
+        loss_sum = 0.0
+        l1_sum = 0.0
+        kl_sum = 0.0
+        for _ in range(accum):
+            if context.stop_signal is not None:
+                raise _signal_reason(context)
+            try:
+                batch = next(context.iterator)
+            except StopIteration:
+                context.iterator = iter(context.policy_loader)
+                batch = next(context.iterator)
+            if _visual_augmentation_active(config):
+                batch = _augment_visual_batch(
+                    batch,
+                    config.visual_augmentation,
+                    device=getattr(config, "device", None),
+                )
+            processed = _process_batch(context.pre, batch, _sample_keys(config))
+            with torch.amp.autocast(device_type="cuda", dtype=amp_dtype, enabled=amp_enabled):
+                loss, loss_metrics = context.policy.forward(processed)
+            if not torch.isfinite(loss):
+                raise TrainingError(f"non-finite training loss at step {context.step}")
+            backward_loss = loss if accum == 1 else loss / accum
+            scaler.scale(backward_loss).backward()
+            loss_sum += float(loss.detach().cpu())
+            l1_sum += float(loss_metrics.get("l1_loss", 0.0))
+            kl_sum += float(loss_metrics.get("kld_loss", 0.0))
         scaler.unscale_(context.optimizer)
         grad_norm = torch.nn.utils.clip_grad_norm_(
             context.policy.parameters(), config.grad_clip_norm
@@ -358,9 +374,9 @@ def _train_step(context: _TrainingContext, amp: tuple[bool, Any, Any]) -> dict[s
         if context.stop_signal is not None:
             raise _signal_reason(context)
         return {
-            "loss": float(loss.detach().cpu()),
-            "l1_loss": float(loss_metrics.get("l1_loss", 0.0)),
-            "kl_loss": float(loss_metrics.get("kld_loss", 0.0)),
+            "loss": loss_sum / accum,
+            "l1_loss": l1_sum / accum,
+            "kl_loss": kl_sum / accum,
             "grad_norm": float(grad_norm.detach().cpu()),
             "step_seconds": time.monotonic() - step_started,
         }
@@ -392,6 +408,8 @@ def _training_args(context: _TrainingContext, *, kind: str, step: int) -> dict[s
     model_values.pop("weights_path", None)
     training_values = {
         "batch_size": config.batch_size,
+        "gradient_accumulation_steps": config.gradient_accumulation_steps,
+        "effective_batch_size": config.batch_size * config.gradient_accumulation_steps,
         "num_workers": config.num_workers,
         "pin_memory": config.pin_memory,
         "prefetch_factor": config.prefetch_factor,
@@ -407,7 +425,7 @@ def _training_args(context: _TrainingContext, *, kind: str, step: int) -> dict[s
         "deterministic": config.deterministic,
         "visual_augmentation": config.visual_augmentation.model_dump(mode="json"),
     }
-    return {
+    payload = {
         "model_name": "act",
         "trained_at": context.training_date,
         "trained_on": context.training_date,
@@ -435,6 +453,9 @@ def _training_args(context: _TrainingContext, *, kind: str, step: int) -> dict[s
         "model_hyperparameters": model_values,
         "training_hyperparameters": training_values,
     }
+    if context.hardware is not None:
+        payload["hardware_profile"] = context.hardware
+    return payload
 
 
 def _schema(context: _TrainingContext) -> tuple[dict, dict]:
@@ -581,6 +602,11 @@ def _report_payload(context: _TrainingContext) -> dict[str, Any]:
     )
 
     report["checkpoints"] = {name: str(path) for name, path in context.checkpoints.items()}
+    report["batch_size"] = config.batch_size
+    report["gradient_accumulation_steps"] = config.gradient_accumulation_steps
+    report["effective_batch_size"] = config.batch_size * config.gradient_accumulation_steps
+    if context.hardware is not None:
+        report["hardware_profile"] = context.hardware
     return report
 
 
@@ -644,6 +670,7 @@ def train(
     progress: ConsoleProgress | None = None,
     selection: dict[str, Any] | None = None,
     overrides: dict[str, Any] | None = None,
+    hardware: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run one mode and export standalone policy packages."""
     context: _TrainingContext = _create_context(
@@ -653,6 +680,7 @@ def train(
         progress=progress,
         selection=selection,
         overrides=overrides,
+        hardware=hardware,
     )
     try:
         _prepare_training_context(context)

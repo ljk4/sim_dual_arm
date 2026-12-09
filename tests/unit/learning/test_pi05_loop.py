@@ -105,6 +105,7 @@ def test_tiny_training_updates_trainable_weights_and_reloads_saved_models(
         lambda *a, **k: SimpleNamespace(
             chunk_size=50,
             output_features={"action": SimpleNamespace(shape=(16,))},
+            dtype=k.get("dtype", "bfloat16"),
             gradient_checkpointing=True,
             freeze_vision_encoder=True,
             train_expert_only=True,
@@ -267,3 +268,87 @@ def test_pi05_checkpoint_write_failure_preserves_existing_weights(tmp_path, monk
     assert target.read_bytes() == b"existing complete checkpoint"
     assert memo.read_text(encoding="utf-8") == "saved_step: 2\n"
     assert not (root / "model.safetensors.tmp").exists()
+
+
+def test_pi05_gradient_accumulation_matches_effective_batch_and_records_hardware(
+    tmp_path, monkeypatch
+):
+    class IndexedRows:
+        def __getitem__(self, index):
+            return {
+                "observation.state": torch.full((16,), 0.1),
+                "action": torch.full((50, 16), 0.1 * (index + 1)),
+                "action_is_pad": torch.zeros(50, dtype=torch.bool),
+                "task": "Stack the cube.",
+            }
+
+    def run_once(subdir: str, *, batch_size: int, accum: int, amp_dtype: str = "bfloat16"):
+        root = tmp_path / subdir
+        cfg = _config(root)
+        cfg = cfg.model_copy(
+            update={
+                "mode": "smoke",
+                "training": cfg.training.model_copy(
+                    update={
+                        "batch_size": batch_size,
+                        "gradient_accumulation_steps": accum,
+                        "amp_dtype": amp_dtype,
+                    }
+                ),
+            }
+        )
+        mixed = MixedSources([("sim", IndexedRows(), np.arange(4), 1.0, ())])
+        validation = MixedSources([("sim", IndexedRows(), np.arange(4), 1.0, ())])
+        metadata = {
+            "policy": "pi05",
+            "synthetic": "true",
+            "pi05_config_json": "{}",
+            "observation_schema_json": json.dumps({"cameras": ["cam"]}),
+            "action_schema_json": json.dumps({"fps": 30}),
+        }
+        sources = [{"dataset_name": "base", "dataset_manifest_sha256": "f" * 64}]
+        monkeypatch.setattr(
+            training, "_prepare_sources", lambda *a, **k: (mixed, validation, metadata, sources)
+        )
+        cfg.base_dir.mkdir(parents=True)
+        save_file(TinyPolicy().state_dict(), cfg.base_dir / "model.safetensors")
+        monkeypatch.setattr(training, "load_pi05_weights", lambda *a: TinyPolicy())
+        monkeypatch.setattr(
+            training,
+            "pi05_config",
+            lambda *a, **k: SimpleNamespace(
+                chunk_size=50,
+                output_features={"action": SimpleNamespace(shape=(16,))},
+                dtype=k.get("dtype", "bfloat16"),
+                gradient_checkpointing=True,
+                freeze_vision_encoder=True,
+                train_expert_only=True,
+            ),
+        )
+        monkeypatch.setattr(training, "pi05_processors", lambda *a: (lambda x: x, lambda x: x))
+
+        def reload_model(path, _model_config):
+            policy = TinyPolicy()
+            policy.load_state_dict(load_file(path / "model.safetensors"), strict=True)
+            return policy
+
+        monkeypatch.setattr(training, "load_pi05_policy", reload_model)
+        hw_record = {"requested": "gpu_32g", "profile": "gpu_32g", "effective_batch_size": 4}
+        report = training.train_pi05(
+            cfg, allow_synthetic=True, hardware=hw_record if accum > 1 else None
+        )
+        weights = load_file(Path(report["model_dir"]) / "model.safetensors")
+        return report, weights
+
+    ref_report, ref_weights = run_once("ref", batch_size=4, accum=1, amp_dtype="float16")
+    acc_report, acc_weights = run_once("acc", batch_size=1, accum=4, amp_dtype="float16")
+
+    assert ref_report["source_samples"] == {"sim": 8}
+    assert acc_report["source_samples"] == {"sim": 8}
+    assert acc_report["batch_size"] == 1
+    assert acc_report["gradient_accumulation_steps"] == 4
+    assert acc_report["effective_batch_size"] == 4
+    assert acc_report["hardware_profile"]["profile"] == "gpu_32g"
+    torch.testing.assert_close(acc_weights["offset"], ref_weights["offset"], rtol=1e-5, atol=1e-6)
+    _, saved_meta = read_model_metadata(Path(acc_report["model_dir"]))
+    assert json.loads(saved_meta["pi05_config_json"])["dtype"] == "float32"

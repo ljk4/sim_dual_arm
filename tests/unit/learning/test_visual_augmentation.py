@@ -153,6 +153,7 @@ def test_train_step_and_cli_visual_augmentation_wiring(monkeypatch, mode, enable
             mode=mode,
             device="cpu",
             grad_clip_norm=10.0,
+            gradient_accumulation_steps=1,
             visual_augmentation=VisualAugmentationSpec(enabled=enabled),
         ),
         stop_signal=None,

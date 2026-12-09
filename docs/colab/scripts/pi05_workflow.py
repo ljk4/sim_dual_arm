@@ -140,6 +140,8 @@ def run_pi05_cloud_training(
     mode: str = "smoke",
     max_steps: int | None = 2,
     batch_size: int = 1,
+    gradient_accumulation_steps: int | None = None,
+    hardware: str | None = None,
     sources: dict | None = None,
     visual_augment: bool = True,
 ) -> Path:
@@ -154,12 +156,13 @@ def run_pi05_cloud_training(
         "--policy-family", "pi05", "--mode", mode,
     ]
     if sources is None:
-        overlay = {
-            "training": {
-                "batch_size": batch_size,
-                "visual_augmentation": {"enabled": visual_augment},
-            },
+        training_overlay: dict[str, Any] = {
+            "batch_size": batch_size,
+            "visual_augmentation": {"enabled": visual_augment},
         }
+        if gradient_accumulation_steps is not None:
+            training_overlay["gradient_accumulation_steps"] = int(gradient_accumulation_steps)
+        overlay = {"training": training_overlay}
         variant = _write_training_variant(
             recipe, task_output / "debug" / "recipes", "pi05-colab", overlay
         )
@@ -173,6 +176,8 @@ def run_pi05_cloud_training(
         # and enforce the binding's primary dataset recipe.
         document["mode"] = mode
         document["training"]["batch_size"] = batch_size
+        if gradient_accumulation_steps is not None:
+            document["training"]["gradient_accumulation_steps"] = int(gradient_accumulation_steps)
         document["training"]["visual_augmentation"]["enabled"] = visual_augment
         document["sources"] = sources
         debug = task_output / "debug" / "pi05-colab"
@@ -181,6 +186,8 @@ def run_pi05_cloud_training(
         config_path.write_text(yaml.safe_dump(document, sort_keys=False))
         command.extend(["--config", str(config_path)])
         report_pattern = repo_root / document["logging_root"]
+    if hardware is not None:
+        command.extend(["--hardware", hardware])
     previous_reports = set(report_pattern.glob("pi05_*/report.json"))
     if max_steps is not None:
         command.extend(["--max-steps", str(max_steps)])

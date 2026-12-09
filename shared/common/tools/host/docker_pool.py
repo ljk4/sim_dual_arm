@@ -19,6 +19,18 @@ import unicodedata
 from pathlib import Path
 from typing import TextIO
 
+_CONTRACTS_SRC = Path(__file__).resolve().parents[2] / "python" / "contracts" / "src"
+if _CONTRACTS_SRC.is_dir() and str(_CONTRACTS_SRC) not in sys.path:
+    sys.path.insert(0, str(_CONTRACTS_SRC))
+
+from robot_contracts import hardware as _hardware  # noqa: E402
+from robot_contracts.hardware import (  # noqa: E402
+    HARDWARE_CHOICES,
+    MAX_PARALLEL_WORKERS,
+    ResolvedHardwareOverride,
+    format_environment_summary,
+)
+
 ROOT = Path(os.environ.get("PROJECT_ROOT") or Path(__file__).resolve().parents[4])
 DIRECT_SEGMENT = "_direct"
 RESERVED_ROBOT_SEGMENTS = frozenset({"build"})
@@ -138,35 +150,19 @@ def positive_int(value: str) -> int:
     return number
 
 
-def automatic_workers() -> int:
-    cpus = (
-        len(os.sched_getaffinity(0))
-        if hasattr(os, "sched_getaffinity")
-        else os.cpu_count() or 1
+def resolve_pool_hardware(spec: str = "auto") -> ResolvedHardwareOverride:
+    """Resolve `parallel_workers` for host pools using live CPU/RAM/GPU detection."""
+    snapshot = _hardware.detect_hardware(run=subprocess.run)
+    return _hardware.resolve_parallel_hardware(
+        spec,
+        snapshot=snapshot,
+        max_workers=MAX_PARALLEL_WORKERS,
     )
-    limits = [4, max(1, cpus // 4)]
-    try:
-        memory = next(
-            line
-            for line in Path("/proc/meminfo").read_text().splitlines()
-            if line.startswith("MemAvailable:")
-        )
-        limits.append(max(1, (int(memory.split()[1]) - 1024 * 1024) // (1536 * 1024)))
-    except (OSError, StopIteration, ValueError):
-        pass
-    try:
-        result = subprocess.run(
-            ["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
-        )
-        if result.returncode == 0:
-            limits.append(max(1, (int(result.stdout.splitlines()[0]) - 512) // 1024))
-    except (OSError, ValueError, IndexError, subprocess.TimeoutExpired):
-        limits.append(2)
-    return min(limits)
+
+
+def automatic_workers(*, hardware: str = "auto") -> int:
+    """Compute safe parallel worker count (`1..16`) from CPU, RAM, and GPU headroom."""
+    return int(resolve_pool_hardware(hardware).overrides["parallel_workers"])
 
 
 def host_terminal_columns() -> int:
@@ -577,7 +573,10 @@ __all__ = [
     "BaseDockerWorkers",
     "CONTAINER_MOUNTS",
     "DIRECT_SEGMENT",
+    "HARDWARE_CHOICES",
+    "MAX_PARALLEL_WORKERS",
     "ROOT",
+    "ResolvedHardwareOverride",
     "ascii_bar",
     "automatic_workers",
     "container_data_root",
@@ -586,9 +585,11 @@ __all__ = [
     "finish_progress_line",
     "fit_terminal_line",
     "format_duration",
+    "format_environment_summary",
     "host_path_to_container",
     "host_terminal_columns",
     "positive_int",
+    "resolve_pool_hardware",
     "scenario_root",
     "scenario_segment",
     "shared_root_to_container",
