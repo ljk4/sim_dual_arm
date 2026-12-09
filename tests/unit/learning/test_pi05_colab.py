@@ -1,9 +1,11 @@
-"""Offline asset transfer and standard-entry dispatch for Pi05 Colab workflows."""
+"""Direct pinned Hugging Face asset download and standard-entry dispatch for Pi05 Colab workflows."""
 
 from __future__ import annotations
 
 import hashlib
 import json
+import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -49,110 +51,122 @@ def test_verify_pi05_assets_accepts_complete_pinned_assets(pi05_assets) -> None:
 
 def test_verify_pi05_assets_rejects_incomplete_tokenizer(pi05_assets) -> None:
     repo, weights, _spec = pi05_assets
-    missing = weights / "paligemma-3b-pt-224-tokenizer/tokenizer.json"
-    missing.unlink()
+    (weights / "paligemma-3b-pt-224-tokenizer/tokenizer.json").unlink()
     with pytest.raises(FileNotFoundError, match="tokenizer.json"):
         pi05_workflow.verify_pi05_assets(repo, weights)
 
 
-def test_upload_rejects_wrong_model_hash_before_transfer(
-    pi05_assets, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_verify_pi05_assets_rejects_wrong_model_hash(pi05_assets) -> None:
     repo, weights, _spec = pi05_assets
     (weights / "pi05_base/model.safetensors").write_bytes(b"different model")
-    calls: list[list[str]] = []
-    monkeypatch.setattr(
-        pi05_workflow.subprocess, "run", lambda command, **_kwargs: calls.append(command)
-    )
     with pytest.raises(ValueError, match="SHA-256"):
         pi05_workflow.verify_pi05_assets(repo, weights)
-    with pytest.raises(ValueError, match="SHA-256"):
-        pi05_workflow.upload_pi05_assets(repo_root=repo, weights_root=weights)
-    assert calls == []
 
 
-def _included_files(command: list[str]) -> list[str]:
-    return [command[index + 1] for index, value in enumerate(command[:-1]) if value == "--include"]
-
-
-def test_upload_uses_immutable_filtered_copy_and_checks_each_asset(
-    pi05_assets, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    repo, weights, spec = pi05_assets
-    calls: list[tuple[list[str], dict[str, Any]]] = []
-
-    def fake_run(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
-        calls.append((list(command), kwargs))
-        return subprocess.CompletedProcess(command, 0)
-
-    monkeypatch.setattr(pi05_workflow.subprocess, "run", fake_run)
-    pi05_workflow.upload_pi05_assets(
-        repo_root=repo, weights_root=weights, rclone_remote="gdrive:pi05-offline/"
+def test_prompt_hf_token_uses_env_or_masked_prompt(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HF_TOKEN", "  token-from-env  ")
+    monkeypatch.setattr(
+        pi05_workflow.getpass,
+        "getpass",
+        lambda _msg: pytest.fail("getpass should not be called when HF_TOKEN is already set"),
     )
+    assert pi05_workflow.prompt_hf_token() == "token-from-env"
 
-    assert len(calls) == 2 * len(spec)
-    for index, (name, asset) in enumerate(spec.items()):
-        copy, copy_kwargs = calls[index * 2]
-        check, check_kwargs = calls[index * 2 + 1]
-        remote = f"gdrive:pi05-offline/third_party/weights/{name}"
-        assert copy[:4] == ["rclone", "copy", str(weights / name), remote]
-        assert {"--immutable", "--checksum", "--copy-links"}.issubset(copy)
-        assert _included_files(copy) == [f"/{filename}" for filename in asset["files"]]
-        assert copy_kwargs["check"] is True
-        assert check[:5] == ["rclone", "check", str(weights / name), remote, "--one-way"]
-        assert _included_files(check) == [f"/{filename}" for filename in asset["files"]]
-        assert check_kwargs["check"] is True
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+    monkeypatch.setattr(pi05_workflow.getpass, "getpass", lambda _msg: "  token-from-prompt \n")
+    assert pi05_workflow.prompt_hf_token() == "token-from-prompt"
+
+    monkeypatch.setattr(pi05_workflow.getpass, "getpass", lambda _msg: "   ")
+    with pytest.raises(ValueError, match="HF_TOKEN"):
+        pi05_workflow.prompt_hf_token()
 
 
 @pytest.mark.parametrize("corrupt_model", [False, True])
-def test_download_filters_files_and_verifies_the_received_model(
+def test_download_fetches_pinned_hf_files_via_env_token_and_verifies_hash(
     pi05_assets, monkeypatch: pytest.MonkeyPatch, corrupt_model: bool
 ) -> None:
     repo, prepared, spec = pi05_assets
+    venv_python = repo / ".venv/bin/python"
+    venv_python.parent.mkdir(parents=True)
+    venv_python.write_text("", encoding="utf-8")
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    monkeypatch.setenv("TRANSFORMERS_OFFLINE", "1")
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+    secret = "fake-readonly-token-value"
     calls: list[tuple[list[str], dict[str, Any]]] = []
 
     def fake_run(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         calls.append((list(command), kwargs))
-        assert command[:2] == ["rclone", "copy"]
-        name = command[2].rsplit("/", 1)[-1]
-        destination = Path(command[3])
-        destination.mkdir(parents=True)
-        for filename in spec[name]["files"]:
-            content = (prepared / name / filename).read_bytes()
-            if corrupt_model and filename == "model.safetensors":
-                content = b"corrupted in transfer"
-            (destination / filename).write_bytes(content)
+        assert all(secret not in arg for arg in command)
+        plan = json.loads(command[3])
+        assert len(plan) == len(spec)
+        for (name, asset), item in zip(spec.items(), plan, strict=True):
+            assert item["repo_id"] == asset["repo_id"]
+            assert item["revision"] == asset["revision"]
+            assert item["files"] == asset["files"]
+            destination = Path(item["target"])
+            assert destination == repo / "third_party/weights" / name
+            destination.mkdir(parents=True, exist_ok=True)
+            for filename in item["files"]:
+                content = (prepared / name / filename).read_bytes()
+                if corrupt_model and filename == "model.safetensors":
+                    content = b"corrupted in transfer"
+                (destination / filename).write_bytes(content)
         return subprocess.CompletedProcess(command, 0)
 
     monkeypatch.setattr(pi05_workflow.subprocess, "run", fake_run)
     if corrupt_model:
         with pytest.raises(ValueError, match="SHA-256"):
-            pi05_workflow.download_pi05_assets(repo_root=repo, rclone_remote="gdrive:pi05-offline/")
+            pi05_workflow.download_pi05_assets(repo_root=repo, hf_token=f" {secret} ")
     else:
         assert (
-            pi05_workflow.download_pi05_assets(repo_root=repo, rclone_remote="gdrive:pi05-offline/")
+            pi05_workflow.download_pi05_assets(repo_root=repo, hf_token=f" {secret} ")
             == repo / "third_party/weights"
         )
 
-    assert len(calls) == len(spec)
-    for (name, asset), (command, kwargs) in zip(spec.items(), calls, strict=True):
-        assert command[:4] == [
-            "rclone",
-            "copy",
-            f"gdrive:pi05-offline/third_party/weights/{name}",
-            str(repo / "third_party/weights" / name),
-        ]
-        assert {"--immutable", "--checksum"}.issubset(command)
-        assert _included_files(command) == [f"/{filename}" for filename in asset["files"]]
-        assert kwargs["check"] is True
+    assert len(calls) == 1
+    command, kwargs = calls[0]
+    assert command[0] == str(venv_python)
+    assert command[1] == "-c"
+    assert kwargs["check"] is True
+    assert kwargs["env"]["HF_TOKEN"] == secret
+    assert kwargs["env"]["HF_HUB_OFFLINE"] == "0"
+    assert kwargs["env"]["HF_DATASETS_OFFLINE"] == "0"
+    assert kwargs["env"]["TRANSFORMERS_OFFLINE"] == "0"
+    assert "HF_TOKEN" not in os.environ
+    for name in spec:
         assert not (repo / "third_party/weights" / name / "unrelated.bin").exists()
 
 
-@pytest.mark.parametrize("operation", ["upload", "download"])
-def test_asset_transfer_propagates_subprocess_failure(
-    pi05_assets, monkeypatch: pytest.MonkeyPatch, operation: str
+def test_download_skips_prompt_and_network_when_assets_already_verified(
+    pi05_assets, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    repo, weights, _spec = pi05_assets
+    repo, prepared, spec = pi05_assets
+    weights = repo / "third_party/weights"
+    for name, asset in spec.items():
+        target = weights / name
+        target.mkdir(parents=True)
+        for filename in asset["files"]:
+            shutil.copyfile(prepared / name / filename, target / filename)
+
+    monkeypatch.setattr(
+        pi05_workflow, "prompt_hf_token", lambda: pytest.fail("should not prompt when verified")
+    )
+    monkeypatch.setattr(
+        pi05_workflow.subprocess,
+        "run",
+        lambda *_args, **_kwargs: pytest.fail("should not run download when verified"),
+    )
+    assert pi05_workflow.has_verified_pi05_assets(repo) is True
+    assert pi05_workflow.download_pi05_assets(repo_root=repo) == weights
+
+
+def test_download_propagates_subprocess_failure_and_rejects_blank_token(
+    pi05_assets, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, _weights, _spec = pi05_assets
+    with pytest.raises(ValueError, match="HF_TOKEN"):
+        pi05_workflow.download_pi05_assets(repo_root=repo, hf_token="   ")
 
     def fail(command: list[str], **kwargs: Any) -> None:
         assert kwargs["check"] is True
@@ -160,10 +174,7 @@ def test_asset_transfer_propagates_subprocess_failure(
 
     monkeypatch.setattr(pi05_workflow.subprocess, "run", fail)
     with pytest.raises(subprocess.CalledProcessError):
-        if operation == "upload":
-            pi05_workflow.upload_pi05_assets(repo_root=repo, weights_root=weights)
-        else:
-            pi05_workflow.download_pi05_assets(repo_root=repo)
+        pi05_workflow.download_pi05_assets(repo_root=repo, hf_token="fake-token")
 
 
 @pytest.fixture
@@ -232,6 +243,7 @@ def test_cloud_training_uses_pi05_binding_and_standard_entry_overrides(
         mode="overfit",
         max_steps=max_steps,
         batch_size=3,
+        hardware="auto",
         sources=sources,
         visual_augment=False,
     )
@@ -242,6 +254,7 @@ def test_cloud_training_uses_pi05_binding_and_standard_entry_overrides(
     assert command[0] == str(repo / "learning/lerobot/scripts/train.sh")
     assert command[command.index("--policy-family") + 1] == "pi05"
     assert command[command.index("--mode") + 1] == "overfit"
+    assert command[command.index("--hardware") + 1] == "auto"
     if max_steps is None:
         assert "--max-steps" not in command
     else:
@@ -270,26 +283,20 @@ def test_cloud_training_rejects_old_report_without_current_output(
         )
 
 
-def test_pi05_colab_notebook_code_cells_compile() -> None:
-    path = REPO_ROOT / "docs/colab/train_pi05_colab.ipynb"
-    notebook = json.loads(path.read_text(encoding="utf-8"))
-    code_cells = [cell for cell in notebook["cells"] if cell["cell_type"] == "code"]
-    assert code_cells
-    for index, cell in enumerate(code_cells):
-        compile("".join(cell.get("source", [])), f"{path}:cell-{index}", "exec")
-
-
 def test_cloud_training_default_keeps_binding_with_one_layer_variant(
     stack_cloud_checkout, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     repo, recipe, document = stack_cloud_checkout
-    captured = {}
+    captured: dict[str, Any] = {}
 
-    def fake_stream(command, **kwargs):
+    def fake_stream(command, **_kwargs):
         assert "--config" not in command
         for flag, value in (
-            ("--robot", "marvin"), ("--backend", "mujoco"), ("--task", "stack"),
+            ("--robot", "marvin"),
+            ("--backend", "mujoco"),
+            ("--task", "stack"),
             ("--mode", "smoke"),
+            ("--hardware", "auto"),
         ):
             assert command[command.index(flag) + 1] == value
         variant = Path(command[command.index("--variant") + 1])
@@ -297,13 +304,40 @@ def test_cloud_training_default_keeps_binding_with_one_layer_variant(
         assert (variant.parent / overlay["extends"]).resolve() == recipe.resolve()
         assert variant.parent == repo / "output/marvin/mujoco/stack/debug/recipes"
         assert set(overlay) == {"extends", "training"}
-        assert overlay["training"] == {
-            "batch_size": 4, "visual_augmentation": {"enabled": False},
-        }
+        assert overlay["training"] == {"visual_augmentation": {"enabled": False}}
         captured["model"] = _write_training_report(repo, document, "pi05_20261205_020000")
 
     monkeypatch.setattr(pi05_workflow, "_stream_cmd", fake_stream)
-    assert pi05_workflow.run_pi05_cloud_training(
-        repo_root=repo, robot="marvin", backend="mujoco", task="stack",
-        batch_size=4, visual_augment=False,
-    ) == captured["model"]
+    assert (
+        pi05_workflow.run_pi05_cloud_training(
+            repo_root=repo,
+            robot="marvin",
+            backend="mujoco",
+            task="stack",
+            batch_size=None,
+            hardware="auto",
+            visual_augment=False,
+        )
+        == captured["model"]
+    )
+
+
+def test_pi05_and_sync_colab_notebooks_compile_and_match_hf_direct_flow() -> None:
+    pi05_path = REPO_ROOT / "docs/colab/train_pi05_colab.ipynb"
+    pi05_notebook = json.loads(pi05_path.read_text(encoding="utf-8"))
+    pi05_code = "\n".join(
+        "".join(cell.get("source", []))
+        for cell in pi05_notebook["cells"]
+        if cell["cell_type"] == "code"
+    )
+    assert "pi05-source.tar" not in pi05_code
+    assert 'HARDWARE = "auto"' in pi05_code
+    assert "prompt_hf_token()" in pi05_code
+    assert not re.search(r"\bhf_[A-Za-z0-9]{10,}\b", pi05_path.read_text(encoding="utf-8"))
+
+    for path in (pi05_path, REPO_ROOT / "docs/colab/sync_drive_rclone.ipynb"):
+        notebook = json.loads(path.read_text(encoding="utf-8"))
+        code_cells = [cell for cell in notebook["cells"] if cell["cell_type"] == "code"]
+        assert code_cells
+        for index, cell in enumerate(code_cells):
+            compile("".join(cell.get("source", [])), f"{path}:cell-{index}", "exec")

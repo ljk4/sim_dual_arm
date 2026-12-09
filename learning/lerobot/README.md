@@ -84,7 +84,7 @@ Pi05 默认采用 `bfloat16`、`gradient_checkpointing: true`、`freeze_vision_e
 
 局域网直连时，在策略配方中将 `service.bind_address` 设为 `0.0.0.0`，在 Runtime 配方中将 `policy.endpoint` 指向 `<工作站IP>:50051`。`policy.image_encoding` 可选 `RAW_RGB8`、`PNG_RGB8` 或 `JPEG_RGB8`，JPEG 质量由 `policy.jpeg_quality` 设置。`prefetch_lead_ns` 与 `action_execution_latency_ns` 应按实际图像传输、模型推理和执行延迟测量结果配置。
 
-云端训练使用 [train_pi05_colab.ipynb](../../docs/colab/train_pi05_colab.ipynb)。先在本机运行[同步 Notebook 第 8 节](../../docs/colab/sync_drive_rclone.ipynb)，上传原始 Pi05/tokenizer 资产与当前源码包，再在云端显式获取这些资产并离线训练。
+云端训练使用 [train_pi05_colab.ipynb](../../docs/colab/train_pi05_colab.ipynb)。Notebook 直接从 GitHub 克隆仓库，并在显式准备步骤中按 [pi05-assets.json](docker/pi05-assets.json) 锁定的版本从 Hugging Face 直下 `lerobot/pi05_base` 与 `google/paligemma-3b-pt-224` tokenizer（弹窗掩码输入只读 `HF_TOKEN`，不落盘）并校验 SHA-256；数据集上传与训练产物回传通过 [sync_drive_rclone.ipynb](../../docs/colab/sync_drive_rclone.ipynb)（`rclone` / Google Drive）完成，训练与模型重载阶段保持离线开关。
 
 ---
 
@@ -197,7 +197,7 @@ bash learning/lerobot/scripts/serve_policy.sh --robot marvin --backend mujoco --
 
 - [`docs/colab/sync_drive_rclone.ipynb`](../../docs/colab/sync_drive_rclone.ipynb)：在本机 Python 环境中通过 `rclone` 上传仅含合格 `export/`（不含 MCAP）的 `raw_exports.tar` 或已转换的 `lerobot.tar`，查看云端清单以及拉回转换数据集、训练模型与日志。
 - [`docs/colab/train_act_colab.ipynb`](../../docs/colab/train_act_colab.ipynb)：在 Colab 运行时中调用 [`setup_colab_learning.sh`](../../docs/colab/scripts/setup_colab_learning.sh) 自动配置环境，支持利用 `/dev/shm` 内存盘执行大内存数据转换并自动回传 `lerobot.tar`，随后在 GPU 运行时完成资源探测、按 batch 比例自适应缩放训练步数、周期绘制损失曲线并将模型回传至 Google Drive。
-- [`docs/colab/train_pi05_colab.ipynb`](../../docs/colab/train_pi05_colab.ipynb)：使用同步 Notebook 第 8 节上传的源码包与原始离线资产，配置 Pi05 smoke / Co-training、数据源权重和指令池，并回传两文件模型与训练日志。
+- [`docs/colab/train_pi05_colab.ipynb`](../../docs/colab/train_pi05_colab.ipynb)：从 GitHub 克隆当前源码，按固定 `revision` 从 Hugging Face 直下并校验 Pi05 基础权重与 tokenizer（弹窗掩码输入只读 `HF_TOKEN`），默认通过 `HARDWARE="auto"` 自动适配 GPU 精度与梯度累积，经 Google Drive 拉取数据集并回传两文件模型与训练日志。
 
 ---
 

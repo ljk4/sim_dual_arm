@@ -1,13 +1,15 @@
-"""Explicit Drive asset transfer and ROS-free Pi05 cloud training commands."""
+"""Direct pinned Hugging Face asset download and ROS-free Pi05 cloud training commands."""
 
 from __future__ import annotations
 
+import getpass
 import hashlib
 import json
+import os
 import shlex
+import shutil
 import subprocess
-import tarfile
-import tempfile
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -16,40 +18,37 @@ import yaml
 from .colab_workflow import _stream_cmd, _write_training_variant
 from .drive_sync import create_context, download_dataset, upload_model
 
+_HF_DOWNLOAD_SCRIPT = """
+import json
+import os
+import sys
+from pathlib import Path
+
+from huggingface_hub import hf_hub_download
+
+plan = json.loads(sys.argv[1])
+token = os.environ["HF_TOKEN"]
+for item in plan:
+    target = Path(item["target"])
+    target.mkdir(parents=True, exist_ok=True)
+    print(
+        f"[下载] {item['repo_id']}@{item['revision']} "
+        f"({len(item['files'])} 个文件) -> {target}",
+        flush=True,
+    )
+    for filename in item["files"]:
+        hf_hub_download(
+            repo_id=item["repo_id"],
+            filename=filename,
+            revision=item["revision"],
+            local_dir=str(target),
+            token=token,
+        )
+""".strip()
+
 
 def _asset_spec(repo_root: Path) -> dict[str, dict[str, Any]]:
     return json.loads((repo_root / "learning/lerobot/docker/pi05-assets.json").read_text())
-
-
-def upload_pi05_source(*, repo_root: Path, rclone_remote: str = "gdrive:sim_dual_arm") -> None:
-    """Send current working source to Colab without a Git commit or push."""
-    result = subprocess.run(
-        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
-        cwd=repo_root,
-        check=True,
-        capture_output=True,
-    )
-    with tempfile.TemporaryDirectory(prefix="pi05-source-") as temporary:
-        archive = Path(temporary) / "pi05-source.tar"
-        with tarfile.open(archive, "w") as stream:
-            for raw in result.stdout.split(b"\0"):
-                if not raw:
-                    continue
-                path = Path(raw.decode())
-                if path.parts[0] in {"third_party", "output", ".git"}:
-                    continue
-                if (repo_root / path).is_file():
-                    stream.add(repo_root / path, arcname=path, recursive=False)
-        subprocess.run(
-            [
-                "rclone",
-                "copyto",
-                str(archive),
-                f"{rclone_remote.rstrip('/')}/_cache/pi05-source.tar",
-                "--progress",
-            ],
-            check=True,
-        )
 
 
 def verify_pi05_assets(repo_root: Path, weights_root: Path) -> None:
@@ -66,53 +65,69 @@ def verify_pi05_assets(repo_root: Path, weights_root: Path) -> None:
                 raise ValueError(f"{name}: model SHA-256 does not match the pinned base")
 
 
-def upload_pi05_assets(
-    *, repo_root: Path, weights_root: Path, rclone_remote: str = "gdrive:sim_dual_arm"
-) -> None:
-    """Upload raw assets explicitly; immutable copy refuses differing remote files."""
-    verify_pi05_assets(repo_root, weights_root)
-    for name, spec in _asset_spec(repo_root).items():
-        destination = f"{rclone_remote.rstrip('/')}/third_party/weights/{name}"
-        command = [
-            "rclone",
-            "copy",
-            str(weights_root / name),
-            destination,
-            "--copy-links",
-            "--immutable",
-            "--checksum",
-            "--transfers",
-            "2",
-            "--progress",
-        ]
-        for filename in spec["files"]:
-            command.extend(["--include", f"/{filename}"])
-        subprocess.run(command, check=True)
-        check = ["rclone", "check", str(weights_root / name), destination, "--one-way"]
-        for filename in spec["files"]:
-            check.extend(["--include", f"/{filename}"])
-        subprocess.run(check, check=True)
+def has_verified_pi05_assets(repo_root: Path) -> bool:
+    """Return True when pinned Pi05 weights and tokenizer already exist and verify cleanly."""
+    try:
+        verify_pi05_assets(repo_root, repo_root / "third_party/weights")
+    except (FileNotFoundError, ValueError):
+        return False
+    return True
 
 
-def download_pi05_assets(*, repo_root: Path, rclone_remote: str = "gdrive:sim_dual_arm") -> Path:
-    """Fetch prepared Drive assets into a cloud checkout before entering offline mode."""
+def prompt_hf_token(env_var: str = "HF_TOKEN") -> str:
+    """Read a Hugging Face token from env or prompt interactively without echoing."""
+    token = os.environ.get(env_var, "").strip()
+    if not token:
+        token = getpass.getpass(
+            "请输入 Hugging Face 只读 HF_TOKEN（需先同意 google/paligemma-3b-pt-224 条款，输入不回显）: "
+        ).strip()
+    if not token:
+        raise ValueError(
+            "HF_TOKEN 不能为空；请在 https://huggingface.co/google/paligemma-3b-pt-224 "
+            "同意许可条款后输入只读 token。"
+        )
+    return token
+
+
+def download_pi05_assets(*, repo_root: Path, hf_token: str | None = None) -> Path:
+    """Download pinned Pi05 base weights and tokenizer directly from Hugging Face, then verify."""
     weights = repo_root / "third_party/weights"
-    for name, spec in _asset_spec(repo_root).items():
-        command = [
-            "rclone",
-            "copy",
-            f"{rclone_remote.rstrip('/')}/third_party/weights/{name}",
-            str(weights / name),
-            "--immutable",
-            "--checksum",
-            "--transfers",
-            "2",
-            "--progress",
-        ]
-        for filename in spec["files"]:
-            command.extend(["--include", f"/{filename}"])
-        subprocess.run(command, check=True)
+    if has_verified_pi05_assets(repo_root):
+        print(f"[跳过] 本地 Pi05 离线资产已就绪且校验通过: {weights}")
+        return weights
+
+    token = (hf_token if hf_token is not None else prompt_hf_token()).strip()
+    if not token:
+        raise ValueError("HF_TOKEN 不能为空。")
+
+    weights.mkdir(parents=True, exist_ok=True)
+    free_gib = shutil.disk_usage(weights).free / (1024**3)
+    print(f"[磁盘] {weights} 当前可用空间: {free_gib:.1f} GiB（Pi05 权重约 14.5 GB）")
+
+    plan = [
+        {
+            "repo_id": spec["repo_id"],
+            "revision": spec["revision"],
+            "files": list(spec["files"]),
+            "target": str(weights / name),
+        }
+        for name, spec in _asset_spec(repo_root).items()
+    ]
+    env = os.environ.copy()
+    env["HF_HUB_OFFLINE"] = "0"
+    env["HF_DATASETS_OFFLINE"] = "0"
+    env["TRANSFORMERS_OFFLINE"] = "0"
+    env["HF_TOKEN"] = token
+
+    venv_python = repo_root / ".venv/bin/python"
+    executable = str(venv_python) if venv_python.is_file() else sys.executable
+    subprocess.run(
+        [executable, "-c", _HF_DOWNLOAD_SCRIPT, json.dumps(plan)],
+        env=env,
+        check=True,
+    )
     verify_pi05_assets(repo_root, weights)
+    print(f"[完成] Pi05 基础权重 SHA-256 与 tokenizer 完整性校验通过: {weights}")
     return weights
 
 
@@ -139,7 +154,7 @@ def run_pi05_cloud_training(
     task: str,
     mode: str = "smoke",
     max_steps: int | None = 2,
-    batch_size: int = 1,
+    batch_size: int | None = 1,
     gradient_accumulation_steps: int | None = None,
     hardware: str | None = None,
     sources: dict | None = None,
@@ -157,9 +172,10 @@ def run_pi05_cloud_training(
     ]
     if sources is None:
         training_overlay: dict[str, Any] = {
-            "batch_size": batch_size,
             "visual_augmentation": {"enabled": visual_augment},
         }
+        if batch_size is not None:
+            training_overlay["batch_size"] = batch_size
         if gradient_accumulation_steps is not None:
             training_overlay["gradient_accumulation_steps"] = int(gradient_accumulation_steps)
         overlay = {"training": training_overlay}
@@ -171,11 +187,9 @@ def run_pi05_cloud_training(
         ])
         report_pattern = task_output / "logs" / "training"
     else:
-        # Explicit cloud sources historically replace the entire mapping. Keep
-        # the old direct path for this opt-in; scenario variants deep-merge maps
-        # and enforce the binding's primary dataset recipe.
         document["mode"] = mode
-        document["training"]["batch_size"] = batch_size
+        if batch_size is not None:
+            document["training"]["batch_size"] = batch_size
         if gradient_accumulation_steps is not None:
             document["training"]["gradient_accumulation_steps"] = int(gradient_accumulation_steps)
         document["training"]["visual_augmentation"]["enabled"] = visual_augment

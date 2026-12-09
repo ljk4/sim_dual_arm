@@ -22,8 +22,8 @@
 | :--- | :--- | :--- | :--- |
 | **阶段一** | 机器人级通用底座：光照/阴影修复 + 木纹/背景墙/分割实景背景合成 + 全仓 `30 Hz / 640×480` 升级 + 三层 DR + 通用双指接触力提取 | `dev/sim-visual-30hz-640x480` | `[x]` 开发与规范验收已确认，已合入 `main`（`e47c9c9`） |
 | **阶段二** | 公共 `policy_serving` 上提 + 多槽位 `binding` + 扩展无损 Parquet + 内置 LeRobot `pi05` 适配、跨机 gRPC 推理与 Sim-Real Co-training 管线 | `dev/lerobot-pi05-serving-cotrain` | `[x]` 工程开发与规范验收已确认，已合入 `main`（`81bcdd1`）；§6 延期项独立验收 |
-| **阶段三** | 零 ROS `rl_env` + `learning/rl/` + 特权 RL 更新、部署与通用并行 EGL 采数/无损导出短 smoke | `dev/rl-teacher-contact-task` | `[x]` 工程开发与规范验收已确认，已合入 `main`（`3b0c561`）；合格 RL pilot 与完整训练归 §6.2 |
-| **阶段四** | 真机通用硬件/标定 + 遥操录制与导出入口 + Co-training 部署和四步漏斗工具链 | `dev/tianji-pi05-sim2real` | `[ ]` M1～M4 离线工程与规范验收已确认，已合入 `main`（`7249882`）；现场硬件项（左爪复装、在线 FK、90C 禁用态 `0x060D` 只读核验、RealSense 锁定、Compare HUD / 右腕 3.204 px）待上电验收，正式采数/训练/闭环归 §6 |
+| **阶段三** | 零 ROS `rl_env` + `learning/rl/` + 特权 RL 更新、部署与通用并行 EGL 采数/无损导出短 smoke | `dev/rl-teacher-contact-task` | `[x]` 工程开发与规范验收已确认，已合入 `main`（`3b0c561`）；另合入活动侧特权观测投影与 DR 初始归一化标定（`7427907`）；合格 RL pilot 与完整训练归 §6.2 |
+| **阶段四** | 真机通用硬件/标定 + 遥操录制与导出入口 + Co-training 部署和四步漏斗工具链 | `dev/tianji-pi05-sim2real` | `[ ]` M1～M4 离线工程已合入 `main`（`7249882`）；2026-12-09 已完成在线 `422 mm` FK 对账与三路 RealSense 曝光/白平衡锁定；左爪复装、90C 真正禁用态 `0x060D` 核验与右腕 `3.204 px -> < 3.0 px` 待收口，正式采数/训练/闭环归 §6 |
 | **阶段五（后续扩展）** | 独立视觉 RL 策略、宏步残差后训练器、真机 4 路视触觉转通用接触力融合、工作站“边拖边录 + 脚踏板”采集导入 | 按子主题独立立项 | `[ ] 规划预留` |
 
 **阶段一验收记录（2026-12-04）**
@@ -55,7 +55,9 @@
 
 ### 1.3 并行独立立项
 
-- [x] [实验多版本与推理链路组织方案](实验多版本与推理链路组织方案.md)：全 4 期已完成并合入 `main`（第 1～4 期依次为 `350387b`、`dc978b4`、`22bcdf9`、`4dcae87`；另 `7168f79` 将 `AGENTS.md §3.5` 双任务四步闭环调整为按需参考）。覆盖配置与数据/模型变体、相机子集与策略后处理、Runtime 录制/归位/交互循环，以及批量评测扩展与本地对照汇总。当前暂停点与待推送/上电/§6 清单见 [待办规划索引](README.md)。
+- [x] [实验多版本与推理链路组织方案](实验多版本与推理链路组织方案.md)：全 4 期已完成并合入 `main`（第 1～4 期依次为 `350387b`、`dc978b4`、`22bcdf9`、`4dcae87`；另 `7168f79` 将 `AGENTS.md §3.5` 双任务四步闭环调整为按需参考）。覆盖配置与数据/模型变体、相机子集与策略后处理、Runtime 录制/归位/交互循环，以及批量评测扩展与本地对照汇总。当前暂停点与上电/§6 清单见 [待办规划索引](README.md)。
+- [x] **跨平台硬件自适应层**（`cefa1c1`）：在 `shared/common/python/contracts/src/robot_contracts/hardware.py` 落地 8 档正交硬件配置（`--hardware auto|<profile>` 内存覆写，不改算法语义与跨端契约），补齐 ACT / Pi05 `gradient_accumulation_steps`（`< sm_80` 自动切 `float16`），放开并行 worker 硬上限并复用 `/dev/shm` 探测。本地 RTX 4050 完成 ACT 实机短训与单测，工作站 RTX 5090 D 实测识别为 `gpu_32g`（ACT `32×1=32`、Pi05 `2×4=8`、`automatic_workers=15`）；`t4_16g`（`< sm_80`）目前仅完成单测，待实机 GPU 验证。
+- [x] **RL 活动侧特权观测投影与 DR 初始归一化标定**（`7427907`）：`TaskObservation.privileged_vector()` 与 `StackEnvironmentFactory` 支持 `observe_active_sides_only=True`（`previous_command` `118 -> 75`、`measured_position` `96 -> 61`，`0` 左臂特征），`BCPPOPolicy` 新增按物理单位分档 `std_floor`、`freeze()` 与不相交种子 `calibrate_initial_observations()`，`TeacherDeployment` 自动冻结归一化器。零训练 DR 留出种子 `82000–82003` 首帧 `max_abs_z` 由 `58.548σ` 降至 `2.209σ`（`32` 校准种子 `72000–72031`）。
 
 ---
 
@@ -350,16 +352,22 @@ PPO、正式留出评估和 GPU 采数入口继续绑定同一物理/几何 DR �
   - [x] Real 来源按通用契约核对硬件/人类示教、非合成且非试测、解析后的机器人/后端/任务及时间域、执行反馈与数据链；不再用具体实现或任务名判资格。新增未知来源、错配和非人类示教负例；可用通用契约承载后续拖动示教导入，不代表导入器已实现。
   - [x] 便携 v2 凭据固定原录包、标签及逐局已审核来源事实，以及转换清单、Parquet 和分割元数据。默认预检/训练不再读取 raw 路径或重算 MCAP；本地需要重审时用 `--preflight-only --audit-raw-recordings`。旧版凭据不自动升级为已审核凭据；无真机 Real 验收。 [无 raw 的两路 Sim 预检](../../output/marvin/mujoco/stack/debug/pi05_stage4_norm/lerobot/parquet-only-preflight.json) · [冒充 Real 拒收](../../output/marvin/mujoco/stack/debug/pi05_stage4_norm/lerobot/parquet-only-rejection.log)
   - [x] M3 跳过的 tiny Pi05 训练/保存/严格重载单测已补跑通过；仅合成小模型，无长训。 [短测日志](../../output/marvin/mujoco/stack/debug/pi05_stage4_norm/lerobot/tiny-train.log)
-  - **norm 增量回归**：离线 LeRobot **235 项通过**（含 portable Real 凭据/原件审计、Pi05、既有 M2 数据、tiny 短训），共享草案/绑定/动作窗口/follower **63 项通过**。[LeRobot 联合回归](../../output/marvin/mujoco/stack/debug/pi05_stage4_norm/lerobot/combined.log) 本分支未改 `hardware/tianji/src` 或 `runtime/ros2`，按 `AGENTS.md §1.2` 复用 dev 天机 **143 项**、M4 Runtime **50 项**及 M2 Runtime **34 项**通过证据，不重复启动服务或连接真机。规范验收已确认，离线工程已合入 `main`；现场未执行，待上电验收。
+  - **norm 增量回归**：离线 LeRobot **235 项通过**（含 portable Real 凭据/原件审计、Pi05、既有 M2 数据、tiny 短训），共享草案/绑定/动作窗口/follower **63 项通过**。[LeRobot 联合回归](../../output/marvin/mujoco/stack/debug/pi05_stage4_norm/lerobot/combined.log) 本分支未改 `hardware/tianji/src` 或 `runtime/ros2`，按 `AGENTS.md §1.2` 复用 dev 天机 **143 项**、M4 Runtime **50 项**及 M2 Runtime **34 项**通过证据，不重复启动服务或连接真机。规范验收已确认，离线工程已合入 `main`（`7249882`）。
+- **2026-12-09 现场上电只读/标定实测记录（工作站 `magicbook`，`hy@192.168.5.75`，仓库已 fast-forward 至 `7427907`）**：
+  - **环境与并发边界**：驱动在内核 / `modinfo` / `nvidia-smi` 三处对齐为 **`595.112.07`**（RTX 5090 D `32607 MiB`，`sm_120`，32 线程，`60.5 GiB` RAM，`30.2 GiB` `/dev/shm`）；根分区 `/` 仅余 **`61 GiB`（已用 `94%`）**；容器 `TianJi_Robot`（`PID 7445`）持续占用 UDP `9101`（不占用串口与相机），所有只读检查全程以 `ApexClient(..., enable_udp=False)` 纯 TCP 执行且未中断 `PID 7445`，零双臂使能/运动/清故障。
+  - **90C 夹爪零写只读与 `0x0100=0` 实测（未闭环）**：初始零写测试与写入后只读驱动测试均 `modbus_write_calls=0`、`healthy_after_start=true`、`10/10` 有效、`pos_mm=90.0`（`raw 0x060D~0x060E=[0, 0]`，`invert_stroke=true`）、`alarm(0x0612)=0`、`enable/disable/set` 均抛 `PermissionError`（RTT 均值 `29.4 / 29.3 ms`）。**关键未闭环发现**：按获批授权向左右 90C（`/dev/ttyUSB0` `8-1.1`、`/dev/ttyUSB1` `1-3.3`）各单次写入 `0x0100=0`（FC `0x06`，与 `ChangingtekClosedLoop.disable()` 一致）返回无异常，但等待 `0.4 s` 后回读 `0x0100` **仍为 `[1]`**（`0x0604=1`、`0x060C=10`），且远程未人工拨动手指；因此尚未取得 `0x0100=0` 禁用态及动态位移下的 `0x060D` 证据，双夹爪当前仍保持 `0x0100=[1]`。[实测记录](../../output/_system/debug/tianji_calibration/gripper_90c_disabled_0x060d_20261209.json)
+  - **在线 `422 mm` FK 对账（通过）**：纯 TCP `9100`（`stand_shoulder_delta_y_mm=±36.5 mm`，每臂 6 姿态，`best_candidate_frame="root_direct"`）：左臂最大 `0.004306 mm`（均值 `0.002860 mm`）/ `0.001344°`，右臂最大 `0.003936 mm`（均值 `0.002805 mm`）/ `0.001704°`。[FK 对账报告](../../output/_system/debug/tianji_calibration/fk_reconcile_20261209_tcp.json)
+  - **RealSense 手动曝光/白平衡锁定（通过）**：实验室 LED 照明下关闭 AE 后 `gain` 保持出厂默认（D435I `64`、D405 `16`），30 帧亮度波动 `luma_std <= 0.07`（无 50 Hz 频闪）。已写入 [`hardware/tianji/configs/devices.yaml`](../../hardware/tianji/configs/devices.yaml)：`cam_high`（`254522075303`）`exposure=170` / `white_balance=6500`（D435I CCT 上限，`luma=129.3–129.6` vs 自动 `131.2`）、`cam_left_wrist`（`260322278061`）`exposure=28000` / `white_balance=5400`（`luma=112.7–112.9` vs 自动 `112.1`）、`cam_right_wrist`（`260522272531`）`exposure=30000` / `white_balance=5200`（`luma=124.9–125.2` vs 自动 `127.4`）。三路通过生产 `RealSenseStream` 双轮并发验证（D405 `hardware_reset()` 后 `auto → locked` 与热重启 `locked → locked` 均零超时、精确回读、`30.0–30.8 Hz`、首帧即达稳态亮度；注：D405 在 `pipeline.start()` 后未取帧即 `stop()` 会导致 UVC 挂起，需通过 `hardware_reset()` 恢复）。[扫参汇总](../../output/_system/debug/real2sim_compare/live_20261209_locked/realsense_fine_sweep.json) · [并发锁定校验](../../output/_system/debug/real2sim_compare/live_20261209_locked/locked_validation.json)
+  - **空桌 Real2Sim 静态对比（部分完成）**：以锁定参数与纯 TCP 关节/夹爪快照渲染 `422 mm` 空桌仿真对照，`mean_abs_diff` 较首帧冷启动（`live_20261209_tcp`）由 `96.87 / 51.39 / 48.83` 降至 **`32.71 / 40.34 / 36.10`**，双腕指尖轮廓贴合（左腕白指保留与 B1 反装固定指一致的轻微偏移）。实时 ROS Compare HUD（待 UDP `9101` 空闲）与右腕 ChArUco 重采（`3.204 px -> < 3.0 px`）保持待办。[锁定对比图](../../output/_system/debug/real2sim_compare/live_20261209_locked/compare_grid_real_sim_edge.png) · [对比统计](../../output/_system/debug/real2sim_compare/live_20261209_locked/compare_summary.json)
 
 #### 4.1 真机通用硬件收口与采数接口
 1. **硬件修复与复核**（收口 [real2sim-tianji-calibration.md §4](../experiments/real2sim-tianji-calibration.md#L117-L123) 留存待办）：
-   - 复装左侧夹爪反向安装的固定手指，验证左右 90C 夹爪空载与负载开合对称；
-   - 在 `tianji` 容器重跑在线 `scripts/reconcile_fk.sh`，归档 `422 mm` 肩宽实时对账档案。
-   - 首次现场只读核验（另行获批）确认禁用的 90C 能否从 `0x060D` 返回有效、新鲜的开度；无效则停止，不以使能兜底。离线假寄存器不作为真机证据。
+   - `[ ]` 复装左侧夹爪反向安装的固定手指，验证左右 90C 夹爪空载与负载开合对称（拆装前断电，勿依赖 `0x0100=0`）；
+   - `[x]` 在 `tianji` 容器完成在线 `422 mm` 肩宽 FK 对账（2026-12-09 纯 TCP `9100`，`max_pos <= 0.0043 mm`）；
+   - `[ ]` 核实 CTAG2F90-C 固件下 `0x0100=0` 回读仍为 `[1]` 的原因，并在真正禁用态下结合现场人工拨动复验 `0x060D` 读数新鲜度；无效则停止，不以使能兜底。
 2. **锁定真机相机成像并复检 Compare HUD**：
-   - 在 `devices.yaml` 中锁定实验室照明下的三路 RealSense 曝光与白平衡；
-   - 在 Compare HUD（`640×480 @ 30 Hz`）下核验双臂重投影重合度。
+   - `[x]` 在 `devices.yaml` 中锁定实验室照明下的三路 RealSense 曝光与白平衡并完成 `RealSenseStream` 双轮并发回读验证（更换照明后重测）；
+   - `[ ]` 协调停用 UDP `9101` 占用后复核在线 Compare HUD（`640×480 @ 30 Hz`）实时重合度，并重采右腕 ChArUco 将重投影由 `3.204 px` 收敛至 `< 3.0 px`（静态锁定叠加已完成）。
 3. **遥操录制与导出接口**：
    - 用必要的少量机制 pilot 验证 `scripts/record.sh teleop`（或手柄遥操）、阶段标记、原始录包、标签和同契约 `640×480 @ 30 Hz` 扩展 LeRobot 导出。新道具实测、重投影和新任务真机 pilot 在 §6.0，正式真机示教集及真正 Sim-Real 实测在 §6.2～§6.5。
 
@@ -426,7 +434,7 @@ PPO、正式留出评估和 GPU 采数入口继续绑定同一物理/几何 DR �
 ### 6.1 恢复 Colab 与资产准备
 
 - [ ] 确认可用云端 GPU、内存与固定训练预算；阶段内的短 smoke 允许继续使用工作站现有环境。
-- [ ] 按固定 revision 比较 Colab 直接下载、已有缓存与工作站/Drive 同步的耗时。直接下载更快时直接获取并校验模型与 tokenizer，免去原始权重上传 Drive；模型权限或带宽不满足时再采用已有离线资产。
+- [ ] [`train_pi05_colab.ipynb`](../colab/train_pi05_colab.ipynb) 已切换为 GitHub `git clone`、按 `pi05-assets.json` 固定 `revision` 从 Hugging Face 直下 `pi05_base` 与 `paligemma-3b-pt-224` tokenizer（弹窗掩码输入只读 `HF_TOKEN`，不落盘并校验 SHA-256）、默认 `HARDWARE="auto"` 与 `marvin/mujoco/stack` `smoke` 试训，Google Drive 仅用于数据集上传与模型/日志回传；待在真实 Colab GPU 完成首次试训验收。
 - [ ] 同步当前源码、配方和所需数据，核对消费者实际加载路径；训练与推理保持本地资产及离线开关，资产获取只在显式准备步骤执行。
 
 ### 6.2 RL-as-Teacher 完整训练与正式数据
@@ -451,7 +459,7 @@ PPO、正式留出评估和 GPU 采数入口继续绑定同一物理/几何 DR �
 ### 6.5 部署限制收口与真正 Sim-Real 四步漏斗
 
 - [ ] **跨机部署限制**：工作站三端同机可作为工程验收部署。对仍未收敛的本机 `runtime` 跨机延迟，在最终实测时使用低尾延迟链路重新标定预取与执行补偿，保留原500ms观测年龄、最小提前量和逐轴限幅，验证总延迟稳定落在安全窗内，并以BF16、推理步数及编译参数对照优化单次Predict至 `< 100 ms` 目标。
-- [ ] **当前限制记录（2026-12-07）**：工作站已完成真实2步Pi05 smoke、保存及离线重载，并以该模型完成三端同机有限3块闭环；规范期补齐两任务短模型与同seed标签闭环。GPU实测复用既有已运行容器；已加载驱动与磁盘库不一致仍限制新GPU容器启动，环境维护安排留待最终部署收口。同机结果与跨机稳定性分别记录。本机跨Wi-Fi的两轮有限10块曾通过，但完整任务曾因约529ms的RPC触发 `UNDERRUN`，基础校准包也曾因关节输出越界被拒绝；跨机限制和完整训练后的长期效果仍待本节收口。[短smoke与同机证据](../../output/_system/debug/pi05_stage2/m10_workstation/acceptance.md) · [规范复验](../../output/_system/debug/pi05_stage2/norm/acceptance.md) · [跨机复验及原始失败](../../output/_system/debug/pi05_stage2/m9-workstation/acceptance.md)
+- [ ] **当前限制记录（2026-12-09 更新）**：工作站驱动/库不一致已解除（2026-12-09 核查内核、`modinfo` 与 `nvidia-smi` 均对齐为 `595.112.07`，RTX 5090 D 识别为 `gpu_32g`、`automatic_workers=15`）；但根分区 `/` 仅余 **`61 GiB`（`94%`）**，大规模采数与全训前需清理空间，且 `TianJi_Robot` 容器持续占用 UDP `9101`（纯 TCP 查询可用，ROS 实时接入需先协调）。既有阶段二 2 步 Pi05 smoke、保存/重载与三端同机有限 3 块闭环保持有效；本机跨 Wi-Fi 曾因约 529 ms RPC 触发 `UNDERRUN`，跨机尾延迟限制和完整训练后的长期效果仍待本节收口。[短smoke与同机证据](../../output/_system/debug/pi05_stage2/m10_workstation/acceptance.md) · [规范复验](../../output/_system/debug/pi05_stage2/norm/acceptance.md) · [跨机复验及原始失败](../../output/_system/debug/pi05_stage2/m9-workstation/acceptance.md)
 - [ ] **漏斗1 — Sim2Sim视觉OOD**：用实际完整训练模型评测未见纹理、光源方向/色温、干扰物与外参微偏，核对完整成功率及失败分组。
 - [ ] **漏斗2 — 真机录包离线开环（不上电）**：将留出的真机观测送入工作站策略服务，比对预测与人工遥操动作方向、幅值，排查视觉、归一化及符号问题。
 - [ ] **漏斗3 — 延迟与安全护栏压测**：在最终部署上核对压缩传输、Pi05推理及异步预取的尾延迟，保持 `max_prediction_corrections`、单周期 `1.0°` 限幅与刹停包络。
