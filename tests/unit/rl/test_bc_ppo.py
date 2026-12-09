@@ -10,7 +10,7 @@ pytest.importorskip("torchrl")
 from tensordict import TensorDict
 
 from dual_arm_rl.ppo import PPOBudget
-from dual_arm_rl.bc_ppo import BCPPOPolicy, ObservationMoments
+from dual_arm_rl.bc_ppo import BCPPOPolicy, ObservationMoments, calibrate_initial_observations
 
 
 def test_bc_ppo_observation_moments_merge_clip_and_restore():
@@ -77,3 +77,49 @@ def test_bc_ppo_actor_bc_critic_warmup_and_rollout_normalization(tmp_path):
     assert metadata == {"policy_source": "unit_test"}
     assert loaded.ppo_rounds == 3 and loaded.actor_optimizer_steps == 6 and loaded.bc_steps == 1
     np.testing.assert_array_equal(loaded.deterministic(observations), policy.deterministic(observations))
+
+
+def test_observation_moments_per_dim_floor_freeze_and_calibration_guards():
+    moments = ObservationMoments(3, std_floor=[0.01, 0.001, 0.1])
+    moments.observe([[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]])
+    z = moments.z_scores(torch.tensor([[0.02, 0.005, 0.3]], dtype=torch.float32))
+    torch.testing.assert_close(z, torch.tensor([[2.0, 5.0, 3.0]]))
+    moments.freeze()
+    with pytest.raises(RuntimeError, match="frozen"):
+        moments.observe([[1.0, 1.0, 1.0]])
+    with pytest.raises(ValueError, match="length-2"):
+        ObservationMoments(2, std_floor=[0.01, 0.01, 0.01])
+    with pytest.raises(ValueError, match="strictly positive"):
+        ObservationMoments(2, std_floor=[0.01, 0.0])
+
+    class _FakeEnv:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def reset(self, *, seed=None):
+            return {"privileged": np.array([float(seed), seed * 0.5, 1.0])}, {}
+
+    policy = BCPPOPolicy(3, 2, std_floor=[0.01, 0.001, 0.1])
+    with pytest.raises(ValueError, match="nonempty"):
+        calibrate_initial_observations(policy, _FakeEnv, seeds=[])
+    with pytest.raises(ValueError, match="unique"):
+        calibrate_initial_observations(policy, _FakeEnv, seeds=[1, 1])
+    with pytest.raises(ValueError, match="non-negative integer"):
+        calibrate_initial_observations(policy, _FakeEnv, seeds=[True])
+    with pytest.raises(ValueError, match="disjoint from held-out"):
+        calibrate_initial_observations(policy, _FakeEnv, seeds=[10, 11], held_out_seeds=[11, 12])
+
+    summary = calibrate_initial_observations(
+        policy, _FakeEnv, seeds=[10, 12, 14], held_out_seeds=[20, 21]
+    )
+    assert summary["normalizer_count"] == 3
+    assert summary["zero_variance_dims"] == 1
+    assert summary["pre_calibration_max_abs_z"] is None
+    assert np.isfinite(summary["post_calibration_max_abs_z"])
+
+    policy.freeze_normalizer()
+    with pytest.raises(RuntimeError, match="frozen"):
+        calibrate_initial_observations(policy, _FakeEnv, seeds=[30])

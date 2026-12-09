@@ -85,4 +85,13 @@ def test_reset_fixed_left_then_only_right_action_and_truncation():
         assert reward == pytest.approx(sum(
             step["reward_breakdown"][key] for key in ("task", "potential", "milestone", "action_penalty")
         ))
-        assert initial["privileged"].ndim == 1
+        assert initial["privileged"].shape == (61,)
+        assert env.observation_space["privileged"].shape == (61,)
+        assert all("left" not in spec.name for spec in env.feature_specs)
+
+    full_factory = StackEnvironmentFactory(
+        BACKEND, 1, CartesianBounds(0.012, 0.015, 0.004), DR, observe_active_sides_only=False
+    )
+    with full_factory() as full_env:
+        full_obs, _ = full_env.reset(seed=72000)
+        assert full_obs["privileged"].shape == (96,)

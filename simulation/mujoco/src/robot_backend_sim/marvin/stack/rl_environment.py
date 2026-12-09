@@ -17,6 +17,7 @@ from robot_backend_sim.common.rl_env.action_reference import (
     MEASURED_POSITION,
     PREVIOUS_COMMAND,
     make_cartesian_ik,
+    privileged_feature_specs,
     privileged_input,
     reset_cartesian_ik,
 )
@@ -189,23 +190,42 @@ class StackAbsoluteEnv(RLEnv):
 
 
 class _StackPolicyEnv(gym.ActionWrapper):
-    def __init__(self, env: StackAbsoluteEnv, bounds: CartesianBounds, action_reference: str) -> None:
+    def __init__(
+        self,
+        env: StackAbsoluteEnv,
+        bounds: CartesianBounds,
+        action_reference: str,
+        *,
+        observe_active_sides_only: bool = True,
+    ) -> None:
         super().__init__(env)
         self.action_reference = action_reference
+        self.observe_active_sides_only = observe_active_sides_only
         self.ik = make_cartesian_ik(
             env, bounds, action_reference, active_sides=STACK_ACTIVE_SIDES,
             anti_windup=STACK_ANTI_WINDUP if action_reference == PREVIOUS_COMMAND else None,
         )
+        self.feature_specs = privileged_feature_specs(
+            env,
+            action_reference,
+            active_sides=STACK_ACTIVE_SIDES,
+            active_sides_only=observe_active_sides_only,
+        )
         self.action_space = spaces.Box(-1.0, 1.0, (self.ik.action_dim,), dtype=np.float64)
-        if action_reference == PREVIOUS_COMMAND:
-            observation_fields = dict(env.observation_space.spaces)
-            width = observation_fields["privileged"].shape[0] + len(env.profile.joints) + 6 * len(self.ik.chains)
-            observation_fields["privileged"] = spaces.Box(-np.inf, np.inf, (width,), dtype=np.float64)
-            self.observation_space = spaces.Dict(observation_fields)
+        observation_fields = dict(env.observation_space.spaces)
+        observation_fields["privileged"] = spaces.Box(
+            -np.inf, np.inf, (len(self.feature_specs),), dtype=np.float64
+        )
+        self.observation_space = spaces.Dict(observation_fields)
 
     def _policy_observation(self, observation: dict) -> dict:
-        if self.action_reference == PREVIOUS_COMMAND:
-            return {**observation, "privileged": privileged_input(self.ik)}
+        if self.action_reference == PREVIOUS_COMMAND or self.observe_active_sides_only:
+            return {
+                **observation,
+                "privileged": privileged_input(
+                    self.ik, active_sides_only=self.observe_active_sides_only
+                ),
+            }
         return observation
 
     def reset(self, *, seed: int | None = None, options: dict | None = None):
@@ -236,9 +256,15 @@ class StackEnvironmentFactory:
     bounds: CartesianBounds
     dr_profile: Path | None = None
     action_reference: str = MEASURED_POSITION
+    observe_active_sides_only: bool = True
 
     def raw(self, *, shaping: bool = False) -> StackAbsoluteEnv:
         return StackAbsoluteEnv(self, shaping=shaping)
 
     def __call__(self) -> gym.Env:
-        return _StackPolicyEnv(self.raw(shaping=True), self.bounds, self.action_reference)
+        return _StackPolicyEnv(
+            self.raw(shaping=True),
+            self.bounds,
+            self.action_reference,
+            observe_active_sides_only=self.observe_active_sides_only,
+        )

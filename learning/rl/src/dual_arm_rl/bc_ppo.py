@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
-import math
-import time
+from collections.abc import Callable, Sequence
 from dataclasses import asdict
+import math
 from pathlib import Path
+import time
+from typing import Any
 
 import numpy as np
 import torch
@@ -22,14 +24,35 @@ from dual_arm_rl.ppo import PPOBudget
 class ObservationMoments:
     """Merge population moments in float64 and normalize in float32."""
 
-    def __init__(self, width: int) -> None:
+    def __init__(
+        self,
+        width: int,
+        *,
+        std_floor: float | Sequence[float] | np.ndarray | torch.Tensor = 1e-3,
+    ) -> None:
         self.count = 0
         self.revision = 0
+        self.frozen = False
         self.mean = torch.zeros(width, dtype=torch.float64)
         self.m2 = torch.zeros_like(self.mean)
-        self.std_floor = torch.full_like(self.mean, 1e-3)
+        floor_tensor = torch.as_tensor(std_floor, device="cpu", dtype=torch.float64)
+        if floor_tensor.ndim == 0:
+            floor_tensor = floor_tensor.expand(width).clone()
+        elif floor_tensor.ndim != 1 or floor_tensor.shape[0] != width:
+            raise ValueError(f"std_floor must be scalar or length-{width} vector")
+        else:
+            floor_tensor = floor_tensor.clone()
+        if not torch.isfinite(floor_tensor).all() or (floor_tensor <= 0).any():
+            raise ValueError("std_floor entries must be finite and strictly positive")
+        self.std_floor = floor_tensor
+
+    def freeze(self) -> None:
+        """Disallow subsequent moment updates (for evaluation and collection)."""
+        self.frozen = True
 
     def observe(self, observations: np.ndarray | torch.Tensor) -> None:
+        if self.frozen:
+            raise RuntimeError("cannot update frozen observation normalizer")
         values = torch.as_tensor(observations, device="cpu", dtype=torch.float64)
         if values.ndim < 2 or values.shape[-1] != self.mean.numel():
             raise ValueError("normalizer observations must be batches of the declared width")
@@ -45,11 +68,21 @@ class ObservationMoments:
         self.count = new_count
         self.revision += 1
 
+    def sample_std(self) -> torch.Tensor:
+        """Return unfloored float64 population standard deviation."""
+        if not self.count:
+            return torch.zeros_like(self.mean)
+        return (self.m2 / self.count).clamp_min(0).sqrt()
+
+    def z_scores(self, observations: torch.Tensor) -> torch.Tensor:
+        """Return unclipped standardized observations using current moments."""
+        if not self.count:
+            return observations
+        std = torch.maximum(self.sample_std(), self.std_floor)
+        return (observations - self.mean.to(observations)) / std.to(observations)
+
     def normalize(self, observations: torch.Tensor) -> torch.Tensor:
-        if self.count:
-            std = torch.maximum((self.m2 / self.count).clamp_min(0).sqrt(), self.std_floor)
-            observations = (observations - self.mean.to(observations)) / std.to(observations)
-        return observations.clamp(-10, 10)
+        return self.z_scores(observations).clamp(-10, 10)
 
     def state_dict(self) -> dict:
         return {
@@ -59,10 +92,15 @@ class ObservationMoments:
         }
 
     def load_state_dict(self, data: dict) -> None:
+        if self.frozen:
+            raise RuntimeError("cannot overwrite frozen observation normalizer")
+        floor = torch.as_tensor(data["std_floor"], device="cpu", dtype=torch.float64)
+        if floor.shape != self.std_floor.shape or not torch.isfinite(floor).all() or (floor <= 0).any():
+            raise ValueError("checkpoint std_floor has invalid shape or non-positive values")
         self.count, self.revision = data["count"], data["revision"]
         self.mean.copy_(data["mean"])
         self.m2.copy_(data["m2"])
-        self.std_floor.copy_(data["std_floor"])
+        self.std_floor.copy_(floor)
 
 
 class _BehaviorClonedActor(nn.Module):
@@ -99,12 +137,13 @@ class BCPPOPolicy:
         *,
         device: str | torch.device = "cpu",
         bc_learning_rate: float = 3e-4,
+        std_floor: float | Sequence[float] | np.ndarray | torch.Tensor = 1e-3,
     ) -> None:
         self.observation_dim = observation_dim
         self.action_dim = action_dim
         self.device = torch.device(device)
         self.bc_learning_rate = bc_learning_rate
-        self.normalizer = ObservationMoments(observation_dim)
+        self.normalizer = ObservationMoments(observation_dim, std_floor=std_floor)
         actor = TensorDictModule(
             _BehaviorClonedActor(observation_dim, action_dim),
             in_keys=["observation"], out_keys=["loc", "scale"],
@@ -139,6 +178,10 @@ class BCPPOPolicy:
     def fit_observations(self, observations: np.ndarray | torch.Tensor) -> None:
         """Bootstrap mergeable moments from raw training observations only."""
         self.normalizer.observe(observations)
+
+    def freeze_normalizer(self) -> None:
+        """Freeze running observation moments for read-only evaluation or collection."""
+        self.normalizer.freeze()
 
     def _inputs(self, observations: np.ndarray | torch.Tensor) -> tuple[TensorDict, torch.Tensor]:
         raw = torch.as_tensor(observations, device=self.device, dtype=torch.float32)
@@ -315,3 +358,66 @@ class BCPPOPolicy:
         if policy.device.type == "cuda" and checkpoint["cuda_rng_state"] is not None:
             torch.cuda.set_rng_state(checkpoint["cuda_rng_state"], policy.device)
         return policy, checkpoint["metadata"]
+
+
+def _validate_seed_list(values: Sequence[int], label: str) -> list[int]:
+    validated: list[int] = []
+    for item in values:
+        if isinstance(item, bool) or not isinstance(item, int) or item < 0:
+            raise ValueError(f"{label} must contain non-negative integer seeds")
+        validated.append(item)
+    return validated
+
+
+def calibrate_initial_observations(
+    policy: BCPPOPolicy,
+    env_factory: Callable[[], Any],
+    *,
+    seeds: Sequence[int],
+    held_out_seeds: Sequence[int] = (),
+) -> dict[str, Any]:
+    """Calibrate running observation moments using independent training-seed resets only."""
+    if policy.normalizer.frozen:
+        raise RuntimeError("cannot calibrate a frozen observation normalizer")
+    train_seeds = _validate_seed_list(seeds, "seeds")
+    if not train_seeds:
+        raise ValueError("calibration seeds must be nonempty")
+    if len(set(train_seeds)) != len(train_seeds):
+        raise ValueError("calibration seeds must be unique")
+    held_out = set(_validate_seed_list(held_out_seeds, "held_out_seeds"))
+    overlap = sorted(set(train_seeds) & held_out)
+    if overlap:
+        raise ValueError(f"calibration seeds must be disjoint from held-out seeds: {overlap}")
+
+    samples: list[np.ndarray] = []
+    with env_factory() as env:
+        for seed in train_seeds:
+            observation, _ = env.reset(seed=seed)
+            vector = np.asarray(observation["privileged"], dtype=np.float64)
+            if vector.shape != (policy.observation_dim,) or not np.isfinite(vector).all():
+                raise ValueError(
+                    f"calibration reset seed {seed} produced invalid privileged vector shape {vector.shape}"
+                )
+            samples.append(vector)
+    batch = np.stack(samples, axis=0)
+    batch_tensor = torch.as_tensor(batch, dtype=torch.float32)
+    pre_max_abs_z = (
+        float(policy.normalizer.z_scores(batch_tensor).abs().max())
+        if policy.normalizer.count > 0
+        else None
+    )
+    policy.fit_observations(batch)
+    post_max_abs_z = float(policy.normalizer.z_scores(batch_tensor).abs().max())
+    sample_std = policy.normalizer.sample_std()
+    return {
+        "seeds": train_seeds,
+        "seed_count": len(train_seeds),
+        "held_out_seed_count": len(held_out),
+        "normalizer_count": policy.normalizer.count,
+        "normalizer_revision": policy.normalizer.revision,
+        "pre_calibration_max_abs_z": pre_max_abs_z,
+        "post_calibration_max_abs_z": post_max_abs_z,
+        "min_std": float(sample_std.min()),
+        "max_std": float(sample_std.max()),
+        "zero_variance_dims": int((sample_std == 0).sum()),
+    }
