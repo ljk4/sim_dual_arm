@@ -1,0 +1,5 @@
+# Uses raw un-remapped RealSense streams and the multi-point inference follower.
+devices: /app/configs/devices_raw.yaml
+control_constraints: control_low_speed.yaml
+follower_config: ../../../../../robots/marvin/profiles/control/marvin_follower_inference.yaml
+stream: ../../../../../robots/marvin/profiles/control/marvin_stream_teleop.yaml

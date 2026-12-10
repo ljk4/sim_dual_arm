@@ -1,0 +1,26 @@
+# Column and SI-unit mapping from external deeptouch_dualarm LeRobot v3.0 recordings.
+format: lerobot_v3
+source_domain: real
+source_id: paixian1126
+expected_robot_type: deeptouch_dualarm
+action_source: next_state
+timestamp_column: observation.timestamp_utc
+state_groups:
+  - column: observation.state.left_arm_joint
+    axes: [left_joint1, left_joint2, left_joint3, left_joint4, left_joint5, left_joint6, left_joint7]
+    scale: 0.017453292519943295
+  - column: observation.state.left_gripper_pos
+    axes: [left_gripper_width]
+    scale: 0.00009
+    valid_column: observation.state.left_gripper_valid
+  - column: observation.state.right_arm_joint
+    axes: [right_joint1, right_joint2, right_joint3, right_joint4, right_joint5, right_joint6, right_joint7]
+    scale: 0.017453292519943295
+  - column: observation.state.right_gripper_pos
+    axes: [right_gripper_width]
+    scale: 0.00009
+    valid_column: observation.state.right_gripper_valid
+cameras:
+  cam_high: observation.images.cam_high
+  cam_left_wrist: observation.images.cam_left_wrist
+  cam_right_wrist: observation.images.cam_right_wrist

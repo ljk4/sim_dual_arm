@@ -1,0 +1,6 @@
+# Two-camera derived dataset variant dropping the occluded cam_left_wrist stream.
+extends: ../act_dataset.yaml
+dataset_name: paixian1126_cam2
+transforms:
+  - type: camera_subset
+    cameras: [cam_high, cam_right_wrist]

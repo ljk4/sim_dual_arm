@@ -65,6 +65,44 @@ def _write_vector_statistics(root: Path) -> None:
     path.write_text(json.dumps(stats, indent=2, allow_nan=False) + "\n", encoding="utf-8")
 
 
+class _EpisodeVideoReader:
+    """Decode referenced frames sequentially per episode without staging PNG files."""
+
+    def __init__(self) -> None:
+        self._streams: dict[str, tuple[Any, Any, int]] = {}
+
+    def read(self, video_path: str, frame_index: int) -> np.ndarray:
+        import av
+
+        state = self._streams.get(video_path)
+        if state is None or frame_index < state[2]:
+            if state is not None:
+                state[0].close()
+            container = av.open(video_path)
+            container.streams.video[0].thread_type = "AUTO"
+            iterator = container.decode(video=0)
+            current = 0
+        else:
+            container, iterator, current = state
+        try:
+            frame = None
+            while current <= frame_index:
+                frame = next(iterator)
+                current += 1
+        except StopIteration as error:
+            container.close()
+            self._streams.pop(video_path, None)
+            raise ExportError(f"video {video_path}: missing frame_index {frame_index}") from error
+        self._streams[video_path] = (container, iterator, current)
+        assert frame is not None
+        return frame.to_ndarray(format="rgb24")
+
+    def close(self) -> None:
+        for container, _iterator, _current in self._streams.values():
+            container.close()
+        self._streams.clear()
+
+
 def write_split(
     *,
     root: Path,
@@ -110,50 +148,63 @@ def write_split(
     try:
         for episode_index, episode in enumerate(episodes):
             rows = episode.rows
-            for _index, row in enumerate(rows):
-                if progress is not None and _index % 10 == 0:
-                    progress.detail(
-                        f"{progress_label}第 {episode_index + 1} 条 · "
-                        f"{_index + 1}/{len(rows)} 帧"
-                    )
-                frame: dict[str, Any] = {
-                    "observation.state": row["_vectors"]["measured"].astype(np.float32),
-                    "observation.velocity": row["_vectors"]["velocity"].astype(np.float32),
-                    "action": row["_vectors"]["applied"].astype(np.float32),
-                    "observation.backend_time_ns": np.asarray(
-                        [row["observation_backend_time_ns"]], dtype=np.int64
-                    ),
-                    "action.backend_time_ns": np.asarray(
-                        [row["label_backend_time_ns"]], dtype=np.int64
-                    ),
-                    "source.episode_index": np.asarray([episode.global_index], dtype=np.int64),
-                    "source.seed": np.asarray([episode.seed], dtype=np.int64),
-                    "task": config.task_text,
-                    "observation.ee_pose": np.asarray(
-                        [
-                            value
-                            for pose in kinematics.poses(row["_vectors"]["measured"]).values()
-                            for value in pose
-                        ],
-                        dtype=np.float32,
-                    ),
-                    "reward": np.asarray([row["reward"]], dtype=np.float32),
-                    "done": np.asarray([row["done"]], dtype=np.bool_),
-                }
-                if include_source_domain:
-                    frame["source_domain"] = episode.source_domain
-                if has_force:
-                    frame["observation.contact_force"] = row["_vectors"]["contact_force"].astype(
-                        np.float32
-                    )
-                for camera in config.camera_names:
-                    entry = row["rgb"][camera]
-                    with Image.open(episode.export_dir / entry["path"]) as image:
-                        image.load()
-                        if image.mode != "RGB":
-                            raise ExportError(f"rgb: {entry['path']} is not RGB")
-                        frame[f"observation.images.{camera}"] = np.asarray(image, dtype=np.uint8)
-                dataset.add_frame(frame)
+            videos = _EpisodeVideoReader()
+            try:
+                for _index, row in enumerate(rows):
+                    if progress is not None and _index % 10 == 0:
+                        progress.detail(
+                            f"{progress_label}第 {episode_index + 1} 条 · "
+                            f"{_index + 1}/{len(rows)} 帧"
+                        )
+                    frame: dict[str, Any] = {
+                        "observation.state": row["_vectors"]["measured"].astype(np.float32),
+                        "observation.velocity": row["_vectors"]["velocity"].astype(np.float32),
+                        "action": row["_vectors"]["applied"].astype(np.float32),
+                        "observation.backend_time_ns": np.asarray(
+                            [row["observation_backend_time_ns"]], dtype=np.int64
+                        ),
+                        "action.backend_time_ns": np.asarray(
+                            [row["label_backend_time_ns"]], dtype=np.int64
+                        ),
+                        "source.episode_index": np.asarray([episode.global_index], dtype=np.int64),
+                        "source.seed": np.asarray([episode.seed], dtype=np.int64),
+                        "task": config.task_text,
+                        "observation.ee_pose": np.asarray(
+                            [
+                                value
+                                for pose in kinematics.poses(row["_vectors"]["measured"]).values()
+                                for value in pose
+                            ],
+                            dtype=np.float32,
+                        ),
+                        "reward": np.asarray([row["reward"]], dtype=np.float32),
+                        "done": np.asarray([row["done"]], dtype=np.bool_),
+                    }
+                    if include_source_domain:
+                        frame["source_domain"] = episode.source_domain
+                    if has_force:
+                        frame["observation.contact_force"] = row["_vectors"]["contact_force"].astype(
+                            np.float32
+                        )
+                    for camera in config.camera_names:
+                        entry = row["rgb"][camera]
+                        if "video" in entry:
+                            rgb = videos.read(entry["video"], int(entry["frame_index"]))
+                            if rgb.shape != (config.camera_height, config.camera_width, 3):
+                                raise ExportError(
+                                    f"rgb: {entry['video']}[{entry['frame_index']}] shape {rgb.shape} "
+                                    f"!= {(config.camera_height, config.camera_width, 3)}"
+                                )
+                            frame[f"observation.images.{camera}"] = rgb
+                        else:
+                            with Image.open(episode.export_dir / entry["path"]) as image:
+                                image.load()
+                                if image.mode != "RGB":
+                                    raise ExportError(f"rgb: {entry['path']} is not RGB")
+                                frame[f"observation.images.{camera}"] = np.asarray(image, dtype=np.uint8)
+                    dataset.add_frame(frame)
+            finally:
+                videos.close()
             if progress is not None:
                 progress.detail(f"{progress_label}第 {episode_index + 1} 条 · 写入无损图像")
             dataset.save_episode()

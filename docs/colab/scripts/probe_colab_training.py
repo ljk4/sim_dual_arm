@@ -38,6 +38,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--backend", help="backend id under <shared-root>/scenarios/<robot>/<backend>/<task>/"
     )
     parser.add_argument("--task", help="task id for --robot/--backend")
+    parser.add_argument("--dataset", default=None, help="named dataset slot under datasets/lerobot/")
     parser.add_argument("--shared-root", type=Path, default=None, help="shared scenarios root")
     parser.add_argument(
         "--mode",
@@ -177,9 +178,11 @@ def _resolve_config(args: argparse.Namespace) -> tuple[Any, Any | None]:
         check_profile_consistency,
         select_scenario,
     )
-    from robot_contracts.project_paths import project_path
+    from robot_contracts.project_paths import dataset_name as validate_dataset_name
+    from robot_contracts.project_paths import named_dataset_root, project_path
 
     root = args.project_root.resolve()
+    requested_dataset = validate_dataset_name(args.dataset) if args.dataset is not None else None
     selection = None
     if args.robot is not None:
         selection = select_scenario(
@@ -200,12 +203,17 @@ def _resolve_config(args: argparse.Namespace) -> tuple[Any, Any | None]:
     updates: dict[str, Any] = {"mode": args.mode}
     if selection is not None:
         paths = artifact_paths(selection.robot, selection.backend, selection.task, root)
-        updates["data_root"] = paths["dataset"]
+        chosen = requested_dataset if requested_dataset is not None else config.dataset.dataset_name
+        updates["data_root"] = named_dataset_root(paths["dataset"], chosen)
+        updates["selected_dataset_name"] = chosen
         updates["cache_root"] = paths["cache"]
         updates["checkpoint"] = config.checkpoint.model_copy(update={"root": paths["models"]})
         updates["logging"] = config.logging.model_copy(update={"root": paths["training_logs"]})
         check_profile_consistency(selection, config.dataset.profile_path)
         check_dataset_recipe_consistency(selection, config.dataset_config_path)
+    elif requested_dataset is not None:
+        updates["data_root"] = named_dataset_root(config.data_root.parent, requested_dataset)
+        updates["selected_dataset_name"] = requested_dataset
     return config.model_copy(update=updates), selection
 
 
@@ -810,6 +818,8 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     audit = verify_dataset_manifest(config, require_full=(config.mode == "full"))
+    if audit.dataset is not None:
+        config = config.model_copy(update={"dataset": audit.dataset})
     mask = sample_filter(config, audit)
 
     train_episodes = None if config.mode_spec.episodes is None else tuple(config.mode_spec.episodes)

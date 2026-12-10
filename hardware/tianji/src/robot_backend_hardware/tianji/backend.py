@@ -39,6 +39,12 @@ def main() -> None:
     selection.add_argument("--config", type=Path, help="direct hardware backend recipe")
     parser.add_argument("--backend", default=None, help="hardware backend id (default: tianji when --task omitted)")
     parser.add_argument("--task", default=None, help="optional task id under shared/scenarios/<robot>/<backend>/<task>/")
+    parser.add_argument(
+        "--role",
+        choices=("teleop", "policy"),
+        default="teleop",
+        help="scenario stage to validate when --task is specified (default: teleop)",
+    )
     parser.add_argument("--shared-root", type=Path)
     parser.add_argument("--namespace", default="/robot")
     parser.add_argument(
@@ -77,7 +83,7 @@ def main() -> None:
             )
             if binding.binding.backend.kind != "hardware":
                 parser.error("the selected binding must have backend.kind=hardware")
-            binding.validate_stage("teleop")
+            binding.validate_stage("inference" if args.role == "policy" else "teleop")
             reference = binding.references.get("recipes.hardware_backend")
             if reference is None:
                 parser.error("binding requires recipes.hardware_backend")

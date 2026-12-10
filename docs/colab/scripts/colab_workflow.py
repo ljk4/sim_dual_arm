@@ -28,6 +28,8 @@ from robot_contracts.hardware import (  # noqa: E402
     resolve_training_hardware,
 )
 
+from robot_contracts.project_paths import DEFAULT_DATASET_NAME  # noqa: E402
+
 from .drive_sync import SyncContext, download_dataset, remote_file_modtimes, upload_dataset
 from .loss_plot import display_loss_plot, load_metrics, render_loss_plot
 
@@ -146,6 +148,43 @@ def _read_partial_episode_counts(dataset: Path) -> tuple[int, int]:
     return _split_count("train"), _split_count("validation")
 
 
+def _sync_context(
+    *,
+    work_dir: Path | str,
+    rclone_remote: str,
+    robot: str,
+    backend: str,
+    task: str,
+    dataset_name: str = DEFAULT_DATASET_NAME,
+    dataset_archive: str = "lerobot.tar",
+    raw_archive: str = "raw_exports.tar",
+) -> SyncContext:
+    work = Path(work_dir).resolve()
+    remote_root = rclone_remote.rstrip("/")
+    return SyncContext(
+        repo_root=work,
+        robot=robot,
+        backend=backend,
+        task=task,
+        rclone_remote=remote_root,
+        dataset_name=dataset_name,
+        dataset_archive=dataset_archive,
+        raw_archive=raw_archive,
+        local_task_dir=work / "output" / robot / backend / task,
+        remote_task_dir=f"{remote_root}/{robot}/{backend}/{task}",
+    )
+
+
+def _has_complete_manifest(dataset_dir: Path) -> bool:
+    manifest_file = dataset_dir / "manifest.json"
+    if not manifest_file.is_file():
+        return False
+    try:
+        return json.loads(manifest_file.read_text(encoding="utf-8")).get("status") == "complete"
+    except (OSError, json.JSONDecodeError):
+        return False
+
+
 def fetch_dataset(
     *,
     work_dir: Path | str,
@@ -153,20 +192,18 @@ def fetch_dataset(
     robot: str,
     backend: str,
     task: str,
+    dataset_name: str = DEFAULT_DATASET_NAME,
     dataset_archive: str = "lerobot.tar",
 ) -> Path:
-    """Fetch and unpack the LeRobot dataset into `output/<robot>/<backend>/<task>/datasets/lerobot/base`."""
-    work = Path(work_dir).resolve()
-    remote_root = rclone_remote.rstrip("/")
-    ctx = SyncContext(
-        repo_root=work,
+    """Fetch and unpack the selected LeRobot dataset slot into `datasets/lerobot/<dataset_name>`."""
+    ctx = _sync_context(
+        work_dir=work_dir,
+        rclone_remote=rclone_remote,
         robot=robot,
         backend=backend,
         task=task,
-        rclone_remote=remote_root,
+        dataset_name=dataset_name,
         dataset_archive=dataset_archive,
-        local_task_dir=work / "output" / robot / backend / task,
-        remote_task_dir=f"{remote_root}/{robot}/{backend}/{task}",
     )
     return download_dataset(ctx, overwrite_local=True)
 
@@ -178,30 +215,29 @@ def convert_dataset(
     robot: str,
     backend: str,
     task: str,
+    dataset_name: str = DEFAULT_DATASET_NAME,
     raw_archive: str = "raw_exports.tar",
     dataset_archive: str = "lerobot.tar",
     use_shm: bool = True,
     cleanup_raw: bool = True,
     sync_to_drive: bool = True,
 ) -> Path:
-    """Download `raw_exports.tar`, run `convert.sh` (preferring `/dev/shm`), and sync `lerobot.tar` back."""
-    work = Path(work_dir).resolve()
-    remote_root = rclone_remote.rstrip("/")
-    local_out = work / "output" / robot / backend / task
-    datasets_dir = local_out / "datasets"
-    raw_dir = datasets_dir / "raw"
-    lerobot_dir = datasets_dir / "lerobot" / "base"
-    ctx = SyncContext(
-        repo_root=work,
+    """Download `raw_exports.tar`, run `convert.sh` (preferring `/dev/shm`), and sync the archive back."""
+    ctx = _sync_context(
+        work_dir=work_dir,
+        rclone_remote=rclone_remote,
         robot=robot,
         backend=backend,
         task=task,
-        rclone_remote=remote_root,
+        dataset_name=dataset_name,
         dataset_archive=dataset_archive,
-        local_task_dir=local_out,
-        remote_task_dir=f"{remote_root}/{robot}/{backend}/{task}",
         raw_archive=raw_archive,
     )
+    work = ctx.repo_root
+    local_out = ctx.local_task_dir
+    datasets_dir = local_out / "datasets"
+    raw_dir = datasets_dir / "raw"
+    lerobot_dir = ctx.local_dataset_dir
 
     snapshot = detect_hardware()
     print(f"[转换环境] {format_environment_summary(snapshot)}")
@@ -261,6 +297,8 @@ def convert_dataset(
             "--task",
             task,
         ]
+        if dataset_name != DEFAULT_DATASET_NAME:
+            convert_args.extend(["--dataset", dataset_name])
         cmd_str = f"cd {shlex.quote(str(work))} && source .env.learning && exec {shlex.join(convert_args)}"
         stop_event = threading.Event()
         io_lock = threading.Lock()
@@ -351,6 +389,7 @@ def prepare_dataset(
     robot: str,
     backend: str,
     task: str,
+    dataset_name: str = DEFAULT_DATASET_NAME,
     convert_mode: str = "auto",
     raw_archive: str = "raw_exports.tar",
     dataset_archive: str = "lerobot.tar",
@@ -358,37 +397,59 @@ def prepare_dataset(
     cleanup_raw_after_convert: bool = True,
     sync_converted_to_drive: bool = True,
 ) -> Path:
-    """Prepare `datasets/lerobot/base` in Colab by auto-comparing Drive timestamps or forcing convert/fetch."""
+    """Prepare `datasets/lerobot/<dataset_name>` in Colab via auto freshness routing or explicit convert/fetch."""
     if convert_mode not in {"auto", "convert", "fetch"}:
         raise ValueError(f"不支持的 convert_mode: {convert_mode!r}（可选 auto / convert / fetch）")
 
-    work = Path(work_dir).resolve()
-    local_lerobot = work / "output" / robot / backend / task / "datasets" / "lerobot" / "base"
-    remote_datasets = f"{rclone_remote.rstrip('/')}/{robot}/{backend}/{task}/datasets"
+    ctx = _sync_context(
+        work_dir=work_dir,
+        rclone_remote=rclone_remote,
+        robot=robot,
+        backend=backend,
+        task=task,
+        dataset_name=dataset_name,
+        dataset_archive=dataset_archive,
+        raw_archive=raw_archive,
+    )
+    work = ctx.repo_root
+    local_lerobot = ctx.local_dataset_dir
+    remote_datasets = ctx.remote_dataset_archive_dir
+
+    convert_kwargs = {
+        "work_dir": work,
+        "rclone_remote": rclone_remote,
+        "robot": robot,
+        "backend": backend,
+        "task": task,
+        "dataset_name": dataset_name,
+        "raw_archive": raw_archive,
+        "dataset_archive": dataset_archive,
+        "use_shm": use_shm_for_convert,
+        "cleanup_raw": cleanup_raw_after_convert,
+        "sync_to_drive": sync_converted_to_drive,
+    }
+    fetch_kwargs = {
+        "work_dir": work,
+        "rclone_remote": rclone_remote,
+        "robot": robot,
+        "backend": backend,
+        "task": task,
+        "dataset_name": dataset_name,
+        "dataset_archive": dataset_archive,
+    }
 
     if convert_mode == "convert":
-        return convert_dataset(
-            work_dir=work,
-            rclone_remote=rclone_remote,
-            robot=robot,
-            backend=backend,
-            task=task,
-            raw_archive=raw_archive,
-            dataset_archive=dataset_archive,
-            use_shm=use_shm_for_convert,
-            cleanup_raw=cleanup_raw_after_convert,
-            sync_to_drive=sync_converted_to_drive,
-        )
+        return convert_dataset(**convert_kwargs)
 
     if convert_mode == "fetch":
-        return fetch_dataset(
-            work_dir=work,
-            rclone_remote=rclone_remote,
-            robot=robot,
-            backend=backend,
-            task=task,
-            dataset_archive=dataset_archive,
-        )
+        return fetch_dataset(**fetch_kwargs)
+
+    if dataset_name != DEFAULT_DATASET_NAME:
+        if _has_complete_manifest(local_lerobot):
+            print(f"[自动选择] 本地已存在完成的命名数据集，直接复用: {local_lerobot}")
+            return local_lerobot
+        print(f"[自动选择] 拉取命名数据集 {dataset_name} ({remote_datasets}/{dataset_archive})...")
+        return fetch_dataset(**fetch_kwargs)
 
     modtimes = remote_file_modtimes(remote_datasets)
     has_raw = raw_archive in modtimes
@@ -400,61 +461,19 @@ def prepare_dataset(
                 f"[自动选择] 云端 {raw_archive} ({modtimes[raw_archive].isoformat()}) "
                 f"更新于 {dataset_archive} ({modtimes[dataset_archive].isoformat()})，执行云端大内存转换..."
             )
-            return convert_dataset(
-                work_dir=work,
-                rclone_remote=rclone_remote,
-                robot=robot,
-                backend=backend,
-                task=task,
-                raw_archive=raw_archive,
-                dataset_archive=dataset_archive,
-                use_shm=use_shm_for_convert,
-                cleanup_raw=cleanup_raw_after_convert,
-                sync_to_drive=sync_converted_to_drive,
-            )
+            return convert_dataset(**convert_kwargs)
 
-        manifest_file = local_lerobot / "manifest.json"
-        if manifest_file.is_file():
-            try:
-                manifest_doc = json.loads(manifest_file.read_text(encoding="utf-8"))
-                if manifest_doc.get("status") == "complete":
-                    print(f"[自动选择] 本地已存在完成的数据集且云端无更新的原始数据，直接复用: {local_lerobot}")
-                    return local_lerobot
-            except (OSError, json.JSONDecodeError):
-                pass
+        if _has_complete_manifest(local_lerobot):
+            print(f"[自动选择] 本地已存在完成的数据集且云端无更新的原始数据，直接复用: {local_lerobot}")
+            return local_lerobot
         print(f"[自动选择] 云端 {dataset_archive} 已是最新，直接拉取转换后数据集...")
-        return fetch_dataset(
-            work_dir=work,
-            rclone_remote=rclone_remote,
-            robot=robot,
-            backend=backend,
-            task=task,
-            dataset_archive=dataset_archive,
-        )
+        return fetch_dataset(**fetch_kwargs)
 
     if has_raw:
         print(f"[自动选择] 云端仅存在 {raw_archive}，执行云端大内存转换...")
-        return convert_dataset(
-            work_dir=work,
-            rclone_remote=rclone_remote,
-            robot=robot,
-            backend=backend,
-            task=task,
-            raw_archive=raw_archive,
-            dataset_archive=dataset_archive,
-            use_shm=use_shm_for_convert,
-            cleanup_raw=cleanup_raw_after_convert,
-            sync_to_drive=sync_converted_to_drive,
-        )
+        return convert_dataset(**convert_kwargs)
 
-    return fetch_dataset(
-        work_dir=work,
-        rclone_remote=rclone_remote,
-        robot=robot,
-        backend=backend,
-        task=task,
-        dataset_archive=dataset_archive,
-    )
+    return fetch_dataset(**fetch_kwargs)
 
 
 def probe_hardware(
@@ -463,6 +482,7 @@ def probe_hardware(
     robot: str,
     backend: str,
     task: str,
+    dataset_name: str = DEFAULT_DATASET_NAME,
     mode: str = "full",
     auto_probe: bool = True,
     max_batch_size: int = 256,
@@ -486,6 +506,8 @@ def probe_hardware(
         backend,
         "--task",
         task,
+        "--dataset",
+        dataset_name,
         "--mode",
         mode,
         "--max-batch-size",
@@ -596,6 +618,8 @@ def run_training(
     robot: str,
     backend: str,
     task: str,
+    dataset_name: str = DEFAULT_DATASET_NAME,
+    tag: str | None = None,
     mode: str = "full",
     base_steps: int | None = 20000,
     reference_batch_size: int = 32,
@@ -732,7 +756,8 @@ def run_training(
         print(f"[提示] {hint}")
     print(f"步数策略: {step_desc}")
     print(
-        f"有效训练参数: batch_size={target_batch_size} | grad_accum={target_grad_accum} "
+        f"有效训练参数: dataset={dataset_name} | tag={tag or '<none>'} | "
+        f"batch_size={target_batch_size} | grad_accum={target_grad_accum} "
         f"(eff={effective_batch}) | num_workers={target_num_workers} | "
         f"prefetch_factor={target_prefetch_factor} | pin_memory={target_pin_memory} | "
         f"amp_dtype={target_amp_dtype} | lr={target_lr:g} | lr_backbone={target_lr_backbone} | "
@@ -743,7 +768,10 @@ def run_training(
     train_args = [
         "bash", "learning/lerobot/scripts/train.sh",
         "--robot", robot, "--backend", backend, "--task", task,
+        "--dataset", dataset_name,
     ]
+    if tag:
+        train_args.extend(["--tag", tag])
     if needs_temp_cfg:
         debug_recipes = work / "output" / robot / backend / task / "debug" / "recipes"
         overrides: dict[str, Any] = {
@@ -953,13 +981,12 @@ def sync_results_to_drive(
         )
 
     debug_dir = local_out / "debug"
-    for extra_name in ("colab_probe_result.json", "act_training_colab.yaml"):
-        extra_file = debug_dir / extra_name
-        if extra_file.is_file():
-            subprocess.run(
-                ["rclone", "copyto", str(extra_file), f"{remote_log}/{extra_name}"],
-                check=True,
-            )
+    probe_file = debug_dir / "colab_probe_result.json"
+    if probe_file.is_file():
+        subprocess.run(
+            ["rclone", "copyto", str(probe_file), f"{remote_log}/{probe_file.name}"],
+            check=True,
+        )
 
     print(f"模型已同步至 Google Drive: {remote_model}")
     for item in sorted(latest_model.iterdir()):

@@ -556,3 +556,108 @@ def test_drive_roundtrip_keeps_named_dataset_archives_separate(tmp_path, monkeyp
         drive_sync.download_dataset(alt_ctx, overwrite_local=True)
     assert (alt_ctx.local_dataset_dir / "train" / "marker").read_text(encoding="utf-8") == "trim_static"
     assert (base_ctx.local_dataset_dir / "train" / "marker").read_text(encoding="utf-8") == "base"
+
+
+def test_colab_named_dataset_prepare_probe_and_training_forwarding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shlex
+    from docs.colab.scripts import probe_colab_training
+
+    fetched: list[str] = []
+    monkeypatch.setattr(
+        colab_workflow,
+        "fetch_dataset",
+        lambda **kwargs: fetched.append(kwargs["dataset_name"]) or (tmp_path / "fetched"),
+    )
+    colab_workflow.prepare_dataset(
+        work_dir=tmp_path,
+        rclone_remote="gdrive:sim_dual_arm",
+        robot="marvin",
+        backend="tianji",
+        task="paixian",
+        dataset_name="paixian1126_cam2",
+    )
+    assert fetched == ["paixian1126_cam2"]
+
+    ready_dir = tmp_path / "output/marvin/tianji/paixian/datasets/lerobot/paixian1126_cam2"
+    ready_dir.mkdir(parents=True)
+    (ready_dir / "manifest.json").write_text(json.dumps({"status": "complete"}), encoding="utf-8")
+    reused = colab_workflow.prepare_dataset(
+        work_dir=tmp_path,
+        rclone_remote="gdrive:sim_dual_arm",
+        robot="marvin",
+        backend="tianji",
+        task="paixian",
+        dataset_name="paixian1126_cam2",
+    )
+    assert reused == ready_dir
+    assert fetched == ["paixian1126_cam2"]
+
+    probe_cmds: list[list[str]] = []
+    probe_out = tmp_path / "output/marvin/tianji/paixian/debug/colab_probe_result.json"
+
+    def fake_stream(args, **_kwargs):
+        probe_cmds.append(list(args))
+        probe_out.parent.mkdir(parents=True, exist_ok=True)
+        probe_out.write_text(
+            json.dumps({"recommended": {"amp_dtype": "bfloat16", "batch_size": 32, "num_workers": 4, "prefetch_factor": 2}}),
+            encoding="utf-8",
+        )
+
+    monkeypatch.setattr(colab_workflow, "_stream_cmd", fake_stream)
+    colab_workflow.probe_hardware(
+        work_dir=tmp_path,
+        robot="marvin",
+        backend="tianji",
+        task="paixian",
+        dataset_name="paixian1126_cam2",
+    )
+    assert probe_cmds[0][probe_cmds[0].index("--dataset") + 1] == "paixian1126_cam2"
+
+    scenario = tmp_path / "shared/scenarios/marvin/tianji/paixian"
+    scenario.mkdir(parents=True)
+    baseline = scenario / "act_training.yaml"
+    baseline.write_text("training: {batch_size: 32, lr: 0.0001}\nmodes: {full: {steps: 20000}}\n", encoding="utf-8")
+    (scenario / "binding.yaml").write_text("learning: {act: {training: act_training.yaml}}\n", encoding="utf-8")
+    captured: list[str] = []
+
+    class FakeProcess:
+        stdout = ()
+
+        def wait(self):
+            return 0
+
+    monkeypatch.setattr(colab_workflow, "_act_training_baseline", lambda _py, _b: baseline)
+    monkeypatch.setattr(colab_workflow, "_read_base_training_config", lambda *_: {
+        "amp_dtype": "bfloat16", "batch_size": 32, "num_workers": 4, "prefetch_factor": 2,
+        "lr": 0.0001, "lr_backbone": 0.0001, "visual_aug_enabled": True,
+        "camera_dropout_prob": 0.0, "default_steps": 20000,
+    })
+    monkeypatch.setattr(
+        colab_workflow.subprocess,
+        "Popen",
+        lambda cmd, **_kw: captured.extend(shlex.split(cmd[-1].split("&& exec ", 1)[1])) or FakeProcess(),
+    )
+    colab_workflow.run_training(
+        work_dir=tmp_path,
+        robot="marvin",
+        backend="tianji",
+        task="paixian",
+        dataset_name="paixian1126_cam2",
+        tag="cam2",
+        mode="full",
+    )
+    assert captured[captured.index("--dataset") + 1] == "paixian1126_cam2"
+    assert captured[captured.index("--tag") + 1] == "cam2"
+
+    parsed = probe_colab_training._parse_args([
+        "--project-root", str(REPO_ROOT),
+        "--robot", "marvin",
+        "--backend", "tianji",
+        "--task", "paixian",
+        "--dataset", "paixian1126_cam2",
+    ])
+    resolved_cfg, _sel = probe_colab_training._resolve_config(parsed)
+    assert resolved_cfg.data_root == (REPO_ROOT / "output/marvin/tianji/paixian/datasets/lerobot/paixian1126_cam2").resolve()
+    assert resolved_cfg.selected_dataset_name == "paixian1126_cam2"

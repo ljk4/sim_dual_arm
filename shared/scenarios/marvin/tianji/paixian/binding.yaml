@@ -1,0 +1,45 @@
+# TianJi real-robot flex-cable (paixian) scenario binding (ACT real-only flow).
+robot_id: marvin
+task_id: paixian
+description: >-
+  Real-robot TianJi right-arm flex-cable task using imported external LeRobot v3.0
+  drag-teaching datasets with raw un-remapped RealSense optics.
+
+backend:
+  kind: hardware
+  implementation: tianji
+  task_type: paixian
+
+runtime:
+  implementation: ros2
+
+teleop:
+  active_arm: right
+
+learning:
+  act:
+    implementation: lerobot
+    adapter: act
+    dataset: configs/learning/act_dataset.yaml
+    training: configs/learning/act_training.yaml
+    policy_service: configs/learning/policy.yaml
+
+profiles:
+  robot: ../../../../robots/marvin/profiles/robot/profile.json
+  observation: ../../../../robots/marvin/profiles/observations/marvin_rgb_joint.json
+  action: ../../../../robots/marvin/profiles/actions/marvin_joint_position.json
+
+recipes:
+  hardware_backend: configs/hardware_backend.yaml
+  runtime_policy: configs/runtime/policy_rollout.yaml
+  runtime_teleop: ../../../../robots/marvin/configs/runtime_teleop.yaml
+
+interfaces:
+  common_ros:
+    - robot_api_msgs
+  policy_api: bimanual.policy
+
+source_roots:
+  - ../../../../robots/marvin
+artifact_roots:
+  - /data

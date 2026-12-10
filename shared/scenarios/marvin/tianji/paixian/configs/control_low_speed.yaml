@@ -1,0 +1,39 @@
+# Conservative real-robot control constraints for initial paixian policy rollout.
+# Acceleration limits are halved relative to marvin_control.yaml; SI units only.
+joint_names:
+  - left_joint1
+  - left_joint2
+  - left_joint3
+  - left_joint4
+  - left_joint5
+  - left_joint6
+  - left_joint7
+  - left_gripper_width
+  - right_joint1
+  - right_joint2
+  - right_joint3
+  - right_joint4
+  - right_joint5
+  - right_joint6
+  - right_joint7
+  - right_gripper_width
+
+max_accelerations:
+  [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.25,
+   0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.25]
+
+position_tolerances:
+  [0.060, 0.060, 0.060, 0.060, 0.060, 0.060, 0.060, 0.006,
+   0.060, 0.060, 0.060, 0.060, 0.060, 0.060, 0.060, 0.006]
+
+velocity_tolerances:
+  [0.080, 0.080, 0.080, 0.080, 0.080, 0.080, 0.080, 0.050,
+   0.080, 0.080, 0.080, 0.080, 0.080, 0.080, 0.080, 0.050]
+
+stable_duration_s: 0.2
+settle_timeout_s: 2.0
+motion_wall_timeout_s: 10.0
+stop_wall_timeout_s: 3.0
+
+contact_force_min_n: 0.5
+finger_velocity_max_m_s: 0.003
